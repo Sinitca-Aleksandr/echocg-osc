@@ -1,0 +1,7 @@
+ker: [0.01, 0.05]                      # known-error operating points
+distance_percentile: 95                 # [TO CONFIRM] per-class percentile of validation distances
+scorers: [dist_prototype, msp, max_logit, energy]
+strata: [known_in_domain, known_external, unknown]
+bootstrap:
+  samples: 2000
+  alpha: 0.05

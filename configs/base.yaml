@@ -1,0 +1,20 @@
+backbone: resnet18          # resnet18 | mobilenetv4_conv_s | efficientnet_b0 | mobilevit_s
+pretrained: true
+spatial_size: [224, 224]
+k: 3
+stride_ms: 50
+windows_per_clip: 16        # [TO CONFIRM] number of windows retained per clip
+prob_threshold: 0.9         # [TO CONFIRM] ECHOVIEW max viewing probability to enter training
+fold: 0
+seed: 0                     # [TO CONFIRM] seed assignment per fold
+batch_size: 64
+lr: 0.0001
+weight_decay: 0.0001
+max_epochs: 50
+amp: true
+num_workers: 0              # SmartCacheDataset: must be 0 on Windows (spawn)
+cache_num: 50000
+replace_rate: 0.1
+num_init_workers: 16
+num_replace_workers: 16
+output_root: runs
