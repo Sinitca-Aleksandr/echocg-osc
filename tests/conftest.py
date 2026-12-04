@@ -75,7 +75,6 @@ def make_config(tmp_path: Path, splits: Path, **overrides) -> Config:
         "replace_rate": 0.0,
         "num_init_workers": 2,
         "num_replace_workers": 2,
-        "windows_per_epoch": 12,
         "batch_size": 4,
         "num_workers": 0,
         "max_epochs": 2,

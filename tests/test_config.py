@@ -18,7 +18,7 @@ def test_default_config_is_valid():
     assert cfg.decoder == "D2" and cfg.latent_dim == 128
     assert cfg.beta == 1.0e-3 and cfg.kl_warmup_epochs == 5 and cfg.eta == 1.0
     assert cfg.val_windows_per_clip == 4 and cfg.eval_windows_per_clip == 16
-    assert cfg.cache_rate == 1.0 and cfg.replace_rate == 0.0 and cfg.windows_per_epoch == 50000
+    assert cfg.cache_rate == 1.0 and cfg.replace_rate == 0.0
     assert cfg.amp_dtype == "bfloat16" and cfg.scheduler == "cosine"
 
 

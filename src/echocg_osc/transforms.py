@@ -541,26 +541,6 @@ def build_transform_chain(
 
 
 # ----- cache datasets ----------------------------------------------------------------------------
-class RepeatedDataset(Dataset):
-    """Every item of ``base`` ``repeats`` times per epoch.
-
-    A clip yields a fresh random window on each access (the selection transform runs per
-    ``__getitem__``), so ``repeats > 1`` draws several windows per clip per epoch.
-    """
-
-    def __init__(self, base: Dataset, repeats: int) -> None:
-        if int(repeats) < 2:
-            raise ValueError("repeats must be >= 2 (use the base dataset itself otherwise)")
-        self.base = base
-        self.repeats = int(repeats)
-
-    def __len__(self) -> int:
-        return len(self.base) * self.repeats
-
-    def __getitem__(self, index: int):
-        return self.base[index % len(self.base)]
-
-
 def make_cached_dataset(
     raw: Dataset,
     chain: list,
@@ -569,7 +549,6 @@ def make_cached_dataset(
     replace_rate: float = 0.0,
     num_workers: int = 0,
     num_replace_workers: int = 1,
-    repeats: int = 1,
     seed: int = 42,
 ) -> Dataset:
     """Wrap the raw dataset and its chain in MONAI's ``CacheDataset`` (``replace_rate == 0``)
@@ -579,9 +558,8 @@ def make_cached_dataset(
     rest per access. ``SmartCacheDataset`` keeps ``cache_num`` whole preprocessed clips in
     memory and swaps ``ceil(cache_num * replace_rate)`` of them per epoch (initial cache in a
     seeded random order; drive it with ``start()`` / ``update_cache()`` / ``shutdown()``).
-    ``num_workers`` threads fill the cache. ``repeats`` wraps the result so that one epoch
-    draws that many windows per clip. Nothing after the cache boundary mutates the cached
-    arrays, so ``copy_cache=False`` skips the per-access deep copy.
+    ``num_workers`` threads fill the cache. Nothing after the cache boundary mutates the
+    cached arrays, so ``copy_cache=False`` skips the per-access deep copy.
 
     ``chain`` may be a list of transforms or an already composed ``Compose``; it is never
     wrapped in a second ``Compose`` -- a nested one counts as ``Randomizable`` itself, which
@@ -628,4 +606,4 @@ def make_cached_dataset(
                 "the cache holds raw datalist entries: every access would re-run the whole chain "
                 "(pass a flat chain whose first transform loads the image)"
             )
-    return RepeatedDataset(dataset, int(repeats)) if repeats > 1 else dataset
+    return dataset

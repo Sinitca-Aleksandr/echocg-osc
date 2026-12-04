@@ -364,7 +364,6 @@ def build_dataset(
     replace_rate: float = 0.0,
     num_workers: int = 0,
     num_replace_workers: int = 1,
-    repeats: int = 1,
     prob_threshold: float | None = DEFAULT_PROB_THRESHOLD,
     label_space: LabelSpace = "view9",
     refresh_index: bool = False,
@@ -386,10 +385,9 @@ def build_dataset(
     (val/test) stacks that many evenly spaced windows of one clip.
 
     ``replace_rate > 0`` selects a ``SmartCacheDataset`` of ``cache_num`` whole
-    clips (swapped per epoch) instead of a ``CacheDataset``; ``repeats`` draws
-    several windows per clip per epoch. Memory: the whole train split is
-    about 45 GB as uint8 clips at 224x224 (about 72 frames per clip), so use
-    the smart cache or a lower ``cache_rate`` on smaller machines.
+    clips (swapped per epoch) instead of a ``CacheDataset``. Memory: the whole
+    train split is about 45 GB as uint8 clips at 224x224 (about 72 frames per
+    clip), so use the smart cache or a lower ``cache_rate`` on smaller machines.
     ``num_workers`` is the number of threads MONAI uses to fill the cache.
     Pass ``raw`` to reuse an already built :class:`MimicEchoDataset` (``views``,
     ``label_space``, ``prob_threshold`` and ``refresh_index`` are then ignored).
@@ -424,7 +422,6 @@ def build_dataset(
         replace_rate=replace_rate,
         num_workers=num_workers,
         num_replace_workers=num_replace_workers,
-        repeats=repeats,
         seed=seed,
     )
 

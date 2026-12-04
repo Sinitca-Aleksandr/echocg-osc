@@ -78,8 +78,7 @@ test = cameo.build_dataset(data_root, "data/cameo/split.csv", split="test", fram
 
 * **Memory.** The whole MIMIC train split is about 45 GB as uint8 clips at 224x224. Set
   `replace_rate > 0` (with `cache_num` clips) to use a `SmartCacheDataset` instead, or lower
-  `cache_rate`. `windows_per_epoch` repeats clips so that one epoch draws that many random
-  windows.
+  `cache_rate`.
 * **Reproducibility.** Seeds fix the split, the model, the transform chain and the loader.
   `SmartCacheDataset` swaps clips between epochs in a seeded order; `cache_hash.jsonl` records
   the cache composition of every epoch.

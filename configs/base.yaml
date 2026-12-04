@@ -28,7 +28,6 @@ cache_num: 50000            # SmartCacheDataset: clips kept in memory (only if r
 replace_rate: 0.0           # > 0 selects SmartCacheDataset (swaps this share of the cache per epoch)
 num_init_workers: 16        # threads filling the cache
 num_replace_workers: 16
-windows_per_epoch: 50000    # random windows drawn per training epoch (repeats clips if needed)
 output_root: runs
 sector:
   threshold: 0.02           # fallback mask: fraction of the [0, 1] range

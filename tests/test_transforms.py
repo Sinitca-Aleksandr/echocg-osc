@@ -188,10 +188,6 @@ def test_make_cached_dataset_variants(paths):
     clip, label = ds[0]
     assert clip.shape == (3, 32, 32) and label == 0
 
-    repeated = T.make_cached_dataset(raw, chain, repeats=3, seed=0)
-    assert isinstance(repeated, T.RepeatedDataset) and len(repeated) == 12
-    assert repeated[4][1] == 0 and repeated[0][1] == 0
-
     smart = T.make_cached_dataset(
         raw, chain, cache_num=3, replace_rate=0.34, num_workers=2, num_replace_workers=2, seed=0
     )
@@ -202,8 +198,6 @@ def test_make_cached_dataset_variants(paths):
     second = [it["image_meta_dict"]["filename_or_obj"] for it in smart._cache]
     smart.shutdown()
     assert set(first) != set(second)
-    with pytest.raises(ValueError, match="repeats"):
-        T.RepeatedDataset(ds, 1)
 
 
 def test_make_cached_dataset_accepts_a_compose_but_rejects_a_nested_one(paths):

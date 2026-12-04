@@ -271,16 +271,6 @@ def test_windows_per_clip_stacks_evenly_spaced_windows(corpus, split_dir):
         )
 
 
-def test_repeats_draw_several_windows_per_clip(corpus, split_dir):
-    ds = build_dataset(
-        corpus["mimic_root"], split_dir, split="train", frames_per_clip=3, repeats=3, augment=False
-    )
-    assert len(ds) == 54 and ds.repeats == 3
-    idx = _index(ds.base.data, "10000005_0001.dcm")
-    step = len(ds.base.data)
-    assert ds[idx][1] == ds[idx + step][1] == ds[idx + 2 * step][1]  # the same clip three times
-
-
 def test_smart_cache_swaps_clips_between_epochs(corpus, split_dir):
     ds = build_dataset(
         corpus["mimic_root"],

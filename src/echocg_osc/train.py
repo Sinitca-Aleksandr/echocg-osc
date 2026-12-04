@@ -2,13 +2,13 @@
 
 Data comes from the MONAI cache datasets of :mod:`echocg_osc.mimic_echo` (``with_mask=True``).
 For train the cache holds whole preprocessed clips and every access draws a fresh random
-K-frame window; one epoch presents ``windows_per_epoch`` windows (clips are repeated if there
-are fewer clips than windows). With ``replace_rate > 0`` the train set is a
-``SmartCacheDataset`` that swaps part of the cached clips between epochs. Validation draws
-``val_windows_per_clip`` evenly spaced windows per validation clip; nothing is random there, so
-it is cached end to end and identical every epoch, with a fixed posterior sample
-(``torch.Generator`` seed 0). Validation reports the ELBO at the final beta so that epochs stay
-comparable across the KL warm-up; ``best.pt`` holds the epoch with the lowest validation ELBO.
+K-frame window, so one epoch presents one random window per clip. With ``replace_rate > 0``
+the train set is a ``SmartCacheDataset`` that swaps part of the cached clips between epochs.
+Validation draws ``val_windows_per_clip`` evenly spaced windows per validation clip; nothing
+is random there, so it is cached end to end and identical every epoch, with a fixed posterior
+sample (``torch.Generator`` seed 0). Validation reports the ELBO at the final beta so that
+epochs stay comparable across the KL warm-up; ``best.pt`` holds the epoch with the lowest
+validation ELBO.
 
 The losses (masked L1, masked SSIM, KL) are computed in float32 even under bf16 autocast, and
 the encoder input, reconstruction target and eroded sector mask are built on the target device
@@ -331,8 +331,8 @@ class Trainer:
 
     @property
     def cache_base(self):
-        """The MONAI cache dataset holding the train cache (below an optional repeats wrapper)."""
-        return getattr(self.train_dataset, "base", self.train_dataset)
+        """The MONAI cache dataset holding the train cache."""
+        return self.train_dataset
 
     # ----- setup ---------------------------------------------------------------------------
     def _configure_logging(self) -> None:
@@ -357,13 +357,7 @@ class Trainer:
 
     def _build_train_dataset(self):
         cfg = self.cfg
-        repeats = max(1, math.ceil(cfg.windows_per_epoch / max(1, len(self.raw_train))))
-        self.logger.info(
-            "train: %d windows per epoch = %d clips x %d",
-            len(self.raw_train) * repeats,
-            len(self.raw_train),
-            repeats,
-        )
+        self.logger.info("train: %d clips per epoch", len(self.raw_train))
         return mimic_echo.build_dataset(
             self.data_root,
             self.split_dir,
@@ -378,7 +372,6 @@ class Trainer:
             replace_rate=cfg.replace_rate,
             num_workers=cfg.num_init_workers,
             num_replace_workers=cfg.num_replace_workers,
-            repeats=repeats,
             prob_threshold=cfg.prob_threshold,
             sector=cfg.sector,
             raw=self.raw_train,

@@ -197,7 +197,6 @@ class Config(DatasetPaths, BaseSettings):
     replace_rate: float = Field(0.0, ge=0.0, le=1.0)  # > 0 selects SmartCacheDataset
     num_init_workers: int = Field(16, ge=1)  # threads filling the cache
     num_replace_workers: int = Field(16, ge=1)
-    windows_per_epoch: int = Field(50000, ge=1)  # random windows drawn per epoch (train)
 
     # sector / artefacts
     sector: SectorConfig = SectorConfig()

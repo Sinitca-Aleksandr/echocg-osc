@@ -162,7 +162,6 @@ def build_dataset(
     replace_rate: float = 0.0,
     num_workers: int = 0,
     num_replace_workers: int = 1,
-    repeats: int = 1,
     sector: SectorConfig | None = None,
     raw: CAMEODataset | None = None,
 ) -> Dataset:
@@ -179,8 +178,7 @@ def build_dataset(
     ``{"image", "mask", "label"}`` dictionaries; ``windows_per_clip`` (val/test)
     stacks that many evenly spaced windows of one clip. ``replace_rate > 0``
     selects a ``SmartCacheDataset`` of ``cache_num`` whole clips instead of a
-    ``CacheDataset``; ``repeats`` draws several windows per clip per epoch.
-    Pass ``raw`` to reuse an already built :class:`CAMEODataset`.
+    ``CacheDataset``. Pass ``raw`` to reuse an already built :class:`CAMEODataset`.
     """
     if raw is None:
         raw = CAMEODataset(data_root, split_csv, split=split, views=views)
@@ -204,7 +202,6 @@ def build_dataset(
         replace_rate=replace_rate,
         num_workers=num_workers,
         num_replace_workers=num_replace_workers,
-        repeats=repeats,
         seed=seed,
     )
 

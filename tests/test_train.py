@@ -119,7 +119,7 @@ def test_fit_runs_two_epochs_and_writes_the_run_directory(trainer_factory):
     metrics = _lines(root / "metrics.jsonl")
     assert [m["epoch"] for m in metrics] == [1, 2]
     assert all(np.isfinite(m["val_elbo"]) for m in metrics)
-    # windows_per_epoch=12 -> 18 clips x 1 repeat = 18 windows, 4 batches of 4 with drop_last
+    # 18 clips -> 18 windows per epoch, 4 batches of 4 with drop_last
     assert metrics[0]["train_windows"] == 16
     assert metrics[0]["val_frames"] == 4 * 2 * 3  # four val clips x 2 windows x 3 frames
     assert "val_active_dims" in metrics[0] and "val_proto_acc" not in metrics[0]  # no trusted val
@@ -151,9 +151,7 @@ def test_smart_cache_dataset_is_driven_by_the_trainer(trainer_factory):
     assert [c["n_items"] for c in cache] == [6, 6]
     assert cache[1]["n_new"] == 3  # ceil(6 * 0.34) clips swapped after the first epoch
     metrics = _lines(trainer.paths.metrics)
-    assert (
-        metrics[0]["train_windows"] == 4
-    )  # 6 cached clips x 1 repeat, 1 batch of 4 with drop_last
+    assert metrics[0]["train_windows"] == 4  # 6 cached clips, 1 batch of 4 with drop_last
 
 
 def test_validation_is_identical_across_accesses(trainer_factory):
@@ -173,7 +171,6 @@ def test_given_model_and_datasets_are_used(trainer_factory, corpus, split_dir, t
         frames_per_clip=3,
         with_mask=True,
         augment=False,
-        repeats=2,
         seed=0,
         num_workers=2,
     )
