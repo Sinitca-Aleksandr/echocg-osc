@@ -6,11 +6,9 @@ import pytest
 import torch
 from torch import nn
 
-from echocg_osc.config import Config
-from echocg_osc.data.echoview_csv import load_echoview
-from echocg_osc.data.splits import SPLIT_NAME, build_split_manifests
-from echocg_osc.models.backbones import register_backbones
-from echocg_osc.settings import load_settings
+from echocg_osc.config import Config, load_settings
+from echocg_osc.models import register_backbones
+from echocg_osc.splits import SPLIT_NAME, build_split_manifests, load_echoview
 from tests.helpers import build_corpus
 
 

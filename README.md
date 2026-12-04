@@ -47,7 +47,7 @@ MONAI cache dataset with the full preprocessing chain. The cache holds the whole
 are cached end to end.
 
 ```python
-from echocg_osc.data import cameo, mimic_echo
+from echocg_osc import cameo, mimic_echo
 
 train = mimic_echo.build_dataset(data_root, "data/splits/mimic-nine-view", split="train", frames_per_clip=3, seed=0)
 clip, label = train[0]        # clip (3, 224, 224) float32 in [0, 1]; label = view index or None

@@ -1,0 +1,401 @@
+import json
+import math
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from monai.data import SmartCacheDataset
+from scipy.ndimage import binary_erosion
+
+from echocg_osc import train as L
+from echocg_osc.export import load_encoder, load_run_config
+from echocg_osc.mimic_echo import build_dataset
+from echocg_osc.models import VAE
+from echocg_osc.train import (
+    Trainer,
+    erode_mask,
+    load_checkpoint,
+    lr_scale,
+    plot_reconstructions,
+    prepare_batch_on_device,
+    prototype_accuracy,
+    save_checkpoint,
+    select_recon_clips,
+)
+
+
+def _lines(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+
+
+@pytest.fixture
+def trainer_factory(corpus, split_dir, make_cfg, tiny_backbone):
+    def _make(name: str, *, model=None, train_dataset=None, val_dataset=None, **overrides):
+        cfg = make_cfg(**overrides)
+        return Trainer(
+            cfg,
+            name,
+            data_root=corpus["mimic_root"],
+            split_dir=split_dir,
+            device="cpu",
+            model=model,
+            train_dataset=train_dataset,
+            val_dataset=val_dataset,
+        )
+
+    return _make
+
+
+# ----- pure helpers -----------------------------------------------------------------------------
+def test_lr_scale_warms_up_then_decays():
+    assert lr_scale(0, 10, 100) == pytest.approx(0.1)
+    assert lr_scale(10, 10, 100) == pytest.approx(1.0)
+    assert lr_scale(100, 10, 100) == pytest.approx(0.0)
+    values = [lr_scale(step, 10, 100) for step in range(10, 101)]
+    assert all(a >= b for a, b in zip(values, values[1:], strict=False))
+
+
+def test_select_recon_clips_picks_the_most_confident_clip_per_view():
+    entries = [
+        {"view": "a4c", "confidence": 0.5, "image": "a.dcm"},
+        {"view": "a4c", "confidence": 0.9, "image": "b.dcm"},
+        {"view": "plax", "confidence": 0.7, "image": "c.dcm"},
+        {"view": "", "confidence": 0.99, "image": "d.dcm"},
+    ]
+    assert select_recon_clips(entries) == [1, 2]  # canonical class order: a4c before plax
+    assert select_recon_clips([]) == []
+
+
+def test_prototype_accuracy_on_separated_and_mixed_clusters():
+    embeddings = np.array([[0.0, 0.0], [0.1, 0.0], [5.0, 5.0], [5.1, 5.0]])
+    accuracy, counts = prototype_accuracy(embeddings, np.array(["a", "a", "b", "b"]))
+    assert accuracy == 1.0 and counts == {"a": 2, "b": 2}
+    mixed, _ = prototype_accuracy(np.zeros((4, 2)), np.array(["a", "b", "a", "b"]))
+    assert mixed == 0.5
+    single, counts = prototype_accuracy(embeddings, np.array(["a", "a", "a", "a"]))
+    assert np.isnan(single) and counts == {"a": 4}
+
+
+def test_plot_reconstructions_writes_a_grid(tmp_path):
+    target = torch.rand(9, 1, 32, 32)
+    mask = torch.ones(9, 32, 32, dtype=torch.bool)
+    plot_reconstructions(tmp_path / "grid.png", target, target * 0.9, mask, ["v"] * 9)
+    assert (tmp_path / "grid.png").stat().st_size > 0
+
+
+def test_checkpoint_round_trip(tmp_path, make_cfg, tiny_backbone):
+    cfg = make_cfg()
+    model = VAE(cfg.backbone, cfg.latent_dim, cfg.decoder, cfg.pretrained, cfg.size)
+    (tmp_path / "checkpoints").mkdir()
+    path = tmp_path / "checkpoints" / "best.pt"
+    save_checkpoint(path, model, cfg, epoch=3, val_metrics={"val_elbo": 0.5})
+    payload = load_checkpoint(path)
+    assert payload["epoch"] == 3 and payload["val_metrics"] == {"val_elbo": 0.5}
+    assert payload["backbone"] == cfg.backbone and payload["latent_dim"] == cfg.latent_dim
+    assert any(key.startswith("backbone.") for key in payload["encoder"])
+    assert any(key.startswith("head.") for key in payload["encoder"])
+    assert "decoder_state" in payload and load_run_config(tmp_path) == cfg
+
+
+# ----- training ---------------------------------------------------------------------------------
+def test_fit_runs_two_epochs_and_writes_the_run_directory(trainer_factory):
+    trainer = trainer_factory("smoke")
+    summary = trainer.fit()
+    root = trainer.paths.root
+    assert summary["best_epoch"] in (1, 2) and np.isfinite(summary["best_val_elbo"])
+    for name in (
+        "config.yaml",
+        "metrics.jsonl",
+        "cache_hash.jsonl",
+        "checkpoints/best.pt",
+        "checkpoints/last.pt",
+        "env.txt",
+        "train.log",
+    ):
+        assert (root / name).is_file(), name
+    assert (root / "recon").is_dir() and any((root / "recon").glob("*.png"))
+    metrics = _lines(root / "metrics.jsonl")
+    assert [m["epoch"] for m in metrics] == [1, 2]
+    assert all(np.isfinite(m["val_elbo"]) for m in metrics)
+    # windows_per_epoch=12 -> 9 clips x 2 repeats = 18 windows, 4 batches of 4 with drop_last
+    assert metrics[0]["train_windows"] == 16
+    assert metrics[0]["val_frames"] == 1 * 2 * 3  # one validation clip x 2 windows x 3 frames
+    assert "val_active_dims" in metrics[0] and "val_proto_acc" not in metrics[0]  # one view only
+    assert metrics[1]["lr"] < metrics[0]["lr"]  # cosine decay after the one-epoch warm-up
+    cache = _lines(root / "cache_hash.jsonl")
+    assert [c["n_items"] for c in cache] == [9, 9]
+    assert cache[0]["n_new"] is None and cache[1]["n_new"] == 0
+    env = (root / "env.txt").read_text(encoding="utf-8")
+    assert "mask_source_train" in env and "dicom" in env
+
+
+def test_best_checkpoint_loads_as_an_encoder(trainer_factory):
+    trainer = trainer_factory("smoke")
+    trainer.fit()
+    encoder, payload = load_encoder(trainer.paths.root, device="cpu")
+    assert not encoder.training and encoder.latent_dim == 8 and encoder.in_features == 16
+    with torch.no_grad():
+        mu, logvar = encoder(torch.rand(2, 3, 224, 224))
+    assert mu.shape == logvar.shape == (2, 8)
+    assert payload["config"]["backbone"] == "tiny"
+
+
+def test_smart_cache_dataset_is_driven_by_the_trainer(trainer_factory):
+    trainer = trainer_factory("smart", replace_rate=0.34, cache_num=6)
+    trainer.fit()
+    assert isinstance(trainer.cache_base, SmartCacheDataset)
+    assert not trainer.cache_base.is_started()  # shut down at the end
+    cache = _lines(trainer.paths.cache_hash)
+    assert [c["n_items"] for c in cache] == [6, 6]
+    assert cache[1]["n_new"] == 3  # ceil(6 * 0.34) clips swapped after the first epoch
+    metrics = _lines(trainer.paths.metrics)
+    assert metrics[0]["train_windows"] == 12  # 6 cached clips x 2 repeats, 3 batches of 4
+
+
+def test_validation_is_identical_across_accesses(trainer_factory):
+    trainer = trainer_factory("val")
+    trainer.setup()
+    first, again = trainer.val_dataset[0], trainer.val_dataset[0]
+    assert torch.equal(first["image"], again["image"]) and torch.equal(first["mask"], again["mask"])
+    trainer.close()
+
+
+def test_given_model_and_datasets_are_used(trainer_factory, corpus, split_dir, tiny_backbone):
+    model = VAE("tiny", 8, "D1", False, 224)
+    train_dataset = build_dataset(
+        corpus["mimic_root"],
+        split_dir,
+        split="train",
+        frames_per_clip=3,
+        with_mask=True,
+        augment=False,
+        repeats=2,
+        seed=0,
+        num_workers=2,
+    )
+    val_dataset = build_dataset(
+        corpus["mimic_root"],
+        split_dir,
+        split="val",
+        frames_per_clip=3,
+        with_mask=True,
+        windows_per_clip=2,
+        seed=0,
+        num_workers=2,
+    )
+    trainer = trainer_factory(
+        "given", model=model, train_dataset=train_dataset, val_dataset=val_dataset
+    )
+    summary = trainer.fit()
+    assert trainer.model is model and trainer.train_dataset is train_dataset
+    assert trainer.val_dataset is val_dataset and summary["last_epoch"] == 2
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific guard")
+def test_loader_workers_are_rejected_on_windows(make_cfg):
+    cfg = make_cfg(num_workers=1)
+    with pytest.raises(ValueError, match="num_workers must be 0"):
+        Trainer(cfg, "workers", data_root=".", device="cpu")
+
+
+# ----- losses -----------------------------------------------------------------------------------
+def _reference_ssim(a: np.ndarray, b: np.ndarray, win: int = 11, sigma: float = 1.5) -> np.ndarray:
+    """Independent implementation: reflect-padded Gaussian blur on float64 arrays."""
+    import torch.nn.functional as F
+
+    r = win // 2
+    coords = np.arange(win) - r
+    g = np.exp(-(coords**2) / (2 * sigma**2))
+    g /= g.sum()
+    kernel = torch.from_numpy(np.outer(g, g).astype(np.float32))[None, None]
+
+    def blur(t):
+        p = np.pad(t, r, mode="reflect").astype(np.float32)
+        return F.conv2d(torch.from_numpy(p[None, None]), kernel)[0, 0].numpy().astype(np.float64)
+
+    a = a.astype(np.float64)
+    b = b.astype(np.float64)
+    c1, c2 = 0.01**2, 0.03**2
+    mx, my = blur(a), blur(b)
+    vx, vy, cov = blur(a * a) - mx * mx, blur(b * b) - my * my, blur(a * b) - mx * my
+    return ((2 * mx * my + c1) * (2 * cov + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2))
+
+
+def test_ssim_is_one_for_identical_images_and_matches_a_reference():
+    generator = torch.Generator().manual_seed(0)
+    x = torch.rand(3, 1, 40, 48, generator=generator)
+    assert (L.ssim_map(x, x) - 1).abs().max() < 1e-5
+    y = (x + 0.05 * torch.randn(x.shape, generator=generator)).clamp(0, 1)
+    mine = L.ssim_map(x, y)[0, 0].numpy().astype(np.float64)
+    ref = _reference_ssim(x[0, 0].numpy(), y[0, 0].numpy())
+    interior = (slice(8, 32), slice(8, 40))
+    assert np.abs(mine[interior] - ref[interior]).max() < 1e-5
+    assert L.masked_ssim(x, x, torch.ones(3, 40, 48, dtype=torch.bool)).item() == pytest.approx(
+        0.0, abs=1e-5
+    )
+
+
+def test_masked_ssim_ignores_distortion_outside_the_mask():
+    generator = torch.Generator().manual_seed(1)
+    x = torch.rand(3, 1, 40, 48, generator=generator)
+    y = (x + 0.05 * torch.randn(x.shape, generator=generator)).clamp(0, 1)
+    mask = torch.zeros(3, 40, 48, dtype=torch.bool)
+    mask[:, 6:-6, 6:-6] = True
+    eroded = torch.from_numpy(np.stack([binary_erosion(m, iterations=5) for m in mask.numpy()]))
+    y2 = y.clone()
+    y2[:, :, :6, :] = 1.0  # outside the (un-eroded) mask
+    a = L.masked_ssim(x, y, eroded)
+    b = L.masked_ssim(x, y2, eroded)
+    assert torch.allclose(a, b, atol=1e-6)
+    assert a.item() > 0.0  # the distortion inside the mask is still measured
+
+
+def test_kl_matches_a_monte_carlo_estimate():
+    generator = torch.Generator().manual_seed(2)
+    mu = torch.randn(16, 8, generator=generator)
+    logvar = 0.5 * torch.randn(16, 8, generator=generator)
+    closed = L.kl_gaussian(mu, logvar).item()
+    samples = 40000
+    z = mu[:, None] + torch.exp(0.5 * logvar)[:, None] * torch.randn(
+        16, samples, 8, generator=generator
+    )
+    diff = z - mu[:, None]
+    log_q = -0.5 * (diff**2 / torch.exp(logvar)[:, None]).sum(-1) - 0.5 * (
+        logvar.sum(-1)[:, None] + 8 * math.log(2 * math.pi)
+    )
+    log_p = -0.5 * (z**2).sum(-1) - 0.5 * 8 * math.log(2 * math.pi)
+    estimate = (log_q - log_p).mean().item()
+    assert closed == pytest.approx(estimate, abs=1e-2)
+    assert L.kl_gaussian(mu, logvar).item() == pytest.approx(
+        L.kl_per_dimension(mu, logvar).sum().item()
+    )
+    assert L.kl_per_dimension(mu, logvar).shape == (8,)
+    assert L.kl_gaussian(torch.zeros(4, 3), torch.zeros(4, 3)).item() == 0.0
+
+
+def test_masked_l1_ignores_errors_outside_the_mask_and_handles_empty_masks():
+    generator = torch.Generator().manual_seed(3)
+    x = torch.rand(3, 1, 8, 8, generator=generator)
+    recon = (x + 0.1 * torch.rand(x.shape, generator=generator)).clamp(0, 1)
+    mask = torch.zeros(3, 1, 8, 8, dtype=torch.bool)
+    mask[:, :, 4:, 4:] = True
+    corrupted = recon.clone()
+    corrupted[:, :, :2, :] = 1.0
+    inside = (x - recon).abs()[mask]
+    assert L.masked_l1(x, recon, mask).item() == pytest.approx(inside.mean().item())
+    assert torch.allclose(L.masked_l1(x, corrupted, mask), L.masked_l1(x, recon, mask))
+    empty = torch.zeros_like(mask)
+    assert L.masked_l1(x, recon, empty).item() == 0.0
+
+
+def _model_output(n_frames: int = 6, size: int = 24, latent: int = 4):
+    generator = torch.Generator().manual_seed(4)
+    target = torch.rand(n_frames, 1, size, size, generator=generator)
+    recon = (target + 0.05 * torch.randn(target.shape, generator=generator)).clamp(0, 1)
+    mask = torch.rand(n_frames, size, size, generator=generator) > 0.3
+    mu = torch.randn(n_frames, latent, generator=generator)
+    logvar = 0.3 * torch.randn(n_frames, latent, generator=generator)
+    return target, recon, mask, mu, logvar
+
+
+def test_vae_loss_is_the_weighted_sum_of_its_terms():
+    target, recon, mask, mu, logvar = _model_output()
+    mask_eroded = erode_mask(mask, 11)
+    breakdown, total = L.vae_loss(
+        recon, target, mask, mask_eroded, mu, logvar, beta=1e-2, eta=0.5, ssim_window=11
+    )
+    assert total.item() == pytest.approx(breakdown.l1 + 0.5 * breakdown.ssim + 1e-2 * breakdown.kl)
+    assert breakdown.rec == pytest.approx(breakdown.l1 + 0.5 * breakdown.ssim)
+    assert breakdown.total == pytest.approx(total.item()) and not breakdown.mask_empty
+    assert set(breakdown.as_dict()) == {"l1", "ssim", "kl", "rec", "total", "beta", "mask_empty"}
+
+
+def test_vae_loss_is_identical_under_autocast_and_handles_empty_masks():
+    target, recon, mask, mu, logvar = _model_output()
+    mask_eroded = erode_mask(mask, 11)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        under_autocast, _ = L.vae_loss(recon, target, mask, mask_eroded, mu, logvar, beta=1e-3)
+    plain, _ = L.vae_loss(recon, target, mask, mask_eroded, mu, logvar, beta=1e-3)
+    assert under_autocast == plain
+    empty = torch.zeros_like(mask)
+    empty_breakdown, total = L.vae_loss(recon, target, empty, empty, mu, logvar, beta=1e-3)
+    assert empty_breakdown.mask_empty and empty_breakdown.l1 == empty_breakdown.ssim == 0.0
+    assert total.item() == pytest.approx(1e-3 * empty_breakdown.kl)
+    with pytest.raises(ValueError, match="finite"):
+        L.vae_loss(recon, target, mask, mask_eroded, mu, logvar, beta=math.nan)
+
+
+def test_beta_schedule_and_active_dimensions():
+    assert L.beta_at(0.0, 1e-3, 5) == 0.0
+    assert L.beta_at(2.5, 1e-3, 5) == pytest.approx(5e-4)
+    assert L.beta_at(9.0, 1e-3, 5) == 1e-3
+    assert L.beta_at(0.0, 1e-3, 0) == 1e-3  # no warm-up
+    generator = torch.Generator().manual_seed(5)
+    assert L.active_dimensions(torch.randn(64, 8, generator=generator), torch.zeros(64, 8)) == 8
+    assert L.active_dimensions(torch.zeros(64, 8), torch.zeros(64, 8)) == 0  # collapsed posterior
+
+
+def test_gradient_flows_through_the_total():
+    target, recon, mask, mu, logvar = _model_output()
+    recon.requires_grad_(True)
+    mu.requires_grad_(True)
+    mask_eroded = erode_mask(mask, 11)
+    _, total = L.vae_loss(recon, target, mask, mask_eroded, mu, logvar, beta=1e-3)
+    total.backward()
+    assert recon.grad is not None and mu.grad is not None and torch.isfinite(recon.grad).all()
+
+
+# ----- batch preparation -------------------------------------------------------------------------
+def test_erode_mask_keeps_pixels_far_from_the_boundary():
+    block = torch.zeros(2, 20, 20, dtype=torch.bool)
+    block[:, 5:16, 5:16] = True  # 11 x 11: exactly one 11x11 window fits
+    eroded = erode_mask(block, 11)  # radius 5: only the centre survives
+    assert eroded.dtype == torch.bool and eroded.shape == block.shape
+    assert eroded.sum() == 2 and eroded[:, 10, 10].all()
+    full = torch.ones(2, 20, 20, dtype=torch.bool)
+    assert erode_mask(full, 11).all()  # nothing lies outside: the frame border is not a boundary
+    with pytest.raises(ValueError):
+        erode_mask(block, 10)
+
+
+def _batch():
+    generator = torch.Generator().manual_seed(0)
+    image = torch.rand(2, 6, 8, 8, generator=generator)  # 2 clips x 2 windows x 3 frames
+    mask = torch.zeros(2, 8, 8, dtype=torch.bool)
+    mask[:, 1:7, 1:7] = True
+    return {"image": image, "mask": mask, "label": torch.tensor([1, 2])}
+
+
+def test_prepare_batch_on_device_shapes_and_normalisation():
+    batch = _batch()
+    mean, std = torch.tensor([0.5, 0.4, 0.3]), torch.tensor([0.25, 0.2, 0.15])
+    prepared = prepare_batch_on_device(batch, mean, std, torch.device("cpu"), 3, k=3)
+    assert prepared.x.shape == (12, 3, 8, 8) and prepared.target.shape == (12, 1, 8, 8)
+    assert prepared.mask.shape == prepared.mask_eroded.shape == (4, 8, 8)
+    assert prepared.labels == [1, 1, 2, 2] and prepared.n_clips == 2 and prepared.n_windows == 4
+    assert torch.equal(prepared.target, batch["image"].reshape(12, 1, 8, 8))
+    expected = (batch["image"][0, 0] - mean[0]) / std[0]
+    assert torch.allclose(prepared.x[0, 0], expected)
+    assert torch.allclose(prepared.x[0, 1], (batch["image"][0, 0] - mean[1]) / std[1])
+    assert torch.equal(prepared.mask[0], prepared.mask[1])  # both windows share the clip mask
+    assert not prepared.mask_eroded[:, 1:2].any()  # the border pixel is eroded away
+    # frame-level masks line up with the target: one window's mask repeated for its K frames
+    assert prepared.mask_frames.shape == (12, 8, 8)
+    assert torch.equal(prepared.mask_frames[0], prepared.mask[0])
+    assert torch.equal(prepared.mask_frames[3], prepared.mask[1])
+    assert prepared.mask_eroded_frames.shape == (12, 8, 8) and prepared.k == 3
+
+
+def test_prepare_batch_keeps_none_labels():
+    batch = _batch()
+    batch["label"] = [None, 2]
+    prepared = prepare_batch_on_device(
+        batch, torch.zeros(3), torch.ones(3), torch.device("cpu"), 3, k=3
+    )
+    assert prepared.labels == [None, None, 2, 2]
+    with pytest.raises(ValueError, match="multiple of k"):
+        prepare_batch_on_device(
+            _batch(), torch.zeros(3), torch.ones(3), torch.device("cpu"), 3, k=4
+        )

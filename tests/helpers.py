@@ -13,7 +13,7 @@ import pandas as pd
 import pydicom
 from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
-from echocg_osc.taxonomy.zhang_mapping import ECHOVIEW_KEYS
+from echocg_osc.taxonomy import ECHOVIEW_KEYS
 
 FRAME_TIME_MS = 33.3
 SECTOR_VALUE = 160
