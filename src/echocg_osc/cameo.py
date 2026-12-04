@@ -22,18 +22,11 @@ import sys
 from collections.abc import Sequence
 from pathlib import Path
 
-import numpy as np
-from monai.transforms import Lambda
 from torch.utils.data import Dataset
 
 from echocg_osc.config import SectorConfig
 from echocg_osc.taxonomy import VIEW9_NAMES
-from echocg_osc.transforms import (
-    build_transform_chain,
-    clip_and_label,
-    clip_mask_label,
-    make_cached_dataset,
-)
+from echocg_osc.transforms import compose_cached_dataset
 
 VIEWS: tuple[str, ...] = VIEW9_NAMES
 
@@ -182,21 +175,17 @@ def build_dataset(
     """
     if raw is None:
         raw = CAMEODataset(data_root, split_csv, split=split, views=views)
-    chain = build_transform_chain(
+    return compose_cached_dataset(
+        raw,
         split=split,
-        image_size=int(image_size),
-        k=int(frames_per_clip),
-        stride=max(1, int(frame_stride)),
-        store_dtype=np.dtype(cache_dtype),
+        image_size=image_size,
+        frames_per_clip=frames_per_clip,
+        frame_stride=frame_stride,
+        cache_dtype=cache_dtype,
         with_mask=with_mask,
         augment=augment,
         windows_per_clip=windows_per_clip,
         sector=sector,
-    )
-    chain.append(Lambda(clip_mask_label if with_mask else clip_and_label))
-    return make_cached_dataset(
-        raw,
-        chain,
         cache_rate=cache_rate,
         cache_num=cache_num,
         replace_rate=replace_rate,

@@ -305,9 +305,10 @@ def test_vae_loss_is_the_weighted_sum_of_its_terms():
     breakdown, total = L.vae_loss(
         recon, target, mask, mask_eroded, mu, logvar, beta=1e-2, eta=0.5, ssim_window=11
     )
-    assert total.item() == pytest.approx(breakdown.l1 + 0.5 * breakdown.ssim + 1e-2 * breakdown.kl)
-    assert breakdown.rec == pytest.approx(breakdown.l1 + 0.5 * breakdown.ssim)
-    assert breakdown.total == pytest.approx(total.item()) and not breakdown.mask_empty
+    l1, ssim, kl = float(breakdown.l1), float(breakdown.ssim), float(breakdown.kl)
+    assert total.item() == pytest.approx(l1 + 0.5 * ssim + 1e-2 * kl)
+    assert float(breakdown.rec) == pytest.approx(l1 + 0.5 * ssim)
+    assert float(breakdown.total) == pytest.approx(total.item()) and not bool(breakdown.mask_empty)
     assert set(breakdown.as_dict()) == {"l1", "ssim", "kl", "rec", "total", "beta", "mask_empty"}
 
 
@@ -320,8 +321,9 @@ def test_vae_loss_is_identical_under_autocast_and_handles_empty_masks():
     assert under_autocast == plain
     empty = torch.zeros_like(mask)
     empty_breakdown, total = L.vae_loss(recon, target, empty, empty, mu, logvar, beta=1e-3)
-    assert empty_breakdown.mask_empty and empty_breakdown.l1 == empty_breakdown.ssim == 0.0
-    assert total.item() == pytest.approx(1e-3 * empty_breakdown.kl)
+    assert bool(empty_breakdown.mask_empty)
+    assert float(empty_breakdown.l1) == float(empty_breakdown.ssim) == 0.0
+    assert total.item() == pytest.approx(1e-3 * float(empty_breakdown.kl))
     with pytest.raises(ValueError, match="finite"):
         L.vae_loss(recon, target, mask, mask_eroded, mu, logvar, beta=math.nan)
 

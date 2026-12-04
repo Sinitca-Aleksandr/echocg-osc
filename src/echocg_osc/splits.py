@@ -112,13 +112,14 @@ def assign_roles_and_splits(
     role[has_subject & in_val] = ClipRole.VAL.value
     clips["role"] = role
 
-    rel = pd.Series(pd.NA, index=clips.index, dtype="string")
-    for i, (sid, study, image) in enumerate(
-        zip(clips["subject_id"], clips["study_id"], clips["image"], strict=True)
+    rel: list[str | None] = []
+    for sid, study, image in zip(
+        clips["subject_id"], clips["study_id"], clips["image"], strict=True
     ):
-        if pd.notna(sid):
-            rel.iloc[i] = mimic_dicom_relpath(int(sid), int(study), str(image))
-    clips["dicom_relpath"] = rel
+        rel.append(
+            mimic_dicom_relpath(int(sid), int(study), str(image)) if pd.notna(sid) else None
+        )
+    clips["dicom_relpath"] = pd.array(rel, dtype="string")
     return clips
 
 

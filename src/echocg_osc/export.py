@@ -21,7 +21,7 @@ import torch
 from torch.utils.data import DataLoader
 
 from echocg_osc.config import Config
-from echocg_osc.models import Encoder, backbone_stats, create_backbone
+from echocg_osc.models import Encoder, backbone_stats, create_backbone, to_encoder_input
 from echocg_osc.splits import write_parquet
 from echocg_osc.train import load_checkpoint
 from echocg_osc.transforms import collate_cine_batches
@@ -116,9 +116,7 @@ def export_embeddings(
             clips = clips.to(device, non_blocking=True)
             b, t, size, _ = clips.shape
             m = t // k
-            x = (clips.reshape(b * t, 1, size, size) - mean.to(device).view(1, 3, 1, 1)) / std.to(
-                device
-            ).view(1, 3, 1, 1)
+            x = to_encoder_input(clips.reshape(b * t, 1, size, size), mean, std)
             mu, logvar = encoder(x)
             mu_all[position : position + b, :m] = mu.float().view(b, m, k, latent_dim).cpu().numpy()
             logvar_all[position : position + b, :m] = (

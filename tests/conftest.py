@@ -6,7 +6,7 @@ import pytest
 import torch
 from torch import nn
 
-from echocg_osc.config import Config, load_settings
+from echocg_osc.config import Config
 from echocg_osc.models import register_backbones
 from echocg_osc.splits import SPLIT_NAME, build_split_manifests, load_echoview
 from tests.helpers import build_corpus
@@ -51,14 +51,6 @@ def tiny_backbone():
     """Register a tiny CNN under the name ``tiny`` for the duration of a test."""
     with register_backbones(tiny=lambda pretrained: TinyCNN()):
         yield
-
-
-@pytest.fixture
-def settings_env(corpus, monkeypatch) -> dict:
-    """Point the ``DATASET_*`` environment variables at the synthetic corpus."""
-    monkeypatch.setenv("DATASET_MIMIC_IV_ECHO_PATH", str(corpus["mimic_root"]))
-    monkeypatch.setenv("DATASET_ECHO_VIEW_PATH", str(corpus["csv"].parent))
-    return load_settings(env_file=corpus["csv"].parent / "absent.env")
 
 
 def make_config(tmp_path: Path, splits: Path, **overrides) -> Config:

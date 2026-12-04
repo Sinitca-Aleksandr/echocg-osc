@@ -23,6 +23,7 @@ import logging
 import math
 import os
 import platform
+import shutil
 import subprocess
 import sys
 import time
@@ -68,7 +69,23 @@ class RunPaths:
 
     @classmethod
     def create(cls, cfg: Config, name: str) -> Self:
+        """Create the run directory; refuse completed runs, wipe leftovers of interrupted ones.
+
+        Starting fresh into a directory that holds a *completed* run (a ``COMPLETE`` marker)
+        is refused: pick a new name or delete the directory. Leftovers of an *interrupted*
+        attempt (per-epoch logs, checkpoints, reconstructions) are removed first, so the
+        rerun cannot mix artifacts of the two attempts or report stale results as current.
+        """
         root = cfg.output_root / name
+        if (root / "COMPLETE").is_file():
+            raise ValueError(
+                f"{root} already holds a completed run; pick a new name or delete the directory"
+            )
+        if root.exists():
+            (root / "metrics.jsonl").unlink(missing_ok=True)
+            (root / "cache_hash.jsonl").unlink(missing_ok=True)
+            shutil.rmtree(root / "recon", ignore_errors=True)
+            shutil.rmtree(root / "checkpoints", ignore_errors=True)
         (root / "checkpoints").mkdir(parents=True, exist_ok=True)
         (root / "recon").mkdir(parents=True, exist_ok=True)
         return cls(root)
@@ -96,6 +113,11 @@ class RunPaths:
     @property
     def last(self) -> Path:
         return self.checkpoints / "last.pt"
+
+    @property
+    def complete(self) -> Path:
+        """Written after the final epoch: marks the run as complete (see :meth:`create`)."""
+        return self.root / "COMPLETE"
 
     @property
     def recon(self) -> Path:
@@ -282,7 +304,7 @@ def save_checkpoint(
 
 
 def load_checkpoint(path: Path | str, map_location="cpu") -> dict[str, Any]:
-    return torch.load(path, map_location=map_location, weights_only=False)
+    return torch.load(path, map_location=map_location, weights_only=True)
 
 
 # ----- trainer -----------------------------------------------------------------------------
@@ -509,7 +531,10 @@ class Trainer:
         cfg, model = self.cfg, self.model
         model.train()
         steps = len(self.train_loader)
-        sums: dict[str, float] = defaultdict(float)
+        # loss terms accumulate on the device: float() per step would sync the GPU every step
+        sums: dict[str, torch.Tensor] = defaultdict(lambda: torch.zeros((), device=self.device))
+        beta_sum = 0.0
+        mask_empty_any: torch.Tensor | None = None
         n_frames = n_windows = 0
         data_s = gpu_s = 0.0
         amp = autocast_context(self.device, cfg)
@@ -555,12 +580,17 @@ class Trainer:
             n_windows += prepared.n_windows
             for key in ("l1", "ssim", "kl", "rec", "total"):
                 sums[key] += getattr(breakdown, key) * nf
-            sums["beta"] += beta_t
+            beta_sum += beta_t
+            flag = breakdown.mask_empty
+            mask_empty_any = flag if mask_empty_any is None else mask_empty_any | flag
         epoch_s = data_s + gpu_s
         metrics = {
-            f"train_{k}": sums[k] / max(1, n_frames) for k in ("l1", "ssim", "kl", "rec", "total")
+            f"train_{k}": float(sums[k]) / max(1, n_frames)
+            for k in ("l1", "ssim", "kl", "rec", "total")
         }
-        metrics["train_beta_mean"] = sums["beta"] / max(1, steps)
+        metrics["train_beta_mean"] = beta_sum / max(1, steps)
+        if mask_empty_any is not None and bool(mask_empty_any):
+            logger.warning("empty sector mask in some train batches: reconstruction terms set to 0")
         metrics["train_windows"] = n_windows
         metrics["train_data_s"] = round(data_s, 2)
         metrics["train_gpu_s"] = round(gpu_s, 2)
@@ -573,7 +603,8 @@ class Trainer:
         cfg, model = self.cfg, self.model
         model.eval()
         generator = torch.Generator(device=self.device).manual_seed(VAL_GENERATOR_SEED)
-        sums: dict[str, float] = defaultdict(float)
+        sums: dict[str, torch.Tensor] = defaultdict(lambda: torch.zeros((), device=self.device))
+        mask_empty_any: torch.Tensor | None = None
         n_frames = 0
         mus, logvars, labels = [], [], []
         views = [
@@ -600,6 +631,8 @@ class Trainer:
             n_frames += nf
             for key in ("l1", "ssim", "kl", "rec", "total"):
                 sums[key] += getattr(breakdown, key) * nf
+            flag = breakdown.mask_empty
+            mask_empty_any = flag if mask_empty_any is None else mask_empty_any | flag
             mus.append(out["mu"].detach().float().cpu())
             logvars.append(out["logvar"].detach().float().cpu())
             per_clip = prepared.n_windows // max(1, prepared.n_clips)
@@ -610,8 +643,13 @@ class Trainer:
         mu = torch.cat(mus)
         logvar = torch.cat(logvars)
         metrics = {
-            f"val_{k}": sums[k] / max(1, n_frames) for k in ("l1", "ssim", "kl", "rec", "total")
+            f"val_{k}": float(sums[k]) / max(1, n_frames)
+            for k in ("l1", "ssim", "kl", "rec", "total")
         }
+        if mask_empty_any is not None and bool(mask_empty_any):
+            logger.warning(
+                "empty sector mask in some validation batches: reconstruction terms set to 0"
+            )
         # Comparable across the KL warm-up: reconstruction plus KL at the final beta.
         metrics["val_elbo"] = metrics["val_rec"] + cfg.beta * metrics["val_kl"]
         metrics["val_frames"] = n_frames
@@ -714,6 +752,19 @@ class Trainer:
             if smart:
                 self.cache_base.shutdown()
             self.close()
+        self.paths.complete.write_text(
+            json.dumps(
+                {
+                    "run": self.run_name,
+                    "epochs": cfg.max_epochs,
+                    "best_epoch": self.best_epoch,
+                    "best_val_elbo": float(self.best_elbo),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
         summary = {
             "run": self.run_name,
             "root": str(self.paths.root),
@@ -854,23 +905,30 @@ def beta_at(epoch_frac: float, beta: float, warmup_epochs: float) -> float:
 
 @dataclass
 class LossBreakdown:
-    l1: float
-    ssim: float
-    kl: float
-    rec: float
-    total: float
+    """Per-term losses of one batch as detached fp32 0-dim tensors (``total`` stays graphed).
+
+    The terms stay on their device: converting them to Python floats would synchronise the
+    GPU on every training step, so the epoch loops accumulate the tensors and convert once
+    per epoch (:meth:`Trainer._train_epoch`, :meth:`Trainer._validate`).
+    """
+
+    l1: torch.Tensor
+    ssim: torch.Tensor
+    kl: torch.Tensor
+    rec: torch.Tensor
+    total: torch.Tensor
     beta: float
-    mask_empty: bool = False
+    mask_empty: torch.Tensor
 
     def as_dict(self) -> dict[str, float | bool]:
         return {
-            "l1": self.l1,
-            "ssim": self.ssim,
-            "kl": self.kl,
-            "rec": self.rec,
-            "total": self.total,
+            "l1": float(self.l1),
+            "ssim": float(self.ssim),
+            "kl": float(self.kl),
+            "rec": float(self.rec),
+            "total": float(self.total),
             "beta": self.beta,
-            "mask_empty": self.mask_empty,
+            "mask_empty": bool(self.mask_empty),
         }
 
 
@@ -892,23 +950,24 @@ def vae_loss(
         raise ValueError(f"beta must be finite, got {beta}")
     with no_autocast(recon.device.type):
         mask4 = _as_4d(mask)
-        empty = bool((mask4.sum() == 0).all())
+        mask_empty = (mask4.sum() == 0).all()
         l1 = masked_l1(target, recon, mask4)
         ssim = masked_ssim(target, recon, mask_eroded, ssim_window, sigma)
-        if empty:
-            l1, ssim = l1.detach() * 0.0, ssim * 0.0
-            logger.warning("empty sector mask in batch: reconstruction terms set to 0")
+        # zero the reconstruction terms on-device for an empty mask (``_masked_mean`` already
+        # returns 0); the warning is raised once per epoch by the training/validation loops
+        l1 = torch.where(mask_empty, l1.detach() * 0.0, l1)
+        ssim = torch.where(mask_empty, ssim * 0.0, ssim)
         kl = kl_gaussian(mu, logvar)
         rec = l1 + eta * ssim
         total = rec + beta * kl
     breakdown = LossBreakdown(
-        float(l1.detach()),
-        float(ssim.detach()),
-        float(kl.detach()),
-        float(rec.detach()),
-        float(total.detach()),
+        l1.detach(),
+        ssim.detach(),
+        kl.detach(),
+        rec.detach(),
+        total.detach(),
         float(beta),
-        empty,
+        mask_empty,
     )
     return breakdown, total
 
@@ -972,9 +1031,7 @@ def prepare_batch_on_device(
     m = t // k
     windows = frames.reshape(b * m, k, size, size)
     target = windows.reshape(b * m * k, 1, size, size)
-    mean = mean.to(device).view(1, 1, 3, 1, 1)
-    std = std.to(device).view(1, 1, 3, 1, 1)
-    x = ((windows.unsqueeze(2) - mean) / std).reshape(b * m * k, 3, size, size)
+    x = B.to_encoder_input(windows.unsqueeze(2), mean, std).reshape(b * m * k, 3, size, size)
     mask = mask.repeat_interleave(m, dim=0)
     labels = batch.get("label", [])
     labels = labels.tolist() if torch.is_tensor(labels) else list(labels)

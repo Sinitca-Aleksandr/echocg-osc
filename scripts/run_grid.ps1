@@ -40,7 +40,9 @@ try {
 
     function Invoke-Train([string]$Backbone, [string]$Decoder, [double]$Beta) {
         $name = "$Backbone-$Decoder-beta$Beta-seed$Seed"
-        if (Test-Path -LiteralPath "runs/$name/checkpoints/last.pt") {
+        # COMPLETE is written after the final epoch; last.pt exists after every epoch, so it
+        # cannot tell a finished run from an interrupted one.
+        if (Test-Path -LiteralPath "runs/$name/COMPLETE") {
             Write-Host "[skip] $name already trained"
             return $name
         }

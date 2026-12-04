@@ -76,11 +76,6 @@ def echoview_index(key: str) -> int:
         raise ValueError(f"{key!r} is not one of the 23 ECHOVIEW view keys") from e
 
 
-def view_name(view: str) -> str:
-    """Display name of a designated view."""
-    return VIEW9_NAMES[view_index(view)]
-
-
 # ----- ECHOVIEW (Zhang et al.) view-key mapping ------------------------------------------------
 ECHOVIEW_KEYS: Final[tuple[str, ...]] = (
     "plax_plax",

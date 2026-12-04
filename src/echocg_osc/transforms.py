@@ -36,6 +36,7 @@ from monai.data import CacheDataset, ImageReader, MetaTensor, SmartCacheDataset
 from monai.transforms import (
     CastToTyped,
     Compose,
+    Lambda,
     LoadImaged,
     MapTransform,
     RandAffined,
@@ -607,3 +608,53 @@ def make_cached_dataset(
                 "(pass a flat chain whose first transform loads the image)"
             )
     return dataset
+
+
+def compose_cached_dataset(
+    raw: Dataset,
+    *,
+    split: str,
+    image_size: int,
+    frames_per_clip: int,
+    frame_stride: int = 1,
+    cache_dtype: Any = np.uint8,
+    with_mask: bool = False,
+    augment: bool | None = None,
+    windows_per_clip: int = 1,
+    sector: SectorConfig | None = None,
+    cache_rate: float = 1.0,
+    cache_num: int | None = None,
+    replace_rate: float = 0.0,
+    num_workers: int = 0,
+    num_replace_workers: int = 1,
+    seed: int = 42,
+) -> Dataset:
+    """Compose one split's cached dataset: the full chain, the output adapter and the cache.
+
+    The ONE composition shared by the corpus loaders' ``build_dataset`` (MIMIC-IV-ECHO and
+    CAMEO), so their preprocessing cannot drift apart: :func:`build_transform_chain` for the
+    split, the ``clip_and_label`` / ``clip_mask_label`` output adapter and
+    :func:`make_cached_dataset` with the cache parameters.
+    """
+    chain = build_transform_chain(
+        split=split,
+        image_size=int(image_size),
+        k=int(frames_per_clip),
+        stride=max(1, int(frame_stride)),
+        store_dtype=np.dtype(cache_dtype),
+        with_mask=with_mask,
+        augment=augment,
+        windows_per_clip=windows_per_clip,
+        sector=sector,
+    )
+    chain.append(Lambda(clip_mask_label if with_mask else clip_and_label))
+    return make_cached_dataset(
+        raw,
+        chain,
+        cache_rate=cache_rate,
+        cache_num=cache_num,
+        replace_rate=replace_rate,
+        num_workers=num_workers,
+        num_replace_workers=num_replace_workers,
+        seed=seed,
+    )

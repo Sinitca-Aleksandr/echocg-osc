@@ -13,6 +13,7 @@ import pandas as pd
 import pydicom
 from pydicom.uid import ExplicitVRLittleEndian, generate_uid
 
+from echocg_osc.splits import mimic_dicom_relpath
 from echocg_osc.taxonomy import ECHOVIEW_KEYS
 
 FRAME_TIME_MS = 33.3
@@ -448,9 +449,16 @@ def write_clip(spec: dict, root: Path) -> Path:
     )
 
 
+def dicom_image_name(study: int, seq: int) -> str:
+    """``<study>_<seq>.dcm`` name of one DICOM (the production format, defined once)."""
+    return f"{study}_{seq:04d}.dcm"
+
+
 def dicom_relpath(spec: dict) -> str:
-    image = f"{spec['study']}_{spec['seq']:04d}.dcm"
-    return f"files/p{spec['subject'] // 1_000_000}/p{spec['subject']}/s{spec['study']}/{image}"
+    """Production MIMIC-IV-ECHO layout of one synthetic clip (delegates to ``splits``)."""
+    return mimic_dicom_relpath(
+        spec["subject"], spec["study"], dicom_image_name(spec["study"], spec["seq"])
+    )
 
 
 def dicom_path(spec: dict, root: Path) -> Path:
@@ -465,7 +473,7 @@ def clips_table() -> pd.DataFrame:
                 "subject": s["subject"],
                 "study": s["study"],
                 "seq": s["seq"],
-                "image": f"{s['study']}_{s['seq']:04d}.dcm",
+                "image": dicom_image_name(s["study"], s["seq"]),
                 "label": s["label"],
                 "no_subject": s.get("no_subject", False),
             }

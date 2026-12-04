@@ -38,10 +38,8 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
-import numpy as np
 import pandas as pd
 import pyarrow as pa
-from monai.transforms import Lambda
 from torch.utils.data import Dataset
 
 from echocg_osc.config import SectorConfig
@@ -54,15 +52,8 @@ from echocg_osc.taxonomy import (
     view9_of,
     view_index,
 )
-from echocg_osc.transforms import (
-    build_transform_chain,
-    clip_and_label,
-    clip_mask_label,
-    make_cached_dataset,
-)
+from echocg_osc.transforms import compose_cached_dataset
 
-#: Class order shared with CAMEO (the views of :data:`echocg_osc.taxonomy.VIEW9`).
-VIEWS: tuple[str, ...] = VIEW9
 DEFAULT_PROB_THRESHOLD = 0.9
 
 #: Selectable supervised label spaces: the designated views or the raw ECHOVIEW keys.
@@ -186,7 +177,7 @@ def build_mimic_datalist(
     *prob_threshold* and the label is not a reserved unknown, else ``None``;
     ``prob_threshold=None`` trusts every hard label. ``views`` (default: every class of
     the space) filters the supervised classes only -- unlabelled clips are always kept.
-    Counters (annotated DICOMs missing locally, unparsable names, unknown subjects,
+    Counters (*split*'s annotated DICOMs missing locally, unparsable names, unknown subjects,
     duplicates) come back as a dict, and one warning is printed to stderr when anything
     was skipped. The list is deterministically sorted by ``(subject_id, class index,
     image)``.
@@ -214,7 +205,7 @@ def build_mimic_datalist(
     annotations = {
         (int(r.study_id), int(r.instance_seq)): r for r in manifest.clips.itertuples(index=False)
     }
-    val_subjects = set(load_subject_splits(split_dir).get("val", []))
+    val_subjects = set(manifest.subjects["val"].tolist())
 
     entries: list[dict] = []
     for row in index.itertuples(index=False):
@@ -257,9 +248,10 @@ def build_mimic_datalist(
     index_keys = set(
         zip(index["study_id"].astype(int), index["instance_seq"].astype(int), strict=True)
     )
+    own_clips = manifest.clips[manifest.clips["split"] == split]
     counters["skipped_missing"] = sum(
-        pd.notna(r.subject_id) and (int(r.study_id), int(r.instance_seq)) not in index_keys
-        for r in manifest.clips.itertuples(index=False)
+        (int(r.study_id), int(r.instance_seq)) not in index_keys
+        for r in own_clips.itertuples(index=False)
     )
     skipped = sum(counters.values())
     if skipped:
@@ -402,21 +394,17 @@ def build_dataset(
             label_space=label_space,
             refresh_index=refresh_index,
         )
-    chain = build_transform_chain(
+    return compose_cached_dataset(
+        raw,
         split=split,
-        image_size=int(image_size),
-        k=int(frames_per_clip),
-        stride=max(1, int(frame_stride)),
-        store_dtype=np.dtype(cache_dtype),
+        image_size=image_size,
+        frames_per_clip=frames_per_clip,
+        frame_stride=frame_stride,
+        cache_dtype=cache_dtype,
         with_mask=with_mask,
         augment=augment,
         windows_per_clip=windows_per_clip,
         sector=sector,
-    )
-    chain.append(Lambda(clip_mask_label if with_mask else clip_and_label))
-    return make_cached_dataset(
-        raw,
-        chain,
         cache_rate=cache_rate,
         cache_num=cache_num,
         replace_rate=replace_rate,
@@ -430,7 +418,6 @@ __all__ = [
     "DEFAULT_PROB_THRESHOLD",
     "LABEL_SPACE_CLASSES",
     "LabelSpace",
-    "VIEWS",
     "MimicEchoDataset",
     "build_dataset",
     "build_mimic_datalist",

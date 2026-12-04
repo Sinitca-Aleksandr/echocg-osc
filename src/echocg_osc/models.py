@@ -97,6 +97,19 @@ def backbone_stats(model: nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
     return torch.tensor(mean, dtype=torch.float32), torch.tensor(std, dtype=torch.float32)
 
 
+def to_encoder_input(frames: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
+    """Replicate single-channel frames to three channels and normalise with the backbone stats.
+
+    ``frames`` is ``[..., 1, H, W]`` (any number of leading batch/window dimensions) in [0, 1];
+    ``mean``/``std`` are the :func:`backbone_stats` values (shape ``[3]``, any device). The
+    result is ``[..., 3, H, W]`` on the frames' device. The ONE encoder-input recipe, shared
+    by training batch preparation and export so the two cannot drift apart.
+    """
+    mean = mean.to(frames.device).reshape(3, 1, 1)
+    std = std.to(frames.device).reshape(3, 1, 1)
+    return (frames - mean) / std
+
+
 # ----- variational autoencoder (regime a) ------------------------------------------------------
 #: name -> (initial channels, convolutions per stage); channels halve after each of 5 stages.
 DECODERS: dict[str, tuple[int, int]] = {"D1": (32, 1), "D2": (128, 1), "D3": (256, 2)}
