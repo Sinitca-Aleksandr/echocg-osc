@@ -1,1 +1,81 @@
 # echocg-osc
+
+Code for the article on reliability-aware open-set echocardiographic view classification.
+Block 1 implements training regime (a): a variational autoencoder (ImageNet backbone + latent
+head, shared convolutional decoder) over the nine-view ECHOVIEW clips of MIMIC-IV-ECHO.
+
+## Installation
+
+```powershell
+uv sync --python 3.11          # torch cu128 wheel (Linux/Windows); CPU-only is fine for tests
+uv run pytest                  # ruff check src tests / ruff format --check / pytest
+```
+
+## Environment
+
+Copy `.env.template` to `.env` and fill in the paths (the process environment wins):
+
+| Variable | Content |
+|---|---|
+| `DATASET_MIMIC_IV_ECHO_PATH` | MIMIC-IV-ECHO root: `files/pNN/p<subject>/s<study>/*.dcm` and `echo-study-list.csv` |
+| `DATASET_ECHO_VIEW_PATH` | ECHOVIEW root with `MIMIC_ECHO_View_Classifications.csv` |
+| `DATASET_CAMEO_PATH` | CAMEO root (optional; read through the committed `split.csv` / `manifest.csv`) |
+
+Derived artefacts live under the gitignored `data/` (split manifests: they contain subject ids)
+and `runs/` (training runs).
+
+## Command order
+
+```powershell
+uv run echocg split                                   # patient-level 80/20 manifests -> data/splits/mimic-nine-view
+uv run echocg inspect-masks --split val --n 50        # PNG overlays for visual QA of the sector masks
+uv run echocg train --backbone resnet18 --decoder D2 --beta 0.001 --name r18-D2-b1e-3
+uv run echocg export-embeddings runs/r18-D2-b1e-3 --split val
+.\scripts\run_grid.ps1 -Stage All                     # beta sweep -> decoder -> backbone (artifacts/paper/*)
+```
+
+`configs/base.yaml` holds every hyperparameter; CLI flags and `--set key=value` override it.
+Each run directory contains `config.yaml`, `metrics.jsonl`, `cache_hash.jsonl`,
+`checkpoints/{best,last}.pt`, `recon/`, `env.txt` and `train.log`.
+
+## Datasets (MONAI)
+
+Both corpora expose the same two layers: a raw `Dataset` of
+`{"image": <dicom path>, "label": int | None}` items and a `build_dataset()` that wraps it in a
+MONAI cache dataset with the full preprocessing chain. The cache holds the whole clip as uint8
+`(N, 224, 224)`; K-frame selection and augmentation run per access (train), while val/test chains
+are cached end to end.
+
+```python
+from echocg_osc.data import cameo, mimic_echo
+
+train = mimic_echo.build_dataset(data_root, "data/splits/mimic-nine-view", split="train", frames_per_clip=3, seed=0)
+clip, label = train[0]        # clip (3, 224, 224) float32 in [0, 1]; label = view index or None
+test = cameo.build_dataset(data_root, "data/cameo/split.csv", split="test", frames_per_clip=3)
+```
+
+* MIMIC-IV-ECHO splits come from `echocg split` (patient-level manifests). `label` is `None`
+  when the ECHOVIEW confidence is not above `prob_threshold` (default 0.9); such clips stay in
+  the dataset for label-free training. Batch such datasets with
+  `collate_fn=collate_cine_batches` (torch's default collate rejects `None` labels).
+* CAMEO reads the committed `split.csv` (subject-level) and `manifest.csv`
+  (`subject,view,dicom_path,frame_count,split`) next to it.
+* `with_mask=True` returns `{"image", "mask", "label"}` with the sector mask instead of a tuple;
+  `windows_per_clip=m` (val/test) stacks `m` evenly spaced windows of one clip.
+* Pass the chain as a flat list (or one `Compose`): a `Compose` nested inside another counts as
+  random for MONAI and would disable caching.
+
+## Notes
+
+* **Memory.** The whole MIMIC train split is about 45 GB as uint8 clips at 224x224. Set
+  `replace_rate > 0` (with `cache_num` clips) to use a `SmartCacheDataset` instead, or lower
+  `cache_rate`. `windows_per_epoch` repeats clips so that one epoch draws that many random
+  windows.
+* **Reproducibility.** Seeds fix the split, the model, the transform chain and the loader.
+  `SmartCacheDataset` swaps clips between epochs in a seeded order; `cache_hash.jsonl` records
+  the cache composition of every epoch.
+* **Sector masks.** The mask comes from the DICOM Ultrasound Region Calibration module when it
+  passes the sanity checks, else from a threshold on the frames, else the full frame; the source
+  is kept per clip (`mask_source`) and its share over the train cache is written to `env.txt`.
+* **Throughput gate** before a long run: `uv run echocg train ... --max-epochs 2` and check that
+  `train_data_wait_frac` stays low.

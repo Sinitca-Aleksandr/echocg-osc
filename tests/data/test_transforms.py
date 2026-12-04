@@ -1,0 +1,247 @@
+import numpy as np
+import pytest
+import torch
+from monai.data import CacheDataset, SmartCacheDataset
+from monai.transforms import Compose, Lambda, LoadImaged, RandomizableTrait, Transform
+from torch.utils.data import default_collate
+
+from echocg_osc.data import transforms as T
+from tests.helpers import build_corpus
+
+
+@pytest.fixture(scope="module")
+def paths(tmp_path_factory) -> list[str]:
+    root = tmp_path_factory.mktemp("chain")
+    corpus = build_corpus(root)
+    return [str(p) for p in sorted((corpus["mimic_root"]).rglob("*.dcm"))]
+
+
+def _path(paths, name: str = "10000001_0001.dcm") -> str:
+    return next(p for p in paths if p.endswith(name))
+
+
+def _item(paths, name="10000001_0001.dcm", label=0):
+    return {"image": _path(paths, name), "label": label}
+
+
+def _cine(n: int) -> np.ndarray:
+    img = np.zeros((n, 3, 1), dtype=np.uint8)
+    img[:, 0, 0] = np.arange(n)  # the first pixel tells the frame index
+    return img
+
+
+# ----- reader -----------------------------------------------------------------------------------
+def test_reader_returns_native_layout_and_meta(paths):
+    reader = T.DicomCineReader(with_mask=True)
+    data, meta = reader.get_data(reader.read(_path(paths)))
+    assert data.shape == (12, 64, 80) and data.ndim == 3
+    assert meta["spatial_shape"] == [64, 80] and meta["original_channel_dim"] == "no_channel"
+    assert meta["photometric"] == "MONOCHROME2" and meta["bits_allocated"] == 8
+    assert meta["pixel_aspect"] == 1.0 and meta["mask_source"] == "dicom"
+    assert meta["sector_mask"].shape == (64, 80) and meta["sector_mask"].dtype == bool
+    assert reader.verify_suffix("a.dcm") and not reader.verify_suffix("a.png")
+    plain = T.DicomCineReader().get_data(T.DicomCineReader().read(_path(paths)))
+    assert "sector_mask" not in plain[1]
+
+
+def test_reader_handles_colour_and_single_frame(paths, tmp_path):
+    from tests.helpers import draw_sector, frames_to_bytes, sector_geometry, write_dicom
+
+    arr, meta = T.DicomCineReader().get_data(
+        T.DicomCineReader().read(_path(paths, "10000003_0001.dcm"))
+    )
+    assert arr.shape == (10, 32, 40, 3) and meta["original_channel_dim"] == 3  # YBR -> RGB
+    geom = sector_geometry(32, 40)
+    frame = draw_sector(32, 40, geom["apex"], geom["radius"], geom["half"])
+    single = write_dicom(
+        tmp_path / "single.dcm",
+        frames_to_bytes(frame[None], "MONOCHROME2"),
+        rows=32,
+        cols=40,
+        n_frames=1,
+    )
+    arr, meta = T.DicomCineReader().get_data(T.DicomCineReader().read(str(single)))
+    assert arr.shape == (1, 32, 40)
+
+
+def test_load_image_keeps_the_meta_dict(paths):
+    d = LoadImaged(keys="image", reader=T.DicomCineReader(with_mask=True), image_only=False)(
+        _item(paths)
+    )
+    assert set(d) >= {"image", "image_meta_dict", "label"}
+    assert d["image"].shape == (12, 64, 80)
+    assert "sector_mask" in d["image_meta_dict"] and "photometric" in d["image_meta_dict"]
+
+
+# ----- transforms ------------------------------------------------------------------------------
+def test_to_grayscaled_uses_the_meta_dict(paths):
+    d = LoadImaged(keys="image", reader=T.DicomCineReader(), image_only=False)(_item(paths))
+    out = T.ToGrayscaled(keys="image")(d)
+    assert out["image"].shape == (12, 64, 80) and out["image"].dtype == torch.float32
+    assert 0.0 <= float(out["image"].min()) and float(out["image"].max()) <= 255.0
+    assert float(out["image"].max()) == pytest.approx(161.0)  # the bright sector keeps its value
+
+
+def test_sector_mask_and_pad_to_squared(paths):
+    d = LoadImaged(keys="image", reader=T.DicomCineReader(with_mask=True), image_only=False)(
+        _item(paths)
+    )
+    d = T.SectorMaskd(keys="image")(T.ToGrayscaled(keys="image")(d))
+    d = T.PadToSquared(keys=("image", "mask"))(d)
+    assert d["image"].shape == (12, 80, 80) and d["mask"].shape == (1, 80, 80)
+    assert "sector_mask" not in d["image_meta_dict"] and d["mask_source"] == "dicom"
+    assert d["image"][:, :8].count_nonzero() == 0  # the padded band is black
+    assert d["mask"][:, :8].count_nonzero() == 0  # and the mask is padded with zeros
+
+
+def test_select_k_frames_fixed_start_and_stride():
+    out = T.SelectKFramesd("image", k=3, stride=2)({"image": _cine(10)})
+    assert out["frame_indices"] == [0, 2, 4] and out["image"][:, 0, 0].tolist() == [0, 2, 4]
+
+
+def test_select_k_frames_clamps_start_and_stride():
+    out = T.SelectKFramesd("image", k=3, stride=3, start=100)({"image": _cine(10)})
+    assert out["frame_indices"] == [3, 6, 9]  # start clamped so the selection fits
+    out = T.SelectKFramesd("image", k=5, stride=3)({"image": _cine(10)})
+    assert out["frame_indices"] == [0, 2, 4, 6, 8]  # stride clamped to (n - 1) // (k - 1)
+    out = T.SelectKFramesd("image", k=3, stride=1)({"image": _cine(2)})
+    assert out["frame_indices"] == [0, 1, 0]  # cyclic tiling of a short clip
+    with pytest.raises(ValueError, match="frames-leading"):
+        T.SelectKFramesd("image", k=1)({"image": np.zeros((3, 1), np.uint8)})
+
+
+def test_select_k_frames_evenly_spaced_windows():
+    sel = T.SelectKFramesd("image", k=3, stride=1, windows_per_clip=4)
+    picked = sel.select(12)  # last valid start = 9 -> starts 0, 3, 6, 9
+    assert picked == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+    assert sel.select(4)[:3] == [0, 1, 2] and len(sel.select(4)) == 12  # one start, repeated
+    assert len(sel.select(2)) == 12 and len(sel.select(1)) == 12
+    assert T.SelectKFramesd("image", k=2, stride=1, windows_per_clip=3).select(5) == [
+        0,
+        1,
+        2,
+        3,
+        3,
+        4,
+    ]
+    with pytest.raises(ValueError, match="windows_per_clip"):
+        T.SelectKFramesd("image", k=1, windows_per_clip=0)
+
+
+def test_rand_select_k_frames_draws_fresh_starts():
+    sel = T.RandSelectKFramesd("image", k=3, stride=1)
+    sel.set_random_state(seed=0)
+    starts = [sel({"image": _cine(10)})["frame_indices"][0] for _ in range(60)]
+    assert set(starts) <= set(range(8)) and len(set(starts)) > 1
+    assert isinstance(sel, RandomizableTrait)
+    assert not isinstance(T.SelectKFramesd("image", k=3), RandomizableTrait)
+
+
+def test_adapters_keep_none_labels_and_masks():
+    clip = torch.rand(3, 8, 8)
+    assert T.clip_and_label({"image": clip, "label": 4})[1] == 4
+    assert T.clip_and_label({"image": clip, "label": None})[1] is None
+    assert T.clip_and_label({"image": clip.numpy(), "label": 4})[0].dtype == torch.float32
+    out = T.clip_mask_label({"image": clip, "mask": torch.ones(1, 8, 8), "label": None})
+    assert set(out) == {"image", "mask", "label"} and out["mask"].dtype == torch.bool
+    assert out["mask"].shape == (8, 8) and out["label"] is None
+
+
+def test_chain_layout_per_split():
+    train = T.build_transform_chain("train", image_size=224, k=3, stride=1)
+    assert isinstance(train[0], LoadImaged)
+    assert isinstance(train[1], T.ToGrayscaled)
+    assert isinstance(train[-1], T.ToTensord)
+    assert sum(isinstance(t, RandomizableTrait) for t in train) == 4  # selection, 2 flips, affine
+    plain = T.build_transform_chain("train", 224, 3, 1, augment=False)
+    assert sum(isinstance(t, RandomizableTrait) for t in plain) == 1
+    masked = T.build_transform_chain("train", 224, 3, 1, with_mask=True)
+    assert sum(isinstance(t, RandomizableTrait) for t in masked) == 1  # no augmentation with a mask
+    val = T.build_transform_chain("val", 224, 3, 1)
+    assert isinstance(val[1], T.ToGrayscaled) and not any(
+        isinstance(t, RandomizableTrait) for t in val
+    )
+    with pytest.raises(ValueError, match="split must be"):
+        T.build_transform_chain("training", 224, 3, 1)
+    with pytest.raises(ValueError, match="only defined for val/test"):
+        T.build_transform_chain("train", 224, 3, 1, windows_per_clip=4)
+
+
+def test_train_chain_picks_windows_and_scales_to_unit_range(paths):
+    chain = Compose(T.build_transform_chain("train", 64, 3, 1, augment=False))
+    chain.set_random_state(seed=0)
+    out = chain(_item(paths, label=1))
+    clip = out["image"].as_tensor()
+    assert clip.shape == (3, 64, 64) and clip.dtype == torch.float32
+    assert 0.0 <= float(clip.min()) and float(clip.max()) <= 1.0
+    assert float(clip.max()) == pytest.approx(161 / 255, abs=1e-2)
+    assert out["frame_indices"][1] == out["frame_indices"][0] + 1  # consecutive frames
+
+
+# ----- cache datasets --------------------------------------------------------------------------
+def test_make_cached_dataset_variants(paths):
+    names = ("10000001_0001.dcm", "10000001_0002.dcm", "10000004_0001.dcm", "10000007_0001.dcm")
+    raw = [_item(paths, name, label=i) for i, name in enumerate(names)]
+    chain = T.build_transform_chain("train", 32, 3, 1, augment=False) + [Lambda(T.clip_and_label)]
+    ds = T.make_cached_dataset(raw, chain, num_workers=2, seed=0)
+    assert isinstance(ds, CacheDataset) and len(ds) == 4
+    clip, label = ds[0]
+    assert clip.shape == (3, 32, 32) and label == 0
+
+    repeated = T.make_cached_dataset(raw, chain, repeats=3, seed=0)
+    assert isinstance(repeated, T.RepeatedDataset) and len(repeated) == 12
+    assert repeated[4][1] == 0 and repeated[0][1] == 0
+
+    smart = T.make_cached_dataset(
+        raw, chain, cache_num=3, replace_rate=0.34, num_workers=2, num_replace_workers=2, seed=0
+    )
+    assert isinstance(smart, SmartCacheDataset) and len(smart) == 3
+    smart.start()
+    first = [it["image_meta_dict"]["filename_or_obj"] for it in smart._cache]
+    smart.update_cache()
+    second = [it["image_meta_dict"]["filename_or_obj"] for it in smart._cache]
+    smart.shutdown()
+    assert set(first) != set(second)
+    with pytest.raises(ValueError, match="repeats"):
+        T.RepeatedDataset(ds, 1)
+
+
+def test_make_cached_dataset_accepts_a_compose_but_rejects_a_nested_one(paths):
+    names = ("10000001_0001.dcm", "10000001_0002.dcm")
+    raw = [_item(paths, name, label=i) for i, name in enumerate(names)]
+    flat = T.build_transform_chain("train", 32, 3, 1, augment=False) + [Lambda(T.clip_and_label)]
+    composed = T.make_cached_dataset(raw, Compose(flat), num_workers=2)
+    assert torch.is_tensor(composed._cache[0]["image"])  # the clip, not the path, is cached
+
+    nested = Compose([Compose(flat)])  # the inner Compose counts as Randomizable: boundary at 0
+
+    def is_random_or_no_transform(t) -> bool:
+        return isinstance(t, RandomizableTrait) or not isinstance(t, Transform)
+
+    assert nested.get_index_of_first(is_random_or_no_transform) == 0
+    assert Compose(flat).get_index_of_first(is_random_or_no_transform) > 0
+    with pytest.raises(RuntimeError, match="raw datalist entries"):
+        T.make_cached_dataset(raw, nested, num_workers=2)
+
+
+def test_evenly_spaced():
+    assert T.evenly_spaced(10, 1) == [0] and T.evenly_spaced(10, 3) == [0, 4, 9]
+    assert T.evenly_spaced(3, 8) == [0, 1, 2]
+
+
+def test_collate_keeps_none_labels():
+    clip = torch.rand(3, 8, 8)
+    labelled = T.collate_cine_batches([(clip, 4), (clip, 1)])
+    assert labelled[0].shape == (2, 3, 8, 8) and torch.equal(labelled[1], torch.tensor([4, 1]))
+    mixed = T.collate_cine_batches([(clip, 4), (clip, None)])
+    assert mixed[0].shape == (2, 3, 8, 8) and mixed[1] == [4, None]
+    dicts = T.collate_cine_batches(
+        [
+            {"image": clip, "mask": torch.ones(8, 8, dtype=torch.bool), "label": None},
+            {"image": clip, "mask": torch.ones(8, 8, dtype=torch.bool), "label": 2},
+        ]
+    )
+    assert dicts["image"].shape == (2, 3, 8, 8) and dicts["mask"].shape == (2, 8, 8)
+    assert dicts["label"] == [None, 2]
+    with pytest.raises((TypeError, RuntimeError)):  # torch's default collate rejects None labels
+        default_collate([(clip, 4), (clip, None)])

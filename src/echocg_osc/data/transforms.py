@@ -1,0 +1,631 @@
+"""MONAI transform pipelines for cine DICOM data (MIMIC-IV-ECHO, CAMEO), MONAI 1.6.
+
+Same skeleton as the EchoView reference chain: pydicom read of the full cine ->
+grayscale -> resize -> uint8 cast -> K-frame selection -> intensity scaling ->
+(train) flips + small affine -> tensor. Kept from this repository's design:
+
+- :class:`DicomCineReader` (the reference's pydicom-backed ``ImageReader``) also resolves the
+  clip's sector mask from the DICOM Ultrasound Region Calibration module (threshold on the
+  pixels as fallback, full frame last) and reports its source;
+- frames are padded to a physical square before the resize, so 708x1016 cines are not squashed;
+- grayscale conversion handles MONOCHROME1 and more than 8 bits besides the RGB luma;
+- intensity scaling is the fixed 0..255 -> [0, 1] map (not a per-clip min/max), as the
+  reconstruction target of the study is defined in [0, 1].
+
+Verified MONAI 1.6 behaviour this module relies on (checked against the pinned install):
+
+- the built-in ``PydicomReader`` mangles multiframe ultrasound DICOMs, hence the custom reader;
+  the cine is kept as ``(N, H, W)`` frames-leading throughout, and ``Resized`` treats such an
+  array as a batch of frames (``img.ndim - 1`` spatial dims), as ``RandFlipd``/``RandAffined``
+  treat the K selected frames as channels of one 2-D image (one random transform per access);
+- ``CacheDataset`` caches outcomes BEFORE the first ``Randomizable`` transform and runs the
+  rest per access: for train the first random is the random-start frame selection (the cache
+  holds the whole preprocessed clip), for val/test nothing is random and the entire chain is
+  cached.
+"""
+
+from __future__ import annotations
+
+from typing import Any
+
+import numpy as np
+import pydicom
+import torch
+from monai.config.type_definitions import PathLike
+from monai.data import CacheDataset, ImageReader, MetaTensor, SmartCacheDataset
+from monai.transforms import (
+    CastToTyped,
+    Compose,
+    LoadImaged,
+    MapTransform,
+    RandAffined,
+    RandFlipd,
+    Randomizable,
+    Resized,
+    ScaleIntensityRanged,
+    ToTensord,
+)
+from monai.utils import ensure_tuple
+from torch.utils.data import Dataset, default_collate
+
+from echocg_osc.config import SectorConfig
+from echocg_osc.data import sector as sector_lib
+
+_DCM_SUFFIXES = (".dcm", ".dicom")
+
+#: BT.601 luma weights for RGB -> grayscale.
+LUMA = (0.299, 0.587, 0.114)
+
+
+# ----- pure helpers ------------------------------------------------------------------------------
+def to_grayscale(
+    frame: np.ndarray,
+    photometric: str,
+    bits_allocated: int,
+    smallest: int | None = None,
+    largest: int | None = None,
+) -> np.ndarray:
+    """Convert one decoded frame (uint8/uint16, ``[H,W]`` or ``[H,W,3]``) to float32 in [0, 1].
+
+    Colour frames (pydicom already turned ``YBR_*`` into RGB) become BT.601 luma. More than
+    8 bits are rescaled by ``Smallest/LargestImagePixelValue`` when valid, else by the type
+    maximum. ``MONOCHROME1`` is inverted so that bright means high echo amplitude.
+    """
+    if frame.ndim == 3 and frame.shape[-1] == 1:
+        frame = frame[..., 0]  # single sample per pixel with a trailing axis
+    if frame.ndim == 3:
+        img = frame.astype(np.float32) @ np.asarray(LUMA, dtype=np.float32) / 255.0
+    else:
+        img = frame.astype(np.float32)
+        if bits_allocated > 8:
+            if smallest is not None and largest is not None and largest > smallest:
+                img = (img - float(smallest)) / float(largest - smallest)
+            else:
+                img /= float(np.iinfo(frame.dtype).max)
+        else:
+            img /= 255.0
+    if str(photometric).upper() == "MONOCHROME1":
+        img = 1.0 - img
+    return np.clip(img, 0.0, 1.0)
+
+
+def _spacing_holder(ds: pydicom.Dataset) -> pydicom.Dataset | None:
+    """Dataset or region item carrying ``PhysicalDeltaX/Y`` (they normally sit in region items)."""
+    if ds.get("PhysicalDeltaX") is not None:
+        return ds
+    candidates: list[Any] = [ds.get("SequenceOfUltrasoundRegions")]
+    for key in ("SharedFunctionalGroupsSequence", "PerFrameFunctionalGroupsSequence"):
+        groups = ds.get(key)
+        if groups is not None and len(groups) > 0:
+            candidates.append(groups[0].get("SequenceOfUltrasoundRegions"))
+    for seq in candidates:
+        if seq is None:
+            continue
+        for item in seq:
+            if item.get("PhysicalDeltaX") is not None:
+                return item
+    return None
+
+
+def physical_aspect(ds: pydicom.Dataset, tolerance: float = 0.02) -> float:
+    """Pixel aspect (physical width / height of a pixel) used for padding.
+
+    Returns ``PhysicalDeltaX / PhysicalDeltaY`` when both are positive and differ by more than
+    *tolerance* (anisotropic pixels), else ``1.0`` (square pixels, pad by pixel counts). The
+    deltas are read from the dataset or from its ultrasound region items.
+    """
+    holder = _spacing_holder(ds)
+    if holder is None:
+        return 1.0
+    dx, dy = holder.get("PhysicalDeltaX"), holder.get("PhysicalDeltaY")
+    if dx is None or dy is None:
+        return 1.0
+    dx, dy = float(dx), float(dy)
+    if dx <= 0 or dy <= 0:
+        return 1.0
+    aspect = dx / dy
+    return aspect if abs(aspect - 1.0) > tolerance else 1.0
+
+
+def pad_to_square_spec(width: int, height: int, aspect: float = 1.0) -> tuple[int, int, int, int]:
+    """``(top, bottom, left, right)`` padding that makes an ``height x width`` frame square.
+
+    A pixel is *aspect* times wider than tall; padding is split evenly, the larger half at the
+    end so that no padding is needed for a frame that is already square.
+    """
+    if width < 1 or height < 1:
+        raise ValueError(f"degenerate frame shape {(height, width)}")
+    side = max(width * aspect, float(height))
+    out_w = max(width, int(round(side / aspect)))
+    out_h = max(height, int(round(side)))
+    pad_x, pad_y = out_w - width, out_h - height
+    return pad_y // 2, pad_y - pad_y // 2, pad_x // 2, pad_x - pad_x // 2
+
+
+def evenly_spaced(n_positions: int, m: int) -> list[int]:
+    """*m* sorted, unique positions evenly spaced over ``range(n_positions)``.
+
+    With fewer positions than *m*, every position is returned (the count is then below *m*).
+    """
+    if m < 1:
+        raise ValueError("m must be >= 1")
+    if m > n_positions:
+        return list(range(n_positions))
+    return sorted({int(round(x)) for x in np.linspace(0, n_positions - 1, m)})
+
+
+# ----- reader ------------------------------------------------------------------------------------
+class DicomCineReader(ImageReader):
+    """pydicom-backed MONAI ``ImageReader`` for multiframe cine DICOMs.
+
+    Reads the FULL file (never ``stop_before_pixels``) and returns the pixel
+    array in its native pydicom layout: ``(N, H, W)`` for MONOCHROME clips,
+    ``(N, H, W, 3|4)`` for color clips (pydicom 3 auto-converts YBR
+    photometric interpretations to RGB via BT.601).
+
+    ``meta`` carries what the later transforms need: photometric interpretation
+    and bit depth for the grayscale step, the physical pixel aspect for
+    pad-to-square and -- with ``with_mask`` -- the clip's sector mask (from the
+    DICOM region calibration module, else a threshold on the pixels, else the
+    full frame) together with its source (``dicom`` / ``image`` / ``full``).
+    """
+
+    def __init__(self, with_mask: bool = False, sector: SectorConfig | None = None) -> None:
+        self.with_mask = bool(with_mask)
+        self.sector = sector or SectorConfig()
+
+    def verify_suffix(self, filename: Any) -> bool:
+        return all(str(name).lower().endswith(_DCM_SUFFIXES) for name in ensure_tuple(filename))
+
+    def read(self, data: PathLike | list[PathLike]):
+        names = ensure_tuple(data)
+        imgs = [pydicom.dcmread(str(name)) for name in names]
+        return imgs if len(imgs) > 1 else imgs[0]
+
+    def get_data(self, img) -> tuple[np.ndarray, dict]:
+        arr = np.asarray(img.pixel_array)
+        if arr.ndim == 2:  # single-frame file -> N=1
+            arr = arr[None]
+        if arr.ndim == 4 and arr.shape[-1] in (3, 4):
+            original_channel_dim: Any = int(arr.shape[-1])
+        elif arr.ndim == 3:
+            original_channel_dim = "no_channel"
+        else:
+            raise ValueError(
+                f"cine DICOM must have shape (N, H, W) or (N, H, W, 3|4); got {arr.shape}"
+            )
+        smallest = img.get("SmallestImagePixelValue")
+        largest = img.get("LargestImagePixelValue")
+        meta: dict = {
+            "spatial_shape": [int(arr.shape[1]), int(arr.shape[2])],
+            "original_channel_dim": original_channel_dim,
+            "space": "RAS",
+            "photometric": str(img.get("PhotometricInterpretation", "")),
+            "bits_allocated": int(img.get("BitsAllocated", 8)),
+            "smallest": int(smallest) if smallest is not None else None,
+            "largest": int(largest) if largest is not None else None,
+            "pixel_aspect": physical_aspect(img),
+        }
+        if self.with_mask:
+            gray = self._grayscale_samples(arr, meta)
+            mask, source = sector_lib.resolve_mask(
+                img, gray, tuple(meta["spatial_shape"]), self.sector
+            )
+            meta["sector_mask"] = mask
+            meta["mask_source"] = source
+        return arr, meta
+
+    @staticmethod
+    def _grayscale_samples(arr: np.ndarray, meta: dict) -> np.ndarray:
+        """Up to three frames as uint8 grayscale, the input of the threshold-based mask fallback."""
+        idx = sorted({0, arr.shape[0] // 2, arr.shape[0] - 1})
+        frames = [
+            to_grayscale(
+                arr[i],
+                meta["photometric"],
+                meta["bits_allocated"],
+                meta["smallest"],
+                meta["largest"],
+            )
+            for i in idx
+        ]
+        return np.rint(np.stack(frames) * 255.0).astype(np.uint8)
+
+
+# ----- transforms --------------------------------------------------------------------------------
+class ToGrayscaled(MapTransform):
+    """``(N, H, W, 3|4) -> (N, H, W)`` float32 on the 0..255 scale with the fixed
+    0.299/0.587/0.114 luma weights; ``(N, H, W)`` input is only rescaled (16-bit) or
+    inverted (MONOCHROME1). Kept on the 0..255 scale so the uint8 cast keeps the full range.
+
+    The photometric interpretation and bit depth are read from ``"<key>_meta_dict"``, which
+    :class:`DicomCineReader` fills and ``LoadImaged(image_only=False)`` stores.
+    """
+
+    def __init__(self, keys, allow_missing_keys: bool = False) -> None:
+        super().__init__(keys, allow_missing_keys)
+
+    def __call__(self, data):
+        d = dict(data)
+        for key in self.key_iterator(d):
+            meta = d[f"{key}_meta_dict"]
+            frames = [
+                to_grayscale(
+                    frame,
+                    meta["photometric"],
+                    meta["bits_allocated"],
+                    meta["smallest"],
+                    meta["largest"],
+                )
+                for frame in np.asarray(d[key])
+            ]
+            d[key] = torch.as_tensor(
+                np.clip(np.stack(frames) * 255.0, 0.0, 255.0), dtype=torch.float32
+            )
+        return d
+
+
+class SectorMaskd(MapTransform):
+    """Move the clip's sector mask from ``"<key>_meta_dict"`` to ``"mask"`` as float ``(1, H, W)``.
+
+    The mask is native resolution; later transforms pad and resize it with the frames.
+    """
+
+    def __init__(self, keys="image", allow_missing_keys: bool = False) -> None:
+        super().__init__(keys, allow_missing_keys)
+
+    def __call__(self, data):
+        d = dict(data)
+        for key in self.key_iterator(d):
+            meta = d[f"{key}_meta_dict"]
+            mask = meta.pop("sector_mask")
+            d["mask"] = torch.as_tensor(np.asarray(mask, dtype=np.float32))[None]
+            d["mask_source"] = meta.pop("mask_source")
+        return d
+
+
+class PadToSquared(MapTransform):
+    """Pad the last two axes of ``(N, H, W)`` frames (and the mask) to a physical square.
+
+    A pixel is ``pixel_aspect`` (from ``"<key>_meta_dict"``) times wider than tall; black
+    padding is split evenly so the sector keeps its true proportions through the resize.
+    """
+
+    def __init__(self, keys, allow_missing_keys: bool = False) -> None:
+        super().__init__(keys, allow_missing_keys)
+
+    def __call__(self, data):
+        d = dict(data)
+        aspect = float(d[f"{self.keys[0]}_meta_dict"].get("pixel_aspect", 1.0))
+        for key in self.key_iterator(d):
+            img = d[key]
+            height, width = img.shape[-2:]
+            top, bottom, left, right = pad_to_square_spec(int(width), int(height), aspect)
+            pad = (left, right, top, bottom)
+            if isinstance(img, torch.Tensor):
+                d[key] = torch.nn.functional.pad(img, pad)
+            else:
+                pad_width = [(0, 0)] * (img.ndim - 2) + [(top, bottom), (left, right)]
+                d[key] = np.pad(img, pad_width)
+        return d
+
+
+class SelectKFramesd(MapTransform):
+    """Select K frames from a ``(N, H, W)`` clip: sequential indices with a stride (fixed start).
+
+    Index rule (frame count ``n`` comes from the LOADED PIXELS):
+
+    - ``eff_stride = stride``, clamped to ``max(1, (n-1)//(k-1))`` when ``k > 1`` and
+      ``n < (k-1)*stride + 1``;
+    - ``last = max(0, n - (k-1)*eff_stride - 1)`` is the latest admissible start;
+    - ``windows_per_clip = 1``: the fixed ``start`` clamped to ``last``;
+      ``windows_per_clip = m > 1``: ``m`` windows whose starts are evenly spaced over
+      ``[0, last]`` (validation / export), stacked frame-leading as ``(m*k, H, W)``; a clip
+      too short for ``m`` distinct windows repeats its first ones, so the count is always ``m``;
+    - ``indices = (start + eff_stride * arange(k)) % n`` -- for ``n < k`` this is a
+      deterministic cyclic tiling.
+
+    Also writes the audit key ``"frame_indices"`` (list of ints) into the result dict.
+    """
+
+    def __init__(
+        self,
+        keys,
+        k: int,
+        stride: int = 1,
+        start: int = 0,
+        windows_per_clip: int = 1,
+    ) -> None:
+        super().__init__(keys)
+        if int(k) < 1:
+            raise ValueError(f"k must be >= 1, got {k}")
+        if int(windows_per_clip) < 1:
+            raise ValueError(f"windows_per_clip must be >= 1, got {windows_per_clip}")
+        self.k = int(k)
+        self.stride = max(1, int(stride))
+        self.start = int(start)
+        self.windows_per_clip = int(windows_per_clip)
+
+    def select(self, n: int) -> list[int]:
+        stride = self.stride
+        if self.k > 1 and n < (self.k - 1) * stride + 1:
+            stride = max(1, (n - 1) // (self.k - 1))
+        last = max(0, n - (self.k - 1) * stride - 1)
+        if self.windows_per_clip > 1:
+            starts = evenly_spaced(last + 1, self.windows_per_clip)
+            # always exactly m windows, so clips of one batch share one shape
+            starts = [starts[i % len(starts)] for i in range(self.windows_per_clip)]
+        else:
+            starts = [self._draw_start(last)]
+        offsets = stride * np.arange(self.k)
+        return [int(i) for start in starts for i in (start + offsets) % n]
+
+    def _draw_start(self, last: int) -> int:
+        return int(min(max(self.start, 0), last))
+
+    def __call__(self, data):
+        d = dict(data)
+        for key in self.key_iterator(d):
+            img = d[key]
+            if img.ndim < 3:
+                raise ValueError(
+                    f"expected a frames-leading (N, H, W) clip, got {tuple(img.shape)}"
+                )
+            picked = self.select(int(img.shape[0]))
+            d[key] = img[picked]
+            d["frame_indices"] = picked
+        return d
+
+
+class RandSelectKFramesd(Randomizable, SelectKFramesd):
+    """``SelectKFramesd`` with a fresh random start per access (train).
+
+    It is the first ``Randomizable`` of the train chain, so ``CacheDataset`` caches everything
+    before it (the whole clip) and runs the selection and the augmentation per ``__getitem__``.
+    """
+
+    def __init__(self, keys: str = "image", k: int = 1, stride: int = 1) -> None:
+        Randomizable.__init__(self)
+        SelectKFramesd.__init__(self, keys, k=k, stride=stride)
+        self._start = 0
+        self.set_random_state()
+
+    def randomize(self, last: int) -> None:
+        self._start = int(self.R.randint(0, int(last) + 1))
+
+    def _draw_start(self, last: int) -> int:
+        self.randomize(last)
+        return self._start
+
+
+def clip_and_label(d: dict) -> tuple[torch.Tensor, int | None]:
+    """``{"image": clip, "label": int | None}`` -> ``(clip (m*k, H, W) float32, label)``.
+
+    The label stays ``None`` when the clip has no trusted view label.
+    """
+    clip = d["image"]
+    if isinstance(clip, MetaTensor):
+        clip = clip.as_tensor()
+    label = d["label"]
+    return torch.as_tensor(clip).to(torch.float32), None if label is None else int(label)
+
+
+def _collate_labels(labels: list) -> torch.Tensor | list:
+    """An int tensor when every clip is labelled, else a list keeping ``None``."""
+    if all(label is not None for label in labels):
+        return torch.tensor(labels, dtype=torch.int64)
+    return list(labels)
+
+
+def collate_cine_batches(batch: list) -> Any:
+    """``default_collate`` for clip items whose ``label`` may be ``None``.
+
+    Works for ``(clip, label)`` tuples and for ``{"image", "mask", "label"}`` dictionaries;
+    everything but the label is collated by torch, the label becomes an int tensor when every
+    item is labelled and a list (with ``None`` kept) otherwise -- torch's default collate
+    rejects ``None``. Pass as ``collate_fn`` to the ``DataLoader``.
+    """
+    if isinstance(batch[0], dict):
+        items = [{k: v for k, v in item.items() if k != "label"} for item in batch]
+        collated = default_collate(items)
+        collated["label"] = _collate_labels([item.get("label") for item in batch])
+        return collated
+    clips = default_collate([item[0] for item in batch])
+    return clips, _collate_labels([item[1] for item in batch])
+
+
+def clip_mask_label(d: dict) -> dict:
+    """Same, keeping the sector mask: ``{"image": clip, "mask": mask, "label": int | None}``.
+
+    The mask is one ``(H, W)`` boolean array per clip, shared by all its windows.
+    """
+    clip, label = clip_and_label(d)
+    mask = d["mask"]
+    if isinstance(mask, MetaTensor):
+        mask = mask.as_tensor()
+    return {"image": clip, "mask": torch.as_tensor(mask)[0].to(torch.float32) > 0.5, "label": label}
+
+
+def build_transform_chain(
+    split: str,
+    image_size: int,
+    k: int,
+    stride: int,
+    store_dtype: Any = np.uint8,
+    with_mask: bool = False,
+    augment: bool | None = None,
+    windows_per_clip: int = 1,
+    sector: SectorConfig | None = None,
+) -> list:
+    """The ONE ordered preprocessing chain for a split (dicts in, dicts out).
+
+    Passed whole to a MONAI cache dataset, which natively caches outcomes
+    before the first ``Randomizable`` transform and runs the rest per access:
+
+    - train: ``RandSelectKFramesd`` is the first random, so the cache holds the
+      whole preprocessed clip ``(N, image_size, image_size)`` and frame selection
+      + augmentation run fresh per ``__getitem__``;
+    - val/test: nothing is random, so the entire chain -- through fixed-start
+      frame selection, the fixed 0..255 -> [0, 1] scaling and the to-float32-tensor
+      step -- is cached as ``(m*k, image_size, image_size)`` clips.
+
+    MONAI transform order: pydicom read (full cine ``(N, H, W[, C])``) ->
+    grayscale -> (sector mask) -> pad to a square -> per-frame ``Resize`` ->
+    uint8 cast -> K-frame selection -> intensity scale -> (train) flips + small
+    affine -> tensor. ``augment`` defaults to on for train (flips on both image
+    axes with p=0.5, rotation 0.05, shift 5 % of the image, scale 10 % with
+    p=0.5) and is ignored with ``with_mask``, where the mask must stay aligned.
+    """
+    if split not in ("train", "val", "test"):
+        raise ValueError(f"split must be train, val or test, got {split!r}")
+    if split == "train" and windows_per_clip != 1:
+        raise ValueError("windows_per_clip > 1 is only defined for val/test chains")
+    augment = (split == "train") if augment is None else bool(augment)
+    keys = ("image", "mask") if with_mask else "image"
+    image_size = int(image_size)
+    chain: list = [
+        LoadImaged(
+            keys="image",
+            reader=DicomCineReader(with_mask=with_mask, sector=sector),
+            image_only=False,
+        ),
+        ToGrayscaled(keys="image"),
+    ]
+    if with_mask:
+        chain += [
+            SectorMaskd(keys="image"),
+            PadToSquared(keys=keys),
+            Resized(keys="mask", spatial_size=(image_size, image_size), mode="nearest"),
+        ]
+    else:
+        chain.append(PadToSquared(keys="image"))
+    chain += [
+        Resized(keys="image", spatial_size=(image_size, image_size)),
+        CastToTyped(keys="image", dtype=np.dtype(store_dtype)),
+    ]
+    if split == "train":
+        chain.append(RandSelectKFramesd(keys="image", k=int(k), stride=int(stride)))
+    else:
+        chain.append(
+            SelectKFramesd(
+                keys="image",
+                k=int(k),
+                stride=int(stride),
+                start=0,
+                windows_per_clip=int(windows_per_clip),
+            )
+        )
+    store_dtype = np.dtype(store_dtype)
+    scale_max = float(np.iinfo(store_dtype).max) if store_dtype.kind in "ui" else 255.0
+    chain.append(
+        ScaleIntensityRanged(
+            keys="image", a_min=0.0, a_max=scale_max, b_min=0.0, b_max=1.0, clip=True
+        )
+    )
+    if split == "train" and augment and not with_mask:
+        chain += [
+            RandFlipd(keys="image", prob=0.5, spatial_axis=0),
+            RandFlipd(keys="image", prob=0.5, spatial_axis=1),
+            RandAffined(
+                keys="image",
+                prob=0.5,
+                rotate_range=0.05,
+                translate_range=0.05 * image_size,
+                scale_range=0.1,
+                mode="bilinear",
+                padding_mode="border",
+            ),
+        ]
+    chain.append(ToTensord(keys=keys))
+    return chain
+
+
+# ----- cache datasets ----------------------------------------------------------------------------
+class RepeatedDataset(Dataset):
+    """Every item of ``base`` ``repeats`` times per epoch.
+
+    A clip yields a fresh random window on each access (the selection transform runs per
+    ``__getitem__``), so ``repeats > 1`` draws several windows per clip per epoch.
+    """
+
+    def __init__(self, base: Dataset, repeats: int) -> None:
+        if int(repeats) < 2:
+            raise ValueError("repeats must be >= 2 (use the base dataset itself otherwise)")
+        self.base = base
+        self.repeats = int(repeats)
+
+    def __len__(self) -> int:
+        return len(self.base) * self.repeats
+
+    def __getitem__(self, index: int):
+        return self.base[index % len(self.base)]
+
+
+def make_cached_dataset(
+    raw: Dataset,
+    chain: list,
+    cache_rate: float = 1.0,
+    cache_num: int | None = None,
+    replace_rate: float = 0.0,
+    num_workers: int = 0,
+    num_replace_workers: int = 1,
+    repeats: int = 1,
+    seed: int = 42,
+) -> Dataset:
+    """Wrap the raw dataset and its chain in MONAI's ``CacheDataset`` (``replace_rate == 0``)
+    or ``SmartCacheDataset`` (``replace_rate > 0``).
+
+    The cache dataset caches the outcomes before the first Randomizable transform and runs the
+    rest per access. ``SmartCacheDataset`` keeps ``cache_num`` whole preprocessed clips in
+    memory and swaps ``ceil(cache_num * replace_rate)`` of them per epoch (initial cache in a
+    seeded random order; drive it with ``start()`` / ``update_cache()`` / ``shutdown()``).
+    ``num_workers`` threads fill the cache. ``repeats`` wraps the result so that one epoch
+    draws that many windows per clip. Nothing after the cache boundary mutates the cached
+    arrays, so ``copy_cache=False`` skips the per-access deep copy.
+
+    ``chain`` may be a list of transforms or an already composed ``Compose``; it is never
+    wrapped in a second ``Compose`` -- a nested one counts as ``Randomizable`` itself, which
+    would move the cache boundary in front of everything and re-run the whole chain per access.
+    """
+    transform = chain if isinstance(chain, Compose) else Compose(chain)
+    if replace_rate > 0:
+        order = np.random.default_rng(int(seed)).permutation(len(raw))
+        n_cache = min(int(cache_num if cache_num is not None else len(raw)), len(raw) - 1)
+        dataset = SmartCacheDataset(
+            data=[raw[i] for i in order],
+            transform=transform,
+            cache_num=n_cache,
+            replace_rate=float(replace_rate),
+            num_init_workers=max(1, int(num_workers)),
+            num_replace_workers=max(1, int(num_replace_workers)),
+            progress=False,
+            shuffle=False,
+            seed=int(seed),
+            copy_cache=False,
+        )
+    else:
+        dataset = CacheDataset(
+            data=raw,
+            transform=transform,
+            cache_rate=float(cache_rate),
+            num_workers=int(num_workers),
+            progress=False,
+            copy_cache=False,
+        )
+    # Compose.__init__ re-randomizes its children, so seed the chain once after construction
+    dataset.transform.set_random_state(seed=int(seed))
+    if dataset._cache:  # the cache must hold preprocessed clips, never raw datalist entries
+        first = dataset._cache[0]
+        cached = (
+            first.get("image")
+            if isinstance(first, dict)
+            else first[0]
+            if isinstance(first, tuple)
+            else first
+        )
+        if isinstance(cached, str):
+            raise RuntimeError(
+                "the cache holds raw datalist entries: every access would re-run the whole chain "
+                "(pass a flat chain whose first transform loads the image)"
+            )
+    return RepeatedDataset(dataset, int(repeats)) if repeats > 1 else dataset

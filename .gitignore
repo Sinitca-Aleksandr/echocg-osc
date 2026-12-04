@@ -225,3 +225,4 @@ __marimo__/
 # echocg-osc: PhysioNet DUA — raw and patient-derived data never leaves the local machine
 /data/
 /runs/
+.kilo/*

@@ -16,9 +16,12 @@ authors = [
 ]
 dependencies = [
     "monai>=1.4,<2",
-    "torch>=2.4",
+    "torch>=2.7",
     "timm>=1.0",
     "pydicom>=3.0",
+    "pylibjpeg>=2.0",
+    "pylibjpeg-libjpeg>=2.0",
+    "pylibjpeg-rle>=1.0",
     "nibabel>=5.2",
     "zarr>=2.18,<3",
     "numpy>=1.26",
@@ -41,6 +44,18 @@ dev = [
     "pytest>=8",
     "pytest-cov>=5",
     "ruff>=0.6",
+]
+
+# CUDA 12.8 builds of torch for Linux/Windows (sm_120 / RTX 50-series needs >= 2.7+cu128).
+# `explicit = true` keeps the index for torch only; macOS and other platforms use PyPI.
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
 ]
 
 [tool.hatch.build.targets.wheel]
