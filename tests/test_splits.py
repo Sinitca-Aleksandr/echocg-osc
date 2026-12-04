@@ -61,10 +61,8 @@ def test_roles_follow_labels_and_subjects(corpus):
     clips = assign_roles_and_splits(_clips(corpus), split_seed=0, val_fraction=0.2)
     counts = role_counts(clips)
     assert counts == {
-        "train": 9,
-        "val": 1,
-        "reserved_unknown": 3,
-        "excluded_not_nine_view": 0,
+        "train": 10,
+        "val": 3,
         "excluded_no_subject": 2,
     }
     by_image = clips.set_index("image")
@@ -76,15 +74,15 @@ def test_roles_follow_labels_and_subjects(corpus):
     assert by_image.loc["10000008_0001.dcm", "role"] == ClipRole.EXCLUDED_NO_SUBJECT
     assert by_image.loc["10000008_0002.dcm", "role"] == ClipRole.EXCLUDED_NO_SUBJECT
     assert pd.isna(by_image.loc["10000008_0001.dcm", "dicom_relpath"])
-    # reserved unknowns keep their subject's split when the subject is in the split universe
-    assert by_image.loc["10000003_0003.dcm", "role"] == ClipRole.RESERVED_UNKNOWN
+    # reserved unknowns are annotated clips like any other: they follow their subject's split
+    assert by_image.loc["10000003_0003.dcm", "role"] == by_image.loc["10000003_0001.dcm", "role"]
     assert by_image.loc["10000003_0003.dcm", "split"] == by_image.loc["10000003_0001.dcm", "split"]
-    assert by_image.loc["10000004_0002.dcm", "split"] == "val"
-    assert pd.isna(by_image.loc["10000006_0001.dcm", "split"])
+    assert by_image.loc["10000003_0001.dcm", "role"] == "val"  # seed 0 puts subject 10000003 in val
+    assert by_image.loc["10000006_0001.dcm", "role"] in {"train", "val"}
     assert by_image.loc["10000001_0001.dcm", "dicom_relpath"].endswith("10000001_0001.dcm")
 
 
-def test_split_is_patient_level_and_covers_all_nine_view_clips(corpus):
+def test_split_is_patient_level_and_covers_all_annotated_clips(corpus):
     manifest = build_split_manifests(_clips(corpus), corpus["mimic_root"].parent / "s1", 0, 0.2)
     assert set(manifest.subjects["train"]) | set(manifest.subjects["val"]) == {
         10000001,
@@ -92,15 +90,17 @@ def test_split_is_patient_level_and_covers_all_nine_view_clips(corpus):
         10000003,
         10000004,
         10000005,
+        10000006,
         10000007,
     }
     assert not set(manifest.subjects["train"]) & set(manifest.subjects["val"])
     assert len(manifest.subjects["val"]) == 1
-    nine = manifest.clips[manifest.clips["role"].isin(["train", "val"])]
-    assert (nine["split"] == nine["role"]).all()
-    train = manifest.nine_view_clips("train")
-    val = manifest.nine_view_clips("val")
-    assert len(train) == 9 and len(val) == 1
+    split_rows = manifest.clips[manifest.clips["role"].isin(["train", "val"])]
+    assert (split_rows["split"] == split_rows["role"]).all()
+    assert len(split_rows) == 13  # every annotated clip with a subject, reserved ones included
+    train = manifest.annotated_clips("train")
+    val = manifest.annotated_clips("val")
+    assert len(train) == 10 and len(val) == 3
     assert not set(train["subject_id"]) & set(val["subject_id"])
 
 

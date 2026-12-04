@@ -10,29 +10,50 @@ Two layers, coherent with MONAI's dictionary-based pipelines:
   ``Randomizable`` transform and runs the rest per access, so items come out
   as ``(clip (K, H, W) float32 tensor, label)`` tuples.
 
-Splits come from the patient-level manifests written by ``echocg split``
-(``split_dir``): the subject lists are the SSOT and ``clips.parquet`` next to
-them carries every clip's role, split and designated view. The label is the
-ECHOVIEW hard label mapped onto the nine designated views; it is ``None`` when
-that label is not trusted (class probability not above ``prob_threshold``),
-in which case the clip is still usable for label-free training. Locally
-missing DICOMs (partial downloads) are skipped and counted.
+The base of both is the LOCAL DATASET, not the annotations: :func:`scan_dicom_index`
+walks ``files/**/*.dcm`` under ``data_root`` (the download may be partial) and caches
+the result as a parquet index. Only the file NAME is parsed (``<study>_<seq>.dcm``);
+``subject_id`` comes from ``echo-study-list.csv`` at the corpus root, so the directory
+layout is never interpreted. The ECHOVIEW annotations (``clips.parquet`` of the split
+manifests written by ``echocg split``) are joined by ``(study_id, instance_seq)``
+where available: annotated clips carry the hard label and its confidence, unannotated
+ones carry ``label=None`` and stay usable for label-free training. Every clip follows
+its subject's split (``subjects.{train,val}.csv``); subjects outside the manifests own
+unannotated clips only and are always trained on, never validated on.
+
+The supervised label space is selectable (:data:`LabelSpace`): the nine designated
+views (``view9``, classification) or the 23 raw ECHOVIEW keys (``echoview``, the VAE's
+supervised clustering, where the reserved unknowns ``a5c`` / ``rvinf`` /
+``suprasternal`` / ``other`` never receive a supervised label -- a reserved unknown is
+not required to be compact). ``views`` filters the supervised classes only; unlabelled
+clips are always kept.
 """
 
 from __future__ import annotations
 
+import hashlib
+import re
 import sys
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 from monai.transforms import Lambda
 from torch.utils.data import Dataset
 
 from echocg_osc.config import SectorConfig
-from echocg_osc.splits import SPLITS, load_split_manifests
-from echocg_osc.taxonomy import VIEW9, view_index
+from echocg_osc.splits import SPLITS, load_split_manifests, write_parquet
+from echocg_osc.taxonomy import (
+    ECHOVIEW_KEYS,
+    RESERVED_UNKNOWN,
+    VIEW9,
+    echoview_index,
+    view9_of,
+    view_index,
+)
 from echocg_osc.transforms import (
     build_transform_chain,
     clip_and_label,
@@ -44,24 +65,25 @@ from echocg_osc.transforms import (
 VIEWS: tuple[str, ...] = VIEW9
 DEFAULT_PROB_THRESHOLD = 0.9
 
+#: Selectable supervised label spaces: the designated views or the raw ECHOVIEW keys.
+LabelSpace = Literal["view9", "echoview"]
+LABEL_SPACE_CLASSES: dict[str, tuple[str, ...]] = {"view9": VIEW9, "echoview": tuple(ECHOVIEW_KEYS)}
 
-def resolve_dicom_path(root: str | Path, relpath: str) -> Path:
-    """Absolute DICOM path below *root* (``files/pNN/p<subject>/s<study>/<image>``).
+_IMAGE_NAME = re.compile(r"^(\d+)_(\d+)\.dcm$", re.IGNORECASE)
+_INDEX_SCHEMA = pa.schema(
+    [
+        ("dicom_relpath", pa.string()),
+        ("study_id", pa.int64()),
+        ("instance_seq", pa.int64()),
+        ("subject_id", pa.int64()),
+    ]
+)
 
-    The ``files/pNN/`` level groups patients by the leading digits of the subject id; when the
-    computed directory does not exist it is re-resolved with a glob over ``files/p*/``.
-    """
-    root = Path(root)
-    path = root / relpath
-    if path.is_file():
-        return path
-    parts = Path(relpath).parts
-    if len(parts) >= 4 and parts[0] == "files":
-        for subject_dir in sorted((root / "files").glob(f"p*/{parts[2]}")):
-            candidate = subject_dir.joinpath(*parts[3:])
-            if candidate.is_file():
-                return candidate
-    raise FileNotFoundError(f"DICOM file not found under {root}: {relpath}")
+
+def parse_image_name(name: str) -> tuple[int, int] | None:
+    """``(study_id, instance_seq)`` of a ``<study>_<seq>.dcm`` name; ``None`` if unparsable."""
+    match = _IMAGE_NAME.match(name)
+    return (int(match.group(1)), int(match.group(2))) if match else None
 
 
 def load_subject_splits(split_dir: str | Path) -> dict[str, list[int]]:
@@ -74,66 +96,203 @@ def load_subject_splits(split_dir: str | Path) -> dict[str, list[int]]:
     return splits
 
 
+def default_index_path(split_dir: str | Path, data_root: str | Path) -> Path:
+    """Parquet cache of the local DICOM index, keyed by the corpus root (next to the manifests)."""
+    digest = hashlib.md5(str(Path(data_root).resolve()).encode()).hexdigest()[:12]
+    return Path(split_dir).parent / "index" / f"dicom-index-{digest}.parquet"
+
+
+def scan_dicom_index(
+    data_root: str | Path,
+    cache_path: str | Path | None = None,
+    refresh: bool = False,
+) -> tuple[pd.DataFrame, dict[str, int]]:
+    """Index of the locally available MIMIC-IV-ECHO DICOMs under ``data_root/files``.
+
+    The index is the base of every dataset (the download may be partial): one row per
+    ``*.dcm`` file with ``dicom_relpath``, ``study_id``, ``instance_seq`` (parsed from
+    the file name only -- the directory layout is never interpreted) and ``subject_id``
+    (from ``echo-study-list.csv`` at the corpus root). Files with an unparsable name
+    (``skipped_no_parse``), a study missing from the study list (``skipped_no_subject``)
+    or a duplicated ``(study_id, instance_seq)`` pair (``skipped_duplicate``) are dropped
+    and counted. The frame is sorted by ``(study_id, instance_seq)``. When *cache_path*
+    exists and *refresh* is false, the cached parquet is returned (empty counters);
+    otherwise the scan runs and the cache is rewritten.
+    """
+    root = Path(data_root)
+    cache = Path(cache_path) if cache_path is not None else None
+    if cache is not None and cache.is_file() and not refresh:
+        return pd.read_parquet(cache), {}
+    files_dir = root / "files"
+    if not files_dir.is_dir():
+        raise FileNotFoundError(f"no files/ directory under {root}")
+    study_list = pd.read_csv(root / "echo-study-list.csv", usecols=["study_id", "subject_id"])
+    subject_of = dict(
+        zip(
+            study_list["study_id"].astype("int64"),
+            study_list["subject_id"].astype("int64"),
+            strict=True,
+        )
+    )
+    rows: list[dict] = []
+    counters = {"skipped_no_parse": 0, "skipped_no_subject": 0, "skipped_duplicate": 0}
+    seen: set[tuple[int, int]] = set()
+    for rel in sorted(p.relative_to(root).as_posix() for p in files_dir.rglob("*.dcm")):
+        parsed = parse_image_name(Path(rel).name)
+        if parsed is None:
+            counters["skipped_no_parse"] += 1
+            continue
+        subject = subject_of.get(parsed[0])
+        if subject is None:
+            counters["skipped_no_subject"] += 1
+            continue
+        if parsed in seen:
+            counters["skipped_duplicate"] += 1
+            continue
+        seen.add(parsed)
+        rows.append(
+            {
+                "dicom_relpath": rel,
+                "study_id": parsed[0],
+                "instance_seq": parsed[1],
+                "subject_id": subject,
+            }
+        )
+    index = pd.DataFrame(rows, columns=list(_INDEX_SCHEMA.names))
+    index = index.sort_values(["study_id", "instance_seq"], kind="stable").reset_index(drop=True)
+    if cache is not None:
+        table = pa.Table.from_pandas(index, schema=_INDEX_SCHEMA, preserve_index=False)
+        write_parquet(table, cache)
+    return index, counters
+
+
 def build_mimic_datalist(
     data_root: str | Path,
     split_dir: str | Path,
     split: str,
-    views: Sequence[str] = VIEWS,
+    views: Sequence[str] | None = None,
     prob_threshold: float | None = DEFAULT_PROB_THRESHOLD,
-) -> tuple[list[dict], int]:
-    """Build the MONAI datalist for one split from the split manifests.
+    label_space: LabelSpace = "view9",
+    refresh_index: bool = False,
+    index_path: str | Path | None = None,
+) -> tuple[list[dict], dict[str, int]]:
+    """Build the MONAI datalist for one split from the local DICOM index.
 
-    Entries are the nine-view clips of *split* whose view is in *views*.
-    ``label`` is the view index when the ECHOVIEW confidence exceeds
-    *prob_threshold*, else ``None`` (no trusted label); ``prob_threshold=None``
-    trusts every hard label. Locally missing DICOMs (partial downloads) are
-    skipped and counted; one warning is printed to stderr when any were
-    skipped. The list is deterministically sorted by ``(subject_id, view
-    index, image)``.
+    The base is :func:`scan_dicom_index`; the ECHOVIEW annotations (``clips.parquet``
+    of the split manifests) are joined by ``(study_id, instance_seq)``. Every clip
+    follows its subject's split (``subjects.{train,val}.csv``); subjects outside the
+    manifests own unannotated clips only and are trained on, never validated on.
+    ``label`` is the class index in *label_space* when the ECHOVIEW confidence exceeds
+    *prob_threshold* and the label is not a reserved unknown, else ``None``;
+    ``prob_threshold=None`` trusts every hard label. ``views`` (default: every class of
+    the space) filters the supervised classes only -- unlabelled clips are always kept.
+    Counters (annotated DICOMs missing locally, unparsable names, unknown subjects,
+    duplicates) come back as a dict, and one warning is printed to stderr when anything
+    was skipped. The list is deterministically sorted by ``(subject_id, class index,
+    image)``.
     """
-    views = tuple(views)
+    if label_space not in LABEL_SPACE_CLASSES:
+        raise ValueError(f"label_space must be one of {sorted(LABEL_SPACE_CLASSES)}")
+    if split not in ("train", "val"):
+        raise ValueError(f"unknown split {split!r}")
+    classes = LABEL_SPACE_CLASSES[label_space]
+    views = classes if views is None else tuple(views)
+    unknown = [v for v in views if v not in classes]
+    if unknown:
+        raise ValueError(f"views not in the {label_space!r} label space: {unknown}")
+
     root = Path(data_root)
-    clips = load_split_manifests(split_dir).nine_view_clips(split)
+    cache = Path(index_path) if index_path is not None else default_index_path(split_dir, root)
+    index, counters = scan_dicom_index(root, cache, refresh=refresh_index)
+    counters = {  # zero-filled on a cache hit: the keys must always be present
+        "skipped_no_parse": 0,
+        "skipped_no_subject": 0,
+        "skipped_duplicate": 0,
+        **counters,
+    }
+    manifest = load_split_manifests(split_dir)
+    annotations = {
+        (int(r.study_id), int(r.instance_seq)): r for r in manifest.clips.itertuples(index=False)
+    }
+    val_subjects = set(load_subject_splits(split_dir).get("val", []))
+
     entries: list[dict] = []
-    skipped = 0
-    for row in clips.itertuples(index=False):
-        if row.view9 not in views:
+    for row in index.itertuples(index=False):
+        subject = int(row.subject_id)
+        if ("val" if subject in val_subjects else "train") != split:
             continue
-        try:
-            full_path = resolve_dicom_path(root, str(row.dicom_relpath))
-        except FileNotFoundError:
-            skipped += 1
+        clip = annotations.get((int(row.study_id), int(row.instance_seq)))
+        echoview_key = str(clip.label) if clip is not None else None
+        confidence = float(clip.confidence) if clip is not None else None
+        view9 = view9_of(echoview_key) if echoview_key is not None else None
+        class_name = view9 if label_space == "view9" else echoview_key
+        if class_name is not None and class_name not in views:
             continue
-        trusted = prob_threshold is None or float(row.confidence) > float(prob_threshold)
+        trusted = (
+            class_name is not None
+            and class_name not in RESERVED_UNKNOWN
+            and (prob_threshold is None or confidence > float(prob_threshold))
+        )
         entries.append(
             {
-                "image": str(full_path),
-                "label": view_index(str(row.view9)) if trusted else None,
-                "subject_id": int(row.subject_id),
-                "view": str(row.view9),
-                "confidence": float(row.confidence),
+                "image": str(root / row.dicom_relpath),
+                "label": (
+                    (
+                        view_index(class_name)
+                        if label_space == "view9"
+                        else echoview_index(class_name)
+                    )
+                    if trusted
+                    else None
+                ),
+                "subject_id": subject,
+                "view": class_name,
+                "confidence": confidence,
+                "echoview": echoview_key,
+                "view9": view9,
+                "annotated": echoview_key is not None,
             }
         )
+
+    index_keys = set(
+        zip(index["study_id"].astype(int), index["instance_seq"].astype(int), strict=True)
+    )
+    counters["skipped_missing"] = sum(
+        pd.notna(r.subject_id) and (int(r.study_id), int(r.instance_seq)) not in index_keys
+        for r in manifest.clips.itertuples(index=False)
+    )
+    skipped = sum(counters.values())
     if skipped:
-        print(
-            f"warning: {skipped} '{split}' clips skipped (DICOM not found under {root})",
-            file=sys.stderr,
+        detail = ", ".join(f"{v} {k.removeprefix('skipped_')}" for k, v in counters.items() if v)
+        print(f"warning: {skipped} '{split}' entries skipped ({detail})", file=sys.stderr)
+
+    def order(entry: dict) -> tuple:
+        name = entry["view"]
+        position = (
+            -1
+            if name is None
+            else view_index(name)
+            if label_space == "view9"
+            else echoview_index(name)
         )
-    entries.sort(key=lambda e: (e["subject_id"], view_index(e["view"]), e["image"]))
-    return entries, skipped
+        return (entry["subject_id"], position, entry["image"])
+
+    entries.sort(key=order)
+    return entries, counters
 
 
 class MimicEchoDataset(Dataset):
-    """Raw ECHOVIEW clip dataset with dictionary items.
+    """Raw MIMIC-IV-ECHO clip dataset with dictionary items.
 
-    Splits come from the patient-level manifests in ``split_dir`` (written by
-    ``echocg split``); DICOMs missing from a partial local download are
-    skipped and counted (:attr:`skipped_missing`). Items are indexed in a
-    deterministic ``(subject_id, view index, image)`` order and returned as
-    ``{"image": <dicom path str>, "label": <view index or None>, ...}`` -- the
-    format MONAI dictionary transforms consume; ``label`` is ``None`` for
-    clips without a trusted view label (:attr:`n_unlabelled`). No transforms
-    live here.
+    The base is the local DICOM index (:func:`scan_dicom_index`), so a partial download
+    is used as far as it goes and the ECHOVIEW annotations are joined where available;
+    DICOMs referenced by the manifests but missing locally are counted
+    (:attr:`skipped_missing`). Items are indexed in a deterministic ``(subject_id,
+    class index, image)`` order and returned as ``{"image": <dicom path str>, "label":
+    <class index or None>, ...}`` -- the format MONAI dictionary transforms consume;
+    ``label`` is ``None`` for clips without a trusted label in *label_space*
+    (:attr:`n_unlabelled`), which are still usable for label-free training. No
+    transforms live here.
     """
 
     def __init__(
@@ -141,34 +300,44 @@ class MimicEchoDataset(Dataset):
         data_root: str | Path,
         split_dir: str | Path,
         split: str = "train",
-        views: Sequence[str] = VIEWS,
+        views: Sequence[str] | None = None,
         prob_threshold: float | None = DEFAULT_PROB_THRESHOLD,
+        label_space: LabelSpace = "view9",
+        refresh_index: bool = False,
+        index_path: str | Path | None = None,
     ) -> None:
         self.data_root = Path(data_root)
         self.split_dir = Path(split_dir)
         self.split = split
-        self.views: tuple[str, ...] = tuple(views)
+        self.label_space: LabelSpace = label_space
         self.prob_threshold = prob_threshold
-        self.datalist, self.skipped_missing = build_mimic_datalist(
+        self.classes: tuple[str, ...] = (
+            LABEL_SPACE_CLASSES[label_space] if views is None else tuple(views)
+        )
+        self.datalist, self.skipped = build_mimic_datalist(
             data_root=self.data_root,
             split_dir=self.split_dir,
             split=self.split,
-            views=self.views,
+            views=self.classes,
             prob_threshold=self.prob_threshold,
+            label_space=self.label_space,
+            refresh_index=refresh_index,
+            index_path=index_path,
         )
 
     @property
-    def classes(self) -> tuple[str, ...]:
-        return self.views
-
-    @property
     def num_classes(self) -> int:
-        return len(self.views)
+        return len(self.classes)
 
     @property
     def n_unlabelled(self) -> int:
-        """Number of clips without a trusted view label (``label is None``)."""
+        """Number of clips without a trusted label (``label is None``)."""
         return sum(entry["label"] is None for entry in self.datalist)
+
+    @property
+    def skipped_missing(self) -> int:
+        """Annotated clips whose DICOM is missing locally (partial download)."""
+        return int(self.skipped.get("skipped_missing", 0))
 
     def __len__(self) -> int:
         return len(self.datalist)
@@ -181,7 +350,7 @@ def build_dataset(
     data_root: str | Path,
     split_dir: str | Path,
     split: str = "train",
-    views: Sequence[str] = VIEWS,
+    views: Sequence[str] | None = None,
     frames_per_clip: int = 1,
     image_size: int = 224,
     seed: int = 42,
@@ -197,10 +366,12 @@ def build_dataset(
     num_replace_workers: int = 1,
     repeats: int = 1,
     prob_threshold: float | None = DEFAULT_PROB_THRESHOLD,
+    label_space: LabelSpace = "view9",
+    refresh_index: bool = False,
     sector: SectorConfig | None = None,
     raw: MimicEchoDataset | None = None,
 ) -> Dataset:
-    """Build one split's MIMIC-IV-ECHO dataset (train/val/test subset).
+    """Build one split's MIMIC-IV-ECHO dataset (train/val subset).
 
     A MONAI cache dataset consumes the raw :class:`MimicEchoDataset` with the
     full preprocessing chain as its transform. It caches the outcomes before
@@ -220,11 +391,18 @@ def build_dataset(
     about 45 GB as uint8 clips at 224x224 (about 72 frames per clip), so use
     the smart cache or a lower ``cache_rate`` on smaller machines.
     ``num_workers`` is the number of threads MONAI uses to fill the cache.
-    Pass ``raw`` to reuse an already built :class:`MimicEchoDataset`.
+    Pass ``raw`` to reuse an already built :class:`MimicEchoDataset` (``views``,
+    ``label_space``, ``prob_threshold`` and ``refresh_index`` are then ignored).
     """
     if raw is None:
         raw = MimicEchoDataset(
-            data_root, split_dir, split=split, views=views, prob_threshold=prob_threshold
+            data_root,
+            split_dir,
+            split=split,
+            views=views,
+            prob_threshold=prob_threshold,
+            label_space=label_space,
+            refresh_index=refresh_index,
         )
     chain = build_transform_chain(
         split=split,
@@ -253,10 +431,14 @@ def build_dataset(
 
 __all__ = [
     "DEFAULT_PROB_THRESHOLD",
+    "LABEL_SPACE_CLASSES",
+    "LabelSpace",
     "VIEWS",
     "MimicEchoDataset",
     "build_dataset",
     "build_mimic_datalist",
+    "default_index_path",
     "load_subject_splits",
-    "resolve_dicom_path",
+    "parse_image_name",
+    "scan_dicom_index",
 ]

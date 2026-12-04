@@ -160,7 +160,9 @@ class Config(DatasetPaths, BaseSettings):
     pretrained: bool = True
     spatial_size: tuple[int, int] = (224, 224)
     k: int = Field(3, ge=1)  # consecutive frames per window
+    label_space: Literal["view9", "echoview"] = "echoview"  # supervised-clustering classes
     prob_threshold: float = Field(0.9, ge=0.0, le=1.0)  # ECHOVIEW confidence of a trusted label
+    refresh_index: bool = False  # rescan files/** for the local DICOM index instead of the cache
     seed: int = Field(0, ge=0)
     split_seed: int = Field(0, ge=0)
     val_fraction: float = Field(0.2, gt=0.0, lt=1.0)
@@ -226,7 +228,7 @@ class Config(DatasetPaths, BaseSettings):
 
     @property
     def split_dir(self) -> Path:
-        return self.paths.splits / "mimic-nine-view"
+        return self.paths.splits / "mimic-echoview"
 
     def to_yaml(self) -> str:
         return yaml.safe_dump(self.model_dump(mode="json"), sort_keys=False)

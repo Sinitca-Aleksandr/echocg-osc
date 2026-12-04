@@ -39,7 +39,7 @@ def corpus(tmp_path_factory: pytest.TempPathFactory) -> dict:
 
 @pytest.fixture(scope="session")
 def split_dir(corpus, tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """Patient-level split manifests of the synthetic corpus (``data/splits/mimic-nine-view``)."""
+    """Patient-level split manifests of the synthetic corpus (``data/splits/mimic-echoview``)."""
     directory = tmp_path_factory.mktemp("splits") / "splits" / SPLIT_NAME
     clips = load_echoview(corpus["csv"], corpus["study_list"])
     build_split_manifests(clips, directory, split_seed=0, val_fraction=0.2)

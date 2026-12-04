@@ -195,17 +195,17 @@ def autocast_context(device: torch.device, cfg: Config):
 
 
 # ----- helpers -----------------------------------------------------------------------------
-def select_recon_clips(entries: Sequence[dict]) -> list[int]:
-    """Indices in *entries* of one clip per view: the highest-confidence clip of each view."""
+def select_recon_clips(entries: Sequence[dict], classes: Sequence[str] = VIEW9) -> list[int]:
+    """Indices in *entries* of one clip per class: the highest-confidence clip of each class."""
     chosen: dict[str, tuple[float, int]] = {}
     for i, entry in enumerate(entries):
-        view = str(entry.get("view", ""))
-        if view not in VIEW9:
+        view = entry.get("view")
+        if view is None or view not in classes:
             continue
         confidence = float(entry.get("confidence", 0.0))
         if view not in chosen or confidence > chosen[view][0]:
             chosen[view] = (confidence, i)
-    return [chosen[view][1] for view in VIEW9 if view in chosen]
+    return [chosen[view][1] for view in classes if view in chosen]
 
 
 def prototype_accuracy(embeddings: np.ndarray, labels: list[str]) -> tuple[float, dict[str, int]]:
@@ -416,19 +416,30 @@ class Trainer:
 
         assert_manifest_disjoint(self.manifest)
         self.raw_train = mimic_echo.MimicEchoDataset(
-            self.data_root, self.split_dir, split="train", prob_threshold=cfg.prob_threshold
+            self.data_root,
+            self.split_dir,
+            split="train",
+            prob_threshold=cfg.prob_threshold,
+            label_space=cfg.label_space,
+            refresh_index=cfg.refresh_index,
         )
         self.raw_val = mimic_echo.MimicEchoDataset(
-            self.data_root, self.split_dir, split="val", prob_threshold=cfg.prob_threshold
+            self.data_root,
+            self.split_dir,
+            split="val",
+            prob_threshold=cfg.prob_threshold,
+            label_space=cfg.label_space,
+            refresh_index=cfg.refresh_index,
         )
         assert_datasets_disjoint(self.raw_train.datalist, self.raw_val.datalist)
         for name, raw in (("train", self.raw_train), ("val", self.raw_val)):
             self.logger.info(
-                "%s: %d clips (%d skipped: DICOM missing), %d with a trusted label",
+                "%s: %d clips (%d annotated, %d label-free; %d skipped: DICOM missing)",
                 name,
                 len(raw),
-                raw.skipped_missing,
                 len(raw) - raw.n_unlabelled,
+                raw.n_unlabelled,
+                raw.skipped_missing,
             )
 
         if self.model is None:
@@ -475,7 +486,7 @@ class Trainer:
         self.scheduler = make_scheduler(
             self.optimizer, cfg, total_steps=cfg.max_epochs * len(self.train_loader)
         )
-        self.recon_indices = select_recon_clips(self.raw_val.datalist)
+        self.recon_indices = select_recon_clips(self.raw_val.datalist, self.raw_val.classes)
         sources = Counter(
             str(it.get("mask_source")) for it in self.cache_base._cache if isinstance(it, dict)
         )
@@ -572,7 +583,9 @@ class Trainer:
         sums: dict[str, float] = defaultdict(float)
         n_frames = 0
         mus, logvars, labels = [], [], []
-        views = [str(entry.get("view", "")) for entry in self.raw_val.datalist]
+        views = [
+            entry["view"] if entry["label"] is not None else None for entry in self.raw_val.datalist
+        ]
         offset = 0
         for batch in self.val_loader:
             prepared = prepare_batch_on_device(
@@ -611,10 +624,15 @@ class Trainer:
         metrics["val_frames"] = n_frames
         metrics["val_active_dims"] = active_dimensions(mu, logvar)
         emb = mu.view(-1, cfg.k, cfg.latent_dim).mean(dim=1).numpy()
-        if len(labels) == len(emb) and len(set(labels)) > 1:
-            acc, counts = prototype_accuracy(emb, np.asarray(labels))
-            metrics["val_proto_acc"] = acc
-            metrics["val_proto_counts"] = counts
+        if len(labels) == len(emb):
+            named = [(e, lbl) for e, lbl in zip(emb, labels, strict=True) if lbl is not None]
+            if len(named) > 1 and len({lbl for _, lbl in named}) > 1:
+                acc, counts = prototype_accuracy(
+                    np.stack([e for e, _ in named]),
+                    np.asarray([lbl for _, lbl in named]),
+                )
+                metrics["val_proto_acc"] = acc
+                metrics["val_proto_counts"] = counts
         return metrics
 
     def _cache_ids(self) -> list[str]:
@@ -730,7 +748,7 @@ class Trainer:
         )
         out = self._run_model(prepared, torch.Generator(device=self.device).manual_seed(0))
         recon_entries = [self.raw_val.datalist[i] for i in self.recon_indices]
-        titles = [f"{e.get('view', '')}\n{Path(e['image']).stem}" for e in recon_entries]
+        titles = [f"{e.get('view') or ''}\n{Path(e['image']).stem}" for e in recon_entries]
         plot_reconstructions(
             self.paths.recon / f"{tag}.png",
             prepared.target.float(),

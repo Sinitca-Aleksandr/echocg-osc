@@ -123,6 +123,8 @@ def inspect_masks_cmd(
         cfg.split_dir,
         split=split,
         prob_threshold=None,
+        label_space=cfg.label_space,
+        refresh_index=cfg.refresh_index,
     )
     out_dir = out or cfg.output_root / "inspect-masks"
     written = inspect_masks(raw.datalist, out_dir, n=n, seed=cfg.seed, sector=cfg.sector)
@@ -195,7 +197,14 @@ def export_embeddings_cmd(
     cfg = Config.model_validate(payload["config"])
     assert_manifest_disjoint(load_split_manifests(cfg.split_dir))
     root = load_settings().require("dataset_mimic_iv_echo_path")
-    raw = MimicEchoDataset(root, cfg.split_dir, split=split, prob_threshold=cfg.prob_threshold)
+    raw = MimicEchoDataset(
+        root,
+        cfg.split_dir,
+        split=split,
+        prob_threshold=cfg.prob_threshold,
+        label_space=cfg.label_space,
+        refresh_index=cfg.refresh_index,
+    )
     m = int(windows_per_clip or cfg.eval_windows_per_clip)
     dataset = build_dataset(
         root,

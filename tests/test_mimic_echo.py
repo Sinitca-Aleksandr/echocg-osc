@@ -8,57 +8,183 @@ from monai.data import CacheDataset, SmartCacheDataset
 
 from echocg_osc import transforms as T
 from echocg_osc.mimic_echo import (
+    LABEL_SPACE_CLASSES,
     MimicEchoDataset,
     build_dataset,
     build_mimic_datalist,
+    default_index_path,
     load_subject_splits,
-    resolve_dicom_path,
+    parse_image_name,
+    scan_dicom_index,
 )
-from echocg_osc.taxonomy import VIEW9, view_index
+from echocg_osc.taxonomy import ECHOVIEW_KEYS, RESERVED_UNKNOWN, VIEW9, echoview_index, view_index
 
 
 def _index(ds, image: str) -> int:
     return next(i for i, e in enumerate(ds.datalist) if e["image"].endswith(image))
 
 
-def test_raw_dataset_is_split_filtered_and_deterministic(corpus, split_dir):
+# ----- local DICOM index -----------------------------------------------------------------------
+def test_parse_image_name():
+    assert parse_image_name("10000001_0001.dcm") == (10000001, 1)
+    assert parse_image_name("10000099_0012.DCM") == (10000099, 12)
+    assert parse_image_name("thumbnail.dcm") is None
+    assert parse_image_name("10000001_0001.png") is None
+
+
+def test_scan_dicom_index_parses_names_and_counts_skips(corpus, tmp_path):
+    cache = tmp_path / "index" / "dicom-index.parquet"
+    index, counters = scan_dicom_index(corpus["mimic_root"], cache)
+    assert counters == {"skipped_no_parse": 0, "skipped_no_subject": 3, "skipped_duplicate": 0}
+    assert len(index) == 22  # 25 files on disk; subjects 10000008/10000010 miss the study list
+    assert list(index.columns) == ["dicom_relpath", "study_id", "instance_seq", "subject_id"]
+    row = index[index["dicom_relpath"].str.endswith("10000009_0001.dcm")].iloc[0]
+    assert row["subject_id"] == 10000009  # from echo-study-list.csv, not from the directory
+    assert row["study_id"] == 10000009 and row["instance_seq"] == 1
+    assert cache.is_file()
+    again, empty = scan_dicom_index(corpus["mimic_root"], cache)
+    assert empty == {} and again.equals(index)
+
+
+def test_scan_dicom_index_counts_unparsable_names(corpus, tmp_path):
+    root = tmp_path / "mimic"
+    shutil.copytree(corpus["mimic_root"], root)
+    (root / "files" / "p10" / "p10000009" / "s10000009" / "thumbnail.dcm").write_bytes(b"")
+    index, counters = scan_dicom_index(root, tmp_path / "i.parquet", refresh=True)
+    assert counters["skipped_no_parse"] == 1 and len(index) == 22
+
+
+def test_index_cache_is_used_until_refreshed(corpus, tmp_path):
+    root = tmp_path / "mimic"
+    shutil.copytree(corpus["mimic_root"], root)
+    cache = tmp_path / "i.parquet"
+    scan_dicom_index(root, cache)
+    new = root / "files" / "p10" / "p10000009" / "s10000009" / "10000009_0003.dcm"
+    new.write_bytes(b"")
+    stale, _ = scan_dicom_index(root, cache)
+    assert len(stale) == 22  # cache hit: the new file is invisible
+    fresh, _ = scan_dicom_index(root, cache, refresh=True)
+    assert len(fresh) == 23 and fresh["dicom_relpath"].str.endswith("10000009_0003.dcm").any()
+
+
+def test_datasets_share_the_per_root_index_cache(corpus, split_dir):
+    MimicEchoDataset(corpus["mimic_root"], split_dir, split="train")
+    assert default_index_path(split_dir, corpus["mimic_root"]).is_file()
+
+
+# ----- raw dataset -----------------------------------------------------------------------------
+def test_raw_dataset_is_split_by_subject_and_deterministic(corpus, split_dir):
     train = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train")
     val = MimicEchoDataset(corpus["mimic_root"], split_dir, split="val")
-    assert len(train) == 9 and len(val) == 1
-    assert train.skipped_missing == 0 and train.num_classes == 9 and train.classes == VIEW9
+    assert len(train) == 18 and len(val) == 4
+    assert train.classes == VIEW9 and train.num_classes == 9
+    assert not {e["subject_id"] for e in train.datalist} & {e["subject_id"] for e in val.datalist}
     item = train[0]
     assert isinstance(item, dict) and Path(item["image"]).is_file()
-    assert set(item) >= {"image", "label", "subject_id", "view", "confidence"}
-    keys = [(e["subject_id"], view_index(e["view"]), e["image"]) for e in train.datalist]
+    assert set(item) >= {
+        "image",
+        "label",
+        "subject_id",
+        "view",
+        "confidence",
+        "echoview",
+        "view9",
+        "annotated",
+    }
+    again = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train")
+    assert again.datalist == train.datalist
+    keys = [
+        (e["subject_id"], view_index(e["view"]) if e["view"] is not None else -1, e["image"])
+        for e in train.datalist
+    ]
     assert keys == sorted(keys)
-    assert not {e["subject_id"] for e in train.datalist} & {e["subject_id"] for e in val.datalist}
+
+
+def test_subject_splits_come_from_the_manifests(corpus, split_dir):
+    splits = load_subject_splits(split_dir)
+    assert set(splits) == {"train", "val"} and len(splits["train"]) == 6 and len(splits["val"]) == 1
+    assert splits["val"] == [10000003]  # seed 0
+    assert splits["train"] == sorted(splits["train"])
+
+
+def test_unannotated_clips_follow_their_subjects_split(corpus, split_dir):
+    train = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train")
+    val = MimicEchoDataset(corpus["mimic_root"], split_dir, split="val")
+    train_unann = {Path(e["image"]).name for e in train.datalist if not e["annotated"]}
+    val_unann = {Path(e["image"]).name for e in val.datalist if not e["annotated"]}
+    assert train_unann == {
+        "10000001_0090.dcm",
+        "10000002_0090.dcm",
+        "10000004_0090.dcm",
+        "10000005_0090.dcm",
+        "10000006_0090.dcm",
+        "10000007_0090.dcm",
+        "10000009_0001.dcm",  # a subject outside ECHOVIEW: trained on, never validated on
+        "10000009_0002.dcm",
+    }
+    assert val_unann == {"10000003_0090.dcm"}  # the unannotated clip of a val subject -> val
+    entry = next(e for e in train.datalist if Path(e["image"]).name == "10000009_0001.dcm")
+    assert entry["label"] is None and entry["confidence"] is None
+    assert entry["echoview"] is None and entry["view9"] is None
+    assert entry["subject_id"] == 10000009
 
 
 def test_label_is_none_without_a_trusted_confidence(corpus, split_dir):
-    entries, _ = build_mimic_datalist(corpus["mimic_root"], split_dir, split="train")
-    confidences = [e["confidence"] for e in entries]
-    assert 0.5 <= min(confidences) and max(confidences) < 1.0
-    for entry in entries:  # default threshold 0.9
-        assert (entry["label"] is None) == (entry["confidence"] <= 0.9)
-    median = float(np.median(confidences))
+    entries, counters = build_mimic_datalist(
+        corpus["mimic_root"], split_dir, split="train", refresh_index=True
+    )
+    assert counters["skipped_missing"] == 0 and counters["skipped_no_subject"] == 3
+    named = [e for e in entries if e["annotated"] and e["view9"] is not None]
+    assert all((e["label"] is None) == (e["confidence"] <= 0.9) for e in named)  # threshold 0.9
+    median = float(np.median([e["confidence"] for e in named]))
     half = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train", prob_threshold=median)
     assert 0 < half.n_unlabelled < len(half)
     trusting = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train", prob_threshold=None)
-    assert trusting.n_unlabelled == 0
-    assert [e["label"] for e in trusting.datalist] == [
-        view_index(e["view"]) for e in trusting.datalist
-    ]
+    labelled = [e for e in trusting.datalist if e["label"] is not None]
+    assert len(labelled) == 8 and trusting.n_unlabelled == 10  # 2 reserved + 8 label-free clips
+    assert all(e["label"] == view_index(e["view9"]) for e in labelled)
 
 
-def test_views_filter_and_subject_splits(corpus, split_dir):
+def test_views_filter_limits_supervised_classes_and_keeps_unlabelled(corpus, split_dir):
     only_two = MimicEchoDataset(
         corpus["mimic_root"], split_dir, split="train", views=("a4c", "plax"), prob_threshold=None
     )
-    assert {e["view"] for e in only_two.datalist} == {"a4c", "plax"}
-    assert only_two.classes == ("a4c", "plax") and only_two.num_classes == 2
-    splits = load_subject_splits(split_dir)
-    assert set(splits) == {"train", "val"} and len(splits["train"]) == 5 and len(splits["val"]) == 1
-    assert splits["train"] == sorted(splits["train"])
+    named = {e["view"] for e in only_two.datalist if e["view"] is not None}
+    assert named == {"a4c", "plax"}
+    assert any(e["view"] is None for e in only_two.datalist)  # label-free clips are always kept
+    ev = MimicEchoDataset(
+        corpus["mimic_root"],
+        split_dir,
+        split="train",
+        views=("a2c_laocc",),
+        label_space="echoview",
+        prob_threshold=None,
+    )
+    assert ev.classes == ("a2c_laocc",) and ev.num_classes == 1
+    assert {e["view"] for e in ev.datalist if e["view"] is not None} == {"a2c_laocc"}
+    with pytest.raises(ValueError, match="label space"):
+        MimicEchoDataset(corpus["mimic_root"], split_dir, split="train", views=("a5c",))
+
+
+def test_echoview_space_labels_every_known_class_except_reserved(corpus, split_dir):
+    ds = MimicEchoDataset(
+        corpus["mimic_root"], split_dir, split="train", label_space="echoview", prob_threshold=None
+    )
+    assert ds.classes == tuple(ECHOVIEW_KEYS) and ds.num_classes == 23
+    for entry in ds.datalist:
+        if not entry["annotated"] or entry["echoview"] in RESERVED_UNKNOWN:
+            assert entry["label"] is None  # reserved unknowns are never supervised
+        else:
+            assert entry["label"] == echoview_index(entry["echoview"])
+    reserved = [e for e in ds.datalist if e["echoview"] in RESERVED_UNKNOWN]
+    assert {e["echoview"] for e in reserved} == {"a5c", "rvinf"}  # the train split's reserved keys
+    assert {e["view9"] for e in reserved} == {None}
+
+
+def test_label_spaces():
+    assert LABEL_SPACE_CLASSES["view9"] == VIEW9
+    assert LABEL_SPACE_CLASSES["echoview"] == tuple(ECHOVIEW_KEYS)
+    assert len(VIEW9) == 9 and len(ECHOVIEW_KEYS) == 23
 
 
 def test_missing_dicoms_are_skipped_with_one_warning(corpus, split_dir, tmp_path, capsys):
@@ -66,20 +192,18 @@ def test_missing_dicoms_are_skipped_with_one_warning(corpus, split_dir, tmp_path
     shutil.copytree(corpus["mimic_root"], root)
     (root / "files" / "p10" / "p10000001" / "s10000001" / "10000001_0001.dcm").unlink()
     ds = MimicEchoDataset(root, split_dir, split="train")
-    assert ds.skipped_missing == 1 and len(ds) == 8
+    assert ds.skipped_missing == 1 and len(ds) == 17
     err = capsys.readouterr().err
-    assert err.count("warning") == 1 and "1 'train' clips skipped" in err
+    assert err.count("warning") == 1
+    assert "4 'train' entries skipped (3 no_subject, 1 missing)" in err
 
 
-def test_resolve_dicom_path_reresolves_the_patient_level(corpus):
-    root = corpus["mimic_root"]
-    rel = "files/p10/p10000001/s10000001/10000001_0001.dcm"
-    assert resolve_dicom_path(root, rel) == root / rel
-    assert resolve_dicom_path(root, "files/p99/p10000001/s10000001/10000001_0001.dcm").is_file()
-    with pytest.raises(FileNotFoundError):
-        resolve_dicom_path(root, "files/p10/p10000001/s10000001/nope.dcm")
+def test_invalid_split_is_rejected(corpus, split_dir):
+    with pytest.raises(ValueError, match="split"):
+        build_dataset(corpus["mimic_root"], split_dir, split="training")
 
 
+# ----- cache datasets --------------------------------------------------------------------------
 def test_build_dataset_train_caches_whole_clip_and_samples_windows(corpus, split_dir):
     ds = build_dataset(
         corpus["mimic_root"],
@@ -90,15 +214,15 @@ def test_build_dataset_train_caches_whole_clip_and_samples_windows(corpus, split
         num_workers=2,
         prob_threshold=None,
     )
-    assert isinstance(ds, CacheDataset) and len(ds) == 9
+    assert isinstance(ds, CacheDataset) and len(ds) == 18
     cached = ds._cache[0]  # everything before the first random transform
     assert cached["image"].dtype == torch.uint8 and cached["image"].shape[1:] == (224, 224)
     assert cached["image"].shape[0] >= 3
-    clip, label = ds[0]
+    idx = _index(ds.data, "10000001_0001.dcm")  # the a4c clip of subject 10000001
+    clip, label = ds[idx]
     assert clip.shape == (3, 224, 224) and clip.dtype == torch.float32
     assert 0.0 <= float(clip.min()) and float(clip.max()) <= 1.0
-    assert label == view_index(ds.data.datalist[0]["view"])
-    assert ds.data.n_unlabelled == 0
+    assert label == view_index(ds.data.datalist[idx]["view"]) == view_index("a4c")
 
 
 def test_train_window_is_random_and_reproducible(corpus, split_dir):
@@ -129,14 +253,15 @@ def test_val_is_fully_cached_and_keeps_none_labels(corpus, split_dir):
     clip_b, label_b = ds[0]
     assert clip_a.shape == (3, 224, 224) and clip_a.dtype == torch.float32
     assert torch.equal(clip_a, clip_b) and label_a == label_b
-    assert label_a is None  # the synthetic confidence is below 0.9
+    assert label_a is None  # the first val clip (a3c) has a synthetic confidence below 0.9
 
 
 def test_windows_per_clip_stacks_evenly_spaced_windows(corpus, split_dir):
     ds = build_dataset(
         corpus["mimic_root"], split_dir, split="val", frames_per_clip=3, windows_per_clip=4
     )
-    clip, _ = ds[0]  # the validation clip has 30 frames: window starts 0, 9, 18, 27
+    idx = _index(ds.data, "10000003_0090.dcm")  # the unannotated val clip has 30 frames
+    clip, _ = ds[idx]
     assert clip.shape == (12, 224, 224)
     starts = T.SelectKFramesd("image", k=3, windows_per_clip=4).select(30)
     assert starts == [0, 1, 2, 9, 10, 11, 18, 19, 20, 27, 28, 29]
@@ -150,9 +275,10 @@ def test_repeats_draw_several_windows_per_clip(corpus, split_dir):
     ds = build_dataset(
         corpus["mimic_root"], split_dir, split="train", frames_per_clip=3, repeats=3, augment=False
     )
-    assert len(ds) == 27 and ds.repeats == 3
+    assert len(ds) == 54 and ds.repeats == 3
     idx = _index(ds.base.data, "10000005_0001.dcm")
-    assert ds[idx][1] == ds[idx + 9][1] == ds[idx + 18][1]  # the same clip three times
+    step = len(ds.base.data)
+    assert ds[idx][1] == ds[idx + step][1] == ds[idx + 2 * step][1]  # the same clip three times
 
 
 def test_smart_cache_swaps_clips_between_epochs(corpus, split_dir):
@@ -177,9 +303,7 @@ def test_smart_cache_swaps_clips_between_epochs(corpus, split_dir):
 
 
 def test_short_clips_are_tiled_to_k_frames(corpus, split_dir):
-    ds = build_dataset(
-        corpus["mimic_root"], split_dir, split="train", frames_per_clip=3, augment=False
-    )
+    ds = build_dataset(corpus["mimic_root"], split_dir, split="val", frames_per_clip=3)
     idx = _index(ds.data, "10000003_0002.dcm")  # two frames only
     clip, _ = ds[idx]
     assert clip.shape == (3, 224, 224) and torch.equal(clip[0], clip[2])  # tiled [a, b, a]
@@ -200,11 +324,6 @@ def test_with_mask_yields_aligned_dict_items(corpus, split_dir):
 
 
 def test_raw_dataset_can_be_reused(corpus, split_dir):
-    raw = MimicEchoDataset(corpus["mimic_root"], split_dir, split="val", prob_threshold=None)
+    raw = MimicEchoDataset(corpus["mimic_root"], split_dir, split="val")
     ds = build_dataset(corpus["mimic_root"], split_dir, split="val", raw=raw, frames_per_clip=3)
-    assert ds.data is raw and len(ds) == 1 and ds.data.n_unlabelled == 0
-
-
-def test_invalid_split_is_rejected(corpus, split_dir):
-    with pytest.raises(ValueError, match="split"):
-        build_dataset(corpus["mimic_root"], split_dir, split="training")
+    assert ds.data is raw and len(ds) == 4

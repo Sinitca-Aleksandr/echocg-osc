@@ -335,6 +335,62 @@ CLIP_SPECS: list[dict] = [
         regions=False,
         no_subject=True,
     ),
+    # Unannotated clips: on disk and in the study list, but absent from the ECHOVIEW table.
+    # One per annotated subject (they follow their subject's split) ...
+    *[
+        dict(
+            subject=subject,
+            study=subject,
+            seq=90,
+            n_frames=30 if subject == 10000003 else 10,
+            hw=(32, 40),
+            photometric="MONOCHROME2",
+            bits=8,
+            shape="rect",
+            regions=False,
+            no_annotation=True,
+        )
+        for subject in range(10000001, 10000008)
+    ],
+    # ... a subject owning unannotated clips only (outside ECHOVIEW, so always trained on) ...
+    dict(
+        subject=10000009,
+        study=10000009,
+        seq=1,
+        n_frames=12,
+        hw=(32, 40),
+        photometric="MONOCHROME2",
+        bits=8,
+        shape="rect",
+        regions=False,
+        no_annotation=True,
+    ),
+    dict(
+        subject=10000009,
+        study=10000009,
+        seq=2,
+        n_frames=14,
+        hw=(32, 40),
+        photometric="MONOCHROME2",
+        bits=8,
+        shape="rect",
+        regions=False,
+        no_annotation=True,
+    ),
+    # ... and a study missing from the study list entirely (no subject -> skipped).
+    dict(
+        subject=10000010,
+        study=10000010,
+        seq=1,
+        n_frames=10,
+        hw=(32, 40),
+        photometric="MONOCHROME2",
+        bits=8,
+        shape="rect",
+        regions=False,
+        no_annotation=True,
+        no_subject=True,
+    ),
 ]
 
 
@@ -402,7 +458,7 @@ def dicom_path(spec: dict, root: Path) -> Path:
 
 
 def clips_table() -> pd.DataFrame:
-    """Clip specs as a DataFrame (subject, study, seq, image, label)."""
+    """Annotated clip specs as a DataFrame (subject, study, seq, image, label)."""
     return pd.DataFrame(
         [
             {
@@ -414,6 +470,7 @@ def clips_table() -> pd.DataFrame:
                 "no_subject": s.get("no_subject", False),
             }
             for s in CLIP_SPECS
+            if not s.get("no_annotation")
         ]
     )
 
@@ -436,12 +493,16 @@ def write_echoview_csv(clips: pd.DataFrame, path: Path, seed: int = 0) -> Path:
     return path
 
 
-def write_study_list(clips: pd.DataFrame, path: Path) -> Path:
-    """echo-study-list.csv style table without the ``no_subject`` studies."""
-    known = clips[~clips["no_subject"]][["study", "subject"]].drop_duplicates()
-    out = known.rename(columns={"study": "study_id", "subject": "subject_id"})
+def study_list_table() -> pd.DataFrame:
+    """Every study of the corpus except the ``no_subject`` ones, as ``study_id, subject_id``."""
+    rows = sorted({(s["study"], s["subject"]) for s in CLIP_SPECS if not s.get("no_subject")})
+    return pd.DataFrame(rows, columns=["study_id", "subject_id"])
+
+
+def write_study_list(path: Path) -> Path:
+    """echo-study-list.csv style table: every study except the ``no_subject`` ones."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    out.to_csv(path, index=False, lineterminator="\n")
+    study_list_table().to_csv(path, index=False, lineterminator="\n")
     return path
 
 
@@ -456,6 +517,6 @@ def build_corpus(root: Path, seed: int = 0) -> dict[str, Path]:
         "csv": write_echoview_csv(
             clips, root / "echoview" / "MIMIC_ECHO_View_Classifications.csv", seed
         ),
-        "study_list": write_study_list(clips, root / "mimic" / "echo-study-list.csv"),
+        "study_list": write_study_list(root / "mimic" / "echo-study-list.csv"),
         "clips": clips,
     }

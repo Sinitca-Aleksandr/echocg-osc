@@ -119,13 +119,13 @@ def test_fit_runs_two_epochs_and_writes_the_run_directory(trainer_factory):
     metrics = _lines(root / "metrics.jsonl")
     assert [m["epoch"] for m in metrics] == [1, 2]
     assert all(np.isfinite(m["val_elbo"]) for m in metrics)
-    # windows_per_epoch=12 -> 9 clips x 2 repeats = 18 windows, 4 batches of 4 with drop_last
+    # windows_per_epoch=12 -> 18 clips x 1 repeat = 18 windows, 4 batches of 4 with drop_last
     assert metrics[0]["train_windows"] == 16
-    assert metrics[0]["val_frames"] == 1 * 2 * 3  # one validation clip x 2 windows x 3 frames
-    assert "val_active_dims" in metrics[0] and "val_proto_acc" not in metrics[0]  # one view only
+    assert metrics[0]["val_frames"] == 4 * 2 * 3  # four val clips x 2 windows x 3 frames
+    assert "val_active_dims" in metrics[0] and "val_proto_acc" not in metrics[0]  # no trusted val
     assert metrics[1]["lr"] < metrics[0]["lr"]  # cosine decay after the one-epoch warm-up
     cache = _lines(root / "cache_hash.jsonl")
-    assert [c["n_items"] for c in cache] == [9, 9]
+    assert [c["n_items"] for c in cache] == [18, 18]
     assert cache[0]["n_new"] is None and cache[1]["n_new"] == 0
     env = (root / "env.txt").read_text(encoding="utf-8")
     assert "mask_source_train" in env and "dicom" in env
@@ -151,7 +151,9 @@ def test_smart_cache_dataset_is_driven_by_the_trainer(trainer_factory):
     assert [c["n_items"] for c in cache] == [6, 6]
     assert cache[1]["n_new"] == 3  # ceil(6 * 0.34) clips swapped after the first epoch
     metrics = _lines(trainer.paths.metrics)
-    assert metrics[0]["train_windows"] == 12  # 6 cached clips x 2 repeats, 3 batches of 4
+    assert (
+        metrics[0]["train_windows"] == 4
+    )  # 6 cached clips x 1 repeat, 1 batch of 4 with drop_last
 
 
 def test_validation_is_identical_across_accesses(trainer_factory):

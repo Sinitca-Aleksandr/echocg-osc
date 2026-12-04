@@ -6,6 +6,11 @@ mapping of the 23 ECHOVIEW view keys onto them. ECHOVIEW (Zhang et al.) ships on
 atrium/ventricle) merge onto their parent view, the residual ``other`` class and the
 non-standard views (A5C, RV inflow, suprasternal) are reserved as unknowns, and
 ``subcostal`` lends noise to S4C.
+
+Two label spaces share this module: the nine designated views (classification, CAMEO
+comparison) and the 23 raw ECHOVIEW keys (the VAE's supervised-clustering space, where
+the reserved keys never receive a supervised label: a reserved unknown is not required
+to be compact, so clustering it would be harmful).
 """
 
 from enum import StrEnum
@@ -44,17 +49,15 @@ RESERVED_UNKNOWN: tuple[str, ...] = ("a5c", "rvinf", "suprasternal", "other")
 
 
 class ClipRole(StrEnum):
-    """Role of an ECHOVIEW clip in the study."""
+    """Role of an annotated ECHOVIEW clip in the study.
+
+    Every clip whose subject is known belongs to its subject's split (``train``/``val``);
+    clips without a subject id cannot be leakage-checked and stay excluded.
+    """
 
     TRAIN = "train"
     VAL = "val"
-    RESERVED_UNKNOWN = "reserved_unknown"
-    EXCLUDED_NOT_NINE_VIEW = "excluded_not_nine_view"
     EXCLUDED_NO_SUBJECT = "excluded_no_subject"
-
-
-#: Roles whose clips carry one of the nine designated views.
-NINE_VIEW_ROLES: frozenset[str] = frozenset({ClipRole.TRAIN, ClipRole.VAL})
 
 
 def view_index(view: str) -> int:
@@ -63,6 +66,14 @@ def view_index(view: str) -> int:
         return VIEW9.index(view)
     except ValueError as e:
         raise ValueError(f"{view!r} is not one of the nine designated views") from e
+
+
+def echoview_index(key: str) -> int:
+    """Integer label of a raw ECHOVIEW view key (its position in :data:`ECHOVIEW_KEYS`)."""
+    try:
+        return ECHOVIEW_KEYS.index(key)
+    except ValueError as e:
+        raise ValueError(f"{key!r} is not one of the 23 ECHOVIEW view keys") from e
 
 
 def view_name(view: str) -> str:

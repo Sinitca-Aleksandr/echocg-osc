@@ -2,7 +2,8 @@
 
 Code for the article on reliability-aware open-set echocardiographic view classification.
 Block 1 implements training regime (a): a variational autoencoder (ImageNet backbone + latent
-head, shared convolutional decoder) over the nine-view ECHOVIEW clips of MIMIC-IV-ECHO.
+head, shared convolutional decoder) over the locally available MIMIC-IV-ECHO clips, trained
+semi-unsupervised with a supervised clustering loss on the trusted ECHOVIEW labels.
 
 ## Installation
 
@@ -27,7 +28,7 @@ and `runs/` (training runs).
 ## Command order
 
 ```powershell
-uv run echocg split                                   # patient-level 80/20 manifests -> data/splits/mimic-nine-view
+uv run echocg split                                   # patient-level 80/20 manifests -> data/splits/mimic-echoview
 uv run echocg inspect-masks --split val --n 50        # PNG overlays for visual QA of the sector masks
 uv run echocg train --backbone resnet18 --decoder D2 --beta 0.001 --name r18-D2-b1e-3
 uv run echocg export-embeddings runs/r18-D2-b1e-3 --split val
@@ -49,15 +50,23 @@ are cached end to end.
 ```python
 from echocg_osc import cameo, mimic_echo
 
-train = mimic_echo.build_dataset(data_root, "data/splits/mimic-nine-view", split="train", frames_per_clip=3, seed=0)
-clip, label = train[0]        # clip (3, 224, 224) float32 in [0, 1]; label = view index or None
+train = mimic_echo.build_dataset(data_root, "data/splits/mimic-echoview", split="train", frames_per_clip=3, seed=0)
+clip, label = train[0]        # clip (3, 224, 224) float32 in [0, 1]; label = class index or None
 test = cameo.build_dataset(data_root, "data/cameo/split.csv", split="test", frames_per_clip=3)
 ```
 
-* MIMIC-IV-ECHO splits come from `echocg split` (patient-level manifests). `label` is `None`
-  when the ECHOVIEW confidence is not above `prob_threshold` (default 0.9); such clips stay in
-  the dataset for label-free training. Batch such datasets with
-  `collate_fn=collate_cine_batches` (torch's default collate rejects `None` labels).
+* MIMIC-IV-ECHO takes the LOCAL DATASET as its base: a scan of `files/**/*.dcm` (cached as a
+  parquet index keyed by the corpus root; set `refresh_index=true` after new downloads). The
+  ECHOVIEW annotations are joined by `(study_id, instance_seq)` where available; subjects come
+  from `echo-study-list.csv`, so the directory layout is never interpreted. Every clip follows
+  its subject's split (`echocg split` manifests, patient-level 80/20 over all annotated
+  subjects); clips without any annotation stay in `train` only, with `label=None`, for
+  label-free training. `label_space` selects the supervised classes: the nine designated views
+  (`view9`) or the 23 raw ECHOVIEW keys (`echoview`, the VAE default; the reserved unknowns
+  `a5c`/`rvinf`/`suprasternal`/`other` never receive a supervised label). `label` is `None`
+  when the ECHOVIEW confidence is not above `prob_threshold` (default 0.9) or the clip is
+  unannotated; such clips stay in the dataset for label-free training. Batch such datasets
+  with `collate_fn=collate_cine_batches` (torch's default collate rejects `None` labels).
 * CAMEO reads the committed `split.csv` (subject-level) and `manifest.csv`
   (`subject,view,dicom_path,frame_count,split`) next to it.
 * `with_mask=True` returns `{"image", "mask", "label"}` with the sector mask instead of a tuple;

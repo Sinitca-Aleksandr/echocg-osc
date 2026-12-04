@@ -138,9 +138,11 @@ def export_embeddings(
                 Path(str(e["image"])).stem for e in entries for _ in range(windows_per_clip)
             ],
             "subject_id": [str(e["subject_id"]) for e in entries for _ in range(windows_per_clip)],
-            "view": [str(e.get("view", "")) for e in entries for _ in range(windows_per_clip)],
+            "view": [str(e.get("view") or "") for e in entries for _ in range(windows_per_clip)],
             "confidence": [
-                float(e.get("confidence", np.nan)) for e in entries for _ in range(windows_per_clip)
+                np.nan if e.get("confidence") is None else float(e["confidence"])
+                for e in entries
+                for _ in range(windows_per_clip)
             ],
             "label": [
                 -1 if e.get("label") is None else int(e["label"])

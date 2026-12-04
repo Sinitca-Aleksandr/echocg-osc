@@ -58,7 +58,7 @@ def inspect_masks(
         ax.contour(geometry.astype(float), levels=[0.5], colors="lime", linewidths=1.2)
         ax.contour(threshold.astype(float), levels=[0.5], colors="orange", linewidths=1.0)
         ax.set_title(
-            f"{Path(str(entry['image'])).name} | {entry.get('view', '')} | source={source}",
+            f"{Path(str(entry['image'])).name} | {entry.get('view') or ''} | source={source}",
             fontsize=8,
         )
         ax.axis("off")
