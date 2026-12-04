@@ -74,8 +74,10 @@ def region_item(
     item.RegionLocationMaxX1 = x1
     item.RegionLocationMaxY1 = y1
     if apex is not None:
-        item.ReferencePixelX0 = int(round(apex[0]))
-        item.ReferencePixelY0 = int(round(apex[1]))
+        # the reference pixel is stored relative to the region box (the MIMIC-IV-ECHO
+        # convention), while *apex* is given in image coordinates
+        item.ReferencePixelX0 = int(round(apex[0] - x0))
+        item.ReferencePixelY0 = int(round(apex[1] - y0))
     if physical_delta is not None:
         item.PhysicalDeltaX, item.PhysicalDeltaY = physical_delta
     if units is not None:

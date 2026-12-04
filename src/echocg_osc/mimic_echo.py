@@ -38,6 +38,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from typing import Literal
 
+import numpy as np
 import pandas as pd
 import pyarrow as pa
 from torch.utils.data import Dataset
@@ -285,6 +286,12 @@ class MimicEchoDataset(Dataset):
     ``label`` is ``None`` for clips without a trusted label in *label_space*
     (:attr:`n_unlabelled`), which are still usable for label-free training. No
     transforms live here.
+
+    ``limit`` (fast / EDA runs) keeps a seeded random subset of ``limit`` entries of the
+    deterministic datalist, drawn with ``numpy.default_rng(limit_seed).permutation``: the
+    subset is reproducible, keeps the class mix and stays a subset of a disjoint split, so
+    the leakage guards and the ``raw datalist <-> cache dataset`` alignment are unaffected.
+    ``None`` (default) keeps the full datalist.
     """
 
     def __init__(
@@ -297,6 +304,8 @@ class MimicEchoDataset(Dataset):
         label_space: LabelSpace = "view9",
         refresh_index: bool = False,
         index_path: str | Path | None = None,
+        limit: int | None = None,
+        limit_seed: int = 0,
     ) -> None:
         self.data_root = Path(data_root)
         self.split_dir = Path(split_dir)
@@ -316,6 +325,12 @@ class MimicEchoDataset(Dataset):
             refresh_index=refresh_index,
             index_path=index_path,
         )
+        self.limit = limit
+        self.limit_seed = limit_seed
+        if limit is not None and int(limit) < len(self.datalist):
+            rng = np.random.default_rng(int(limit_seed))
+            order = rng.permutation(len(self.datalist))[: int(limit)]
+            self.datalist = [self.datalist[i] for i in order]
 
     @property
     def num_classes(self) -> int:
@@ -361,6 +376,7 @@ def build_dataset(
     refresh_index: bool = False,
     sector: SectorConfig | None = None,
     raw: MimicEchoDataset | None = None,
+    runtime_cache: bool = False,
 ) -> Dataset:
     """Build one split's MIMIC-IV-ECHO dataset (train/val subset).
 
@@ -381,6 +397,8 @@ def build_dataset(
     train split is about 45 GB as uint8 clips at 224x224 (about 72 frames per
     clip), so use the smart cache or a lower ``cache_rate`` on smaller machines.
     ``num_workers`` is the number of threads MONAI uses to fill the cache.
+    ``runtime_cache`` fills the cache in background threads instead of blocking in the
+    constructor (no long preflight; early batches run while the cache is still filling).
     Pass ``raw`` to reuse an already built :class:`MimicEchoDataset` (``views``,
     ``label_space``, ``prob_threshold`` and ``refresh_index`` are then ignored).
     """
@@ -411,6 +429,7 @@ def build_dataset(
         num_workers=num_workers,
         num_replace_workers=num_replace_workers,
         seed=seed,
+        runtime_cache=runtime_cache,
     )
 
 

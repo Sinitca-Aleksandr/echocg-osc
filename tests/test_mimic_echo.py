@@ -100,6 +100,28 @@ def test_raw_dataset_is_split_by_subject_and_deterministic(corpus, split_dir):
     assert keys == sorted(keys)
 
 
+def test_limit_samples_a_reproducible_subset_of_the_datalist(corpus, split_dir):
+    full = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train")
+    limited = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train", limit=6)
+    again = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train", limit=6)
+    other_seed = MimicEchoDataset(
+        corpus["mimic_root"], split_dir, split="train", limit=6, limit_seed=7
+    )
+    assert len(limited) == 6
+    assert limited.datalist == again.datalist
+    full_images = {e["image"] for e in full.datalist}
+    assert {e["image"] for e in limited.datalist} <= full_images
+    assert {e["image"] for e in other_seed.datalist} <= full_images
+
+
+def test_limit_none_or_too_large_keeps_the_full_datalist(corpus, split_dir):
+    full = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train")
+    unbounded = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train", limit=None)
+    too_large = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train", limit=10_000)
+    assert unbounded.datalist == full.datalist
+    assert too_large.datalist == full.datalist
+
+
 def test_subject_splits_come_from_the_manifests(corpus, split_dir):
     splits = load_subject_splits(split_dir)
     assert set(splits) == {"train", "val"} and len(splits["train"]) == 6 and len(splits["val"]) == 1
@@ -244,6 +266,109 @@ def test_train_window_is_random_and_reproducible(corpus, split_dir):
     assert all(torch.equal(x, y) for x, y in zip(seq_a, windows(make(7)), strict=True))
     assert any(not torch.equal(x, y) for x, y in zip(seq_a, windows(make(8)), strict=True))
     assert len({tuple(x.flatten().tolist()) for x in seq_a}) > 1
+
+
+def test_no_cache_chain_matches_the_cached_chain(corpus, split_dir):
+    val_cached = build_dataset(
+        corpus["mimic_root"],
+        split_dir,
+        split="val",
+        frames_per_clip=3,
+        with_mask=True,
+        windows_per_clip=2,
+        cache_rate=1.0,
+    )
+    val_nocache = build_dataset(
+        corpus["mimic_root"],
+        split_dir,
+        split="val",
+        frames_per_clip=3,
+        with_mask=True,
+        windows_per_clip=2,
+        cache_rate=0.0,
+    )
+    assert len(val_cached) == len(val_nocache) == 4
+    for i in range(len(val_cached)):
+        a, b = val_cached[i], val_nocache[i]
+        assert torch.equal(a["image"], b["image"])
+        assert torch.equal(a["mask"], b["mask"])
+        assert a["label"] == b["label"]
+
+    train_cached = build_dataset(
+        corpus["mimic_root"],
+        split_dir,
+        split="train",
+        frames_per_clip=3,
+        with_mask=True,
+        augment=False,
+        seed=0,
+    )
+    train_nocache = build_dataset(
+        corpus["mimic_root"],
+        split_dir,
+        split="train",
+        frames_per_clip=3,
+        with_mask=True,
+        augment=False,
+        seed=0,
+        cache_rate=0.0,
+    )
+    for i in range(0, len(train_cached), 5):
+        a, b = train_cached[i], train_nocache[i]
+        assert torch.equal(a["image"], b["image"])
+        assert torch.equal(a["mask"], b["mask"])
+
+
+def test_runtime_cache_fills_in_the_background_with_the_same_items(corpus, split_dir):
+    rt = build_dataset(
+        corpus["mimic_root"],
+        split_dir,
+        split="val",
+        frames_per_clip=3,
+        with_mask=True,
+        windows_per_clip=2,
+        runtime_cache=True,
+    )
+    assert isinstance(rt, CacheDataset)
+    for i in range(len(rt)):
+        clip, mask, label = rt[i]["image"], rt[i]["mask"], rt[i]["label"]
+        ref = build_dataset(
+            corpus["mimic_root"],
+            split_dir,
+            split="val",
+            frames_per_clip=3,
+            with_mask=True,
+            windows_per_clip=2,
+        )[i]
+        assert torch.equal(clip, ref["image"]) and torch.equal(mask, ref["mask"])
+        assert label == ref["label"]
+
+
+def test_cache_rate_zero_selects_a_plain_dataset(corpus, split_dir):
+    ds = build_dataset(
+        corpus["mimic_root"], split_dir, split="val", frames_per_clip=3, cache_rate=0.0
+    )
+    assert not isinstance(ds, (CacheDataset, SmartCacheDataset))
+    assert not hasattr(ds, "_cache")
+    assert len(ds) == 4
+    clip_a, label_a = ds[0]
+    clip_b, label_b = ds[0]
+    assert clip_a.shape == (3, 224, 224) and clip_a.dtype == torch.float32
+    assert torch.equal(clip_a, clip_b) and label_a == label_b  # the val chain is deterministic
+
+
+def test_cache_rate_zero_rejects_replace_rate(corpus, split_dir):
+    ds = build_dataset(
+        corpus["mimic_root"],
+        split_dir,
+        split="train",
+        frames_per_clip=3,
+        cache_rate=0.0,
+        replace_rate=0.5,
+        augment=False,
+    )
+    assert not isinstance(ds, SmartCacheDataset)  # no cache wins over the smart cache
+    assert len(ds) == 18
 
 
 def test_val_is_fully_cached_and_keeps_none_labels(corpus, split_dir):

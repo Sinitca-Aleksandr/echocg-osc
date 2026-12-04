@@ -131,6 +131,52 @@ def test_fit_runs_two_epochs_and_writes_the_run_directory(trainer_factory):
     assert "mask_source_train" in env and "dicom" in env
 
 
+def test_limited_fast_run_trains_and_captures_validation_embeddings(trainer_factory):
+    trainer = trainer_factory("limited", max_train_clips=6, max_val_clips=4, cache_num=6)
+    trainer.fit()
+    assert len(trainer.raw_train) == 6 and len(trainer.raw_val) == 4
+    cache = _lines(trainer.paths.cache_hash)
+    assert [c["n_items"] for c in cache] == [6, 6]
+    metrics = _lines(trainer.paths.metrics)
+    assert metrics[0]["train_windows"] == 4  # 6 clips -> 6 windows, one batch of 4 with drop_last
+    assert metrics[0]["val_frames"] == 4 * 2 * 3
+    assert trainer.val_embeddings is not None and trainer.val_labels is not None
+    assert trainer.val_embeddings.shape == (8, trainer.cfg.latent_dim)  # 4 clips x 2 windows
+    assert len(trainer.val_labels) == len(trainer.val_embeddings)
+    assert {lbl for lbl in trainer.val_labels if lbl is not None} <= set(trainer.raw_val.classes)
+    assert [trainer.val_dataset[i]["label"] for i in range(len(trainer.val_dataset))] == [
+        e["label"] for e in trainer.raw_val.datalist
+    ]
+
+
+def test_no_cache_run_fits_end_to_end_and_records_an_empty_cache(trainer_factory):
+    trainer = trainer_factory("nocache", cache_rate=0.0)
+    trainer.fit()
+    assert not isinstance(trainer.cache_base, SmartCacheDataset)
+    cache = _lines(trainer.paths.cache_hash)
+    assert [c["n_items"] for c in cache] == [0, 0]  # nothing is held by a cache
+    metrics = _lines(trainer.paths.metrics)
+    # 18 clips -> 18 windows, 4 batches of 4 with drop_last
+    assert metrics[0]["train_windows"] == 16
+    assert metrics[0]["val_frames"] == 4 * 2 * 3
+    assert trainer.val_embeddings is not None and trainer.val_labels is not None
+    assert trainer.val_embeddings.shape == (8, trainer.cfg.latent_dim)
+
+
+def test_val_limit_reduces_validation_and_keeps_alignment(trainer_factory):
+    trainer = trainer_factory("val-limited", max_val_clips=2)
+    trainer.fit()
+    assert len(trainer.raw_val) == 2
+    metrics = _lines(trainer.paths.metrics)
+    assert metrics[0]["val_frames"] == 2 * 2 * 3
+    assert trainer.val_embeddings is not None and trainer.val_labels is not None
+    assert trainer.val_embeddings.shape == (4, trainer.cfg.latent_dim)
+    assert len(trainer.val_labels) == len(trainer.val_embeddings)
+    assert [trainer.val_dataset[i]["label"] for i in range(len(trainer.val_dataset))] == [
+        e["label"] for e in trainer.raw_val.datalist
+    ]
+
+
 def test_best_checkpoint_loads_as_an_encoder(trainer_factory):
     trainer = trainer_factory("smoke")
     trainer.fit()

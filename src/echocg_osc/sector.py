@@ -2,11 +2,12 @@
 
 Primary source is the DICOM *Ultrasound Region Calibration* module
 (``SequenceOfUltrasoundRegions``). A sector is reconstructed from its apex (``ReferencePixelX0/Y0``,
-which the standard places at the sector apex for sector formats), its far boundary (the box edge
-along the axis) and its field of view (``TransducerData`` theta when present, else
-``2·asin(width / 2R)`` from the box); a 2D rectangular region is its bounding box. Candidates
-that fail the sanity checks are rejected. Fallbacks: a threshold-based mask computed from the
-frames, then the full frame. The chosen source is reported so the paper can state its share.
+read RELATIVE TO THE REGION BOX -- the MIMIC-IV-ECHO writer puts the apex at the horizontal centre
+of the region with y at its top edge), its far boundary (the box edge along the axis) and its field
+of view (``TransducerData`` theta when present, else ``2·asin(width / 2R)`` from the box); a 2D
+rectangular region is its bounding box. Candidates that fail the sanity checks are rejected.
+Fallbacks: a threshold-based mask computed from the frames, then the full frame. The chosen source
+is reported so the paper can state its share.
 """
 
 import math
@@ -106,7 +107,9 @@ def _make_spec(
     has_ref = ref_x is not None and ref_y is not None
     if not has_ref or _is_linear_transducer(item):
         return RegionSpec("rect", x0, y0, x1, y1)
-    ax, ay = float(ref_x), float(ref_y)
+    # the MIMIC-IV-ECHO writer stores the reference pixel relative to the REGION box (the apex
+    # sits at the horizontal centre of the box, y at its top edge); translate to image coordinates
+    ax, ay = x0 + float(ref_x), y0 + float(ref_y)
     at_corner = abs(ax - x0) <= eps and abs(ay - y0) <= eps
     centred = abs(ax - cx) <= 0.1 * (x1 - x0) + eps
     is_sector = not at_corner and (centred or ay < y0 - eps)

@@ -26,6 +26,7 @@ Verified MONAI 1.6 behaviour this module relies on (checked against the pinned i
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from typing import Any
 
 import numpy as np
@@ -33,6 +34,7 @@ import pydicom
 import torch
 from monai.config.type_definitions import PathLike
 from monai.data import CacheDataset, ImageReader, MetaTensor, SmartCacheDataset
+from monai.data import Dataset as MonaiDataset
 from monai.transforms import (
     CastToTyped,
     Compose,
@@ -46,13 +48,15 @@ from monai.transforms import (
     ScaleIntensityRanged,
     ToTensord,
 )
-from monai.utils import ensure_tuple
+from monai.utils import MAX_SEED, ensure_tuple
+from pydicom.pixels import pixel_array as _decode_pixel_frame
 from torch.utils.data import Dataset, default_collate
 
 from echocg_osc import sector as sector_lib
 from echocg_osc.config import SectorConfig
 
 _DCM_SUFFIXES = (".dcm", ".dicom")
+
 
 #: BT.601 luma weights for RGB -> grayscale.
 LUMA = (0.299, 0.587, 0.114)
@@ -169,11 +173,25 @@ class DicomCineReader(ImageReader):
     pad-to-square and -- with ``with_mask`` -- the clip's sector mask (from the
     DICOM region calibration module, else a threshold on the pixels, else the
     full frame) together with its source (``dicom`` / ``image`` / ``full``).
+
+    With ``lazy_frames=True`` the pixel data is NOT decoded frame by frame up front: the
+    reader uses ``frame_selector`` (typically ``SelectKFramesd.select``) to get the indices of
+    the frames the chain will keep and decodes only those, so a no-cache chain costs K frame
+    decodes per access instead of the whole cine. The selection math, the audit key
+    ``meta["frame_indices"]`` and the outputs stay identical to the standard order.
     """
 
-    def __init__(self, with_mask: bool = False, sector: SectorConfig | None = None) -> None:
+    def __init__(
+        self,
+        with_mask: bool = False,
+        sector: SectorConfig | None = None,
+        lazy_frames: bool = False,
+        frame_selector: Callable[[int], Sequence[int]] | None = None,
+    ) -> None:
         self.with_mask = bool(with_mask)
         self.sector = sector or SectorConfig()
+        self.lazy_frames = bool(lazy_frames)
+        self.frame_selector = frame_selector
 
     def verify_suffix(self, filename: Any) -> bool:
         return all(str(name).lower().endswith(_DCM_SUFFIXES) for name in ensure_tuple(filename))
@@ -184,9 +202,14 @@ class DicomCineReader(ImageReader):
         return imgs if len(imgs) > 1 else imgs[0]
 
     def get_data(self, img) -> tuple[np.ndarray, dict]:
+        if self.lazy_frames:
+            return self._get_data_lazy(img)
         arr = np.asarray(img.pixel_array)
-        if arr.ndim == 2:  # single-frame file -> N=1
+        n_declared = int(img.get("NumberOfFrames", 1))
+        if arr.ndim == 2:  # single-frame monochrome file -> N=1
             arr = arr[None]
+        elif arr.ndim == 3 and n_declared <= 1 and int(img.get("SamplesPerPixel", 1)) in (3, 4):
+            arr = arr[None]  # single-frame COLOR file: (H, W, 3|4), not frames-leading
         if arr.ndim == 4 and arr.shape[-1] in (3, 4):
             original_channel_dim: Any = int(arr.shape[-1])
         elif arr.ndim == 3:
@@ -215,6 +238,71 @@ class DicomCineReader(ImageReader):
             meta["sector_mask"] = mask
             meta["mask_source"] = source
         return arr, meta
+
+    def _get_data_lazy(self, img) -> tuple[np.ndarray, dict]:
+        n_frames = int(img.get("NumberOfFrames", 1))
+        if n_frames <= 1:  # single frame: nothing to skip, decode straight away
+            arr, meta = self._get_data_lazy_eager(img)
+            if self.frame_selector is not None:
+                indices = [int(i) % arr.shape[0] for i in self.frame_selector(arr.shape[0])]
+                arr = np.ascontiguousarray(arr[indices])
+                meta["frame_indices"] = indices
+            return arr, meta
+        rows, cols = int(img.Rows), int(img.Columns)
+        samples_per_pixel = int(img.get("SamplesPerPixel", 1))
+        smallest = img.get("SmallestImagePixelValue")
+        largest = img.get("LargestImagePixelValue")
+        meta: dict = {
+            "spatial_shape": [rows, cols],
+            "original_channel_dim": (
+                samples_per_pixel if samples_per_pixel in (3, 4) else "no_channel"
+            ),
+            "space": "RAS",
+            "photometric": str(img.get("PhotometricInterpretation", "")),
+            "bits_allocated": int(img.get("BitsAllocated", 8)),
+            "smallest": int(smallest) if smallest is not None else None,
+            "largest": int(largest) if largest is not None else None,
+            "pixel_aspect": physical_aspect(img),
+        }
+        if self.with_mask:
+            gray = self._grayscale_samples_lazy(img, meta, n_frames)
+            mask, source = sector_lib.resolve_mask(img, gray, (rows, cols), self.sector)
+            meta["sector_mask"] = mask
+            meta["mask_source"] = source
+        indices = (
+            [int(i) % n_frames for i in self.frame_selector(n_frames)]
+            if self.frame_selector is not None
+            else list(range(n_frames))
+        )
+        frames = [_decode_pixel_frame(img, index=i) for i in indices]
+        arr = np.stack(frames, axis=0)
+        if arr.ndim == 2:  # single channel-less frame -> N=1
+            arr = arr[None]
+        meta["frame_indices"] = indices
+        return arr, meta
+
+    def _get_data_lazy_eager(self, img):
+        saved, self.lazy_frames = self.lazy_frames, False
+        try:
+            return self.get_data(img)
+        finally:
+            self.lazy_frames = saved
+
+    @staticmethod
+    def _grayscale_samples_lazy(img, meta: dict, n_frames: int) -> np.ndarray:
+        """Up to three decoded frames as uint8 grayscale, input of the threshold mask fallback."""
+        idx = sorted({0, n_frames // 2, n_frames - 1})
+        frames = [
+            to_grayscale(
+                _decode_pixel_frame(img, index=i),
+                meta["photometric"],
+                meta["bits_allocated"],
+                meta["smallest"],
+                meta["largest"],
+            )
+            for i in idx
+        ]
+        return np.rint(np.stack(frames) * 255.0).astype(np.uint8)
 
     @staticmethod
     def _grayscale_samples(arr: np.ndarray, meta: dict) -> np.ndarray:
@@ -451,12 +539,14 @@ def build_transform_chain(
     split: str,
     image_size: int,
     k: int,
-    stride: int,
+    stride: int = 1,
     store_dtype: Any = np.uint8,
     with_mask: bool = False,
     augment: bool | None = None,
     windows_per_clip: int = 1,
     sector: SectorConfig | None = None,
+    select_early: bool = False,
+    seed: int = 0,
 ) -> list:
     """The ONE ordered preprocessing chain for a split (dicts in, dicts out).
 
@@ -470,12 +560,20 @@ def build_transform_chain(
       frame selection, the fixed 0..255 -> [0, 1] scaling and the to-float32-tensor
       step -- is cached as ``(m*k, image_size, image_size)`` clips.
 
+    With ``select_early`` (no-cache runs, ``cache_rate == 0``) the frame selection
+    moves INTO the reader: the reader uses the selector of a ``SelectKFramesd`` /
+    ``RandSelectKFramesd`` to obtain the indices it keeps and decodes only those
+    frames of the (usually JPEG-compressed) cine, so an access costs K decodes
+    instead of all ``NumberOfFrames``. Every step around it is per-frame, so the
+    outputs are identical to the standard order; the RNG of the random train
+    selector is seeded with *seed* here (the instance is not a Compose child, so
+    ``Compose.set_random_state`` does not reach it).
+
     MONAI transform order: pydicom read (full cine ``(N, H, W[, C])``) ->
     grayscale -> (sector mask) -> pad to a square -> per-frame ``Resize`` ->
     uint8 cast -> K-frame selection -> intensity scale -> (train) flips + small
-    affine -> tensor. ``augment`` defaults to on for train (flips on both image
-    axes with p=0.5, rotation 0.05, shift 5 % of the image, scale 10 % with
-    p=0.5) and is ignored with ``with_mask``, where the mask must stay aligned.
+    affine -> tensor; with ``select_early`` the selection happens inside the read,
+    so grayscale / padding / resize see the selected frames only.
     """
     if split not in ("train", "val", "test"):
         raise ValueError(f"split must be train, val or test, got {split!r}")
@@ -484,38 +582,69 @@ def build_transform_chain(
     augment = (split == "train") if augment is None else bool(augment)
     keys = ("image", "mask") if with_mask else "image"
     image_size = int(image_size)
-    chain: list = [
-        LoadImaged(
+    select = (
+        RandSelectKFramesd(keys="image", k=int(k), stride=int(stride))
+        if split == "train"
+        else SelectKFramesd(
             keys="image",
-            reader=DicomCineReader(with_mask=with_mask, sector=sector),
-            image_only=False,
-        ),
-        ToGrayscaled(keys="image"),
-    ]
-    if with_mask:
-        chain += [
-            SectorMaskd(keys="image"),
-            PadToSquared(keys=keys),
-            Resized(keys="mask", spatial_size=(image_size, image_size), mode="nearest"),
-        ]
-    else:
-        chain.append(PadToSquared(keys="image"))
-    chain += [
-        Resized(keys="image", spatial_size=(image_size, image_size)),
-        CastToTyped(keys="image", dtype=np.dtype(store_dtype)),
-    ]
-    if split == "train":
-        chain.append(RandSelectKFramesd(keys="image", k=int(k), stride=int(stride)))
-    else:
-        chain.append(
-            SelectKFramesd(
-                keys="image",
-                k=int(k),
-                stride=int(stride),
-                start=0,
-                windows_per_clip=int(windows_per_clip),
-            )
+            k=int(k),
+            stride=int(stride),
+            start=0,
+            windows_per_clip=int(windows_per_clip),
         )
+    )
+    if select_early:
+        if isinstance(select, Randomizable):
+            # the fixed val selector needs no RNG; the random train selector is not a Compose
+            # child, so it must derive its seed the way Compose.set_random_state would
+            derived = int(np.random.RandomState(int(seed)).randint(MAX_SEED, dtype="uint32"))
+            select.set_random_state(seed=derived)
+        chain: list = [
+            LoadImaged(
+                keys="image",
+                reader=DicomCineReader(
+                    with_mask=with_mask,
+                    sector=sector,
+                    lazy_frames=True,
+                    frame_selector=select.select,
+                ),
+                image_only=False,
+            )
+        ]
+        if with_mask:
+            chain.append(SectorMaskd(keys="image"))
+        chain += [
+            ToGrayscaled(keys="image"),
+            PadToSquared(keys=keys),
+            Resized(keys="image", spatial_size=(image_size, image_size)),
+        ]
+        if with_mask:
+            chain.append(
+                Resized(keys="mask", spatial_size=(image_size, image_size), mode="nearest")
+            )
+        chain.append(CastToTyped(keys="image", dtype=np.dtype(store_dtype)))
+    else:
+        chain = [
+            LoadImaged(
+                keys="image",
+                reader=DicomCineReader(with_mask=with_mask, sector=sector),
+                image_only=False,
+            ),
+            ToGrayscaled(keys="image"),
+        ]
+        if with_mask:
+            chain += [
+                SectorMaskd(keys="image"),
+                PadToSquared(keys=keys),
+                Resized(keys="mask", spatial_size=(image_size, image_size), mode="nearest"),
+            ]
+        else:
+            chain.append(PadToSquared(keys="image"))
+        chain += [
+            Resized(keys="image", spatial_size=(image_size, image_size)),
+            CastToTyped(keys="image", dtype=np.dtype(store_dtype)),
+            select,
+        ]
     store_dtype = np.dtype(store_dtype)
     scale_max = float(np.iinfo(store_dtype).max) if store_dtype.kind in "ui" else 255.0
     chain.append(
@@ -551,6 +680,7 @@ def make_cached_dataset(
     num_workers: int = 0,
     num_replace_workers: int = 1,
     seed: int = 42,
+    runtime_cache: bool = False,
 ) -> Dataset:
     """Wrap the raw dataset and its chain in MONAI's ``CacheDataset`` (``replace_rate == 0``)
     or ``SmartCacheDataset`` (``replace_rate > 0``).
@@ -562,12 +692,22 @@ def make_cached_dataset(
     ``num_workers`` threads fill the cache. Nothing after the cache boundary mutates the
     cached arrays, so ``copy_cache=False`` skips the per-access deep copy.
 
+    ``runtime_cache`` (MONAI option) fills the cache in background threads instead of
+    blocking in the constructor: the first batches are produced while the cache is still
+    being filled, so there is no long preflight between construction and training.
+
+    ``cache_rate <= 0`` selects NO cache: a plain ``Dataset`` that runs the whole chain per
+    access (demo / debug runs: instant start, no memory for cached clips, at the cost of
+    re-decoding every clip on every access).
+
     ``chain`` may be a list of transforms or an already composed ``Compose``; it is never
     wrapped in a second ``Compose`` -- a nested one counts as ``Randomizable`` itself, which
     would move the cache boundary in front of everything and re-run the whole chain per access.
     """
     transform = chain if isinstance(chain, Compose) else Compose(chain)
-    if replace_rate > 0:
+    if cache_rate <= 0:
+        dataset = MonaiDataset(data=raw, transform=transform)
+    elif replace_rate > 0:
         order = np.random.default_rng(int(seed)).permutation(len(raw))
         n_cache = min(int(cache_num if cache_num is not None else len(raw)), len(raw) - 1)
         dataset = SmartCacheDataset(
@@ -590,10 +730,12 @@ def make_cached_dataset(
             num_workers=int(num_workers),
             progress=False,
             copy_cache=False,
+            runtime_cache=runtime_cache,
         )
     # Compose.__init__ re-randomizes its children, so seed the chain once after construction
     dataset.transform.set_random_state(seed=int(seed))
-    if dataset._cache:  # the cache must hold preprocessed clips, never raw datalist entries
+    if getattr(dataset, "_cache", None) and dataset._cache[0] is not None:
+        # the cache must hold preprocessed clips, never raw datalist entries
         first = dataset._cache[0]
         cached = (
             first.get("image")
@@ -628,6 +770,7 @@ def compose_cached_dataset(
     num_workers: int = 0,
     num_replace_workers: int = 1,
     seed: int = 42,
+    runtime_cache: bool = False,
 ) -> Dataset:
     """Compose one split's cached dataset: the full chain, the output adapter and the cache.
 
@@ -635,6 +778,11 @@ def compose_cached_dataset(
     CAMEO), so their preprocessing cannot drift apart: :func:`build_transform_chain` for the
     split, the ``clip_and_label`` / ``clip_mask_label`` output adapter and
     :func:`make_cached_dataset` with the cache parameters.
+
+    ``cache_rate <= 0`` (no-cache mode) also switches the chain to ``select_early`` with the
+    lazy-frames reader: every access decodes only the selected K frames instead of the whole
+    cine. The outputs are identical to the cached chain (verified per-frame); only the decode
+    cost differs.
     """
     chain = build_transform_chain(
         split=split,
@@ -646,6 +794,8 @@ def compose_cached_dataset(
         augment=augment,
         windows_per_clip=windows_per_clip,
         sector=sector,
+        select_early=cache_rate <= 0,
+        seed=int(seed),
     )
     chain.append(Lambda(clip_mask_label if with_mask else clip_and_label))
     return make_cached_dataset(
@@ -657,4 +807,5 @@ def compose_cached_dataset(
         num_workers=num_workers,
         num_replace_workers=num_replace_workers,
         seed=seed,
+        runtime_cache=runtime_cache,
     )

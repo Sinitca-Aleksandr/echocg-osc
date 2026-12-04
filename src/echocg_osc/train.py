@@ -252,7 +252,11 @@ def plot_reconstructions(
     mask: torch.Tensor,
     titles: list[str],
 ) -> None:
-    """Grid: input | reconstruction | |error| | input with mask contour, one column per window."""
+    """Grid: input | reconstruction | masked |error| | input with mask contour.
+
+    One column per window. The error row is zeroed outside the sector mask: only the masked
+    region enters the loss, so the rendered error is exactly what the training objective scores.
+    """
     import matplotlib
 
     matplotlib.use("Agg")
@@ -263,19 +267,19 @@ def plot_reconstructions(
     mid = k // 2
     inp = target.view(n_windows, k, *target.shape[-2:])[:, mid].detach().float().cpu().numpy()
     rec = recon.view(n_windows, k, *recon.shape[-2:])[:, mid].detach().float().cpu().numpy()
-    err = np.abs(inp - rec)
-    msk = mask.detach().cpu().numpy()
+    msk = mask.detach().float().cpu().numpy()
+    err = np.abs(inp - rec) * msk
     fig, axes = plt.subplots(4, n_windows, figsize=(2.0 * n_windows, 8.4), squeeze=False)
     for j in range(n_windows):
-        for i, img in enumerate((inp[j], rec[j], err[j])):
+        for i, img in enumerate((inp[j], rec[j])):
             axes[i, j].imshow(img, cmap="gray", vmin=0.0, vmax=1.0)
         axes[2, j].imshow(err[j], cmap="inferno", vmin=0.0, vmax=max(0.05, float(err.max())))
         axes[3, j].imshow(inp[j], cmap="gray", vmin=0.0, vmax=1.0)
-        axes[3, j].contour(msk[j].astype(float), levels=[0.5], colors="lime", linewidths=0.8)
+        axes[3, j].contour(msk[j], levels=[0.5], colors="lime", linewidths=0.8)
         axes[0, j].set_title(titles[j], fontsize=8)
         for i in range(4):
             axes[i, j].axis("off")
-    for i, label in enumerate(("input", "reconstruction", "|error|", "sector mask")):
+    for i, label in enumerate(("input", "reconstruction", "|error| in mask", "sector mask")):
         axes[i, 0].set_ylabel(label, fontsize=8)
     fig.tight_layout()
     fig.savefig(path, dpi=120)
@@ -345,6 +349,8 @@ class Trainer:
         self.scaler = None
         self.mean = self.std = None
         self.recon_indices: list[int] = []
+        self.val_embeddings: np.ndarray | None = None
+        self.val_labels: list[str | None] | None = None
         self.best_elbo = math.inf
         self.best_epoch = 0
         self._handlers: list[logging.Handler] = []
@@ -397,6 +403,7 @@ class Trainer:
             prob_threshold=cfg.prob_threshold,
             sector=cfg.sector,
             raw=self.raw_train,
+            runtime_cache=bool(cfg.runtime_cache) and cfg.cache_rate > 0,
         )
 
     def _build_val_dataset(self):
@@ -410,10 +417,12 @@ class Trainer:
             seed=derive_seed(cfg.seed, "val-chain"),
             with_mask=True,
             windows_per_clip=cfg.val_windows_per_clip,
+            cache_rate=cfg.cache_rate,
             num_workers=cfg.num_init_workers,
             prob_threshold=cfg.prob_threshold,
             sector=cfg.sector,
             raw=self.raw_val,
+            runtime_cache=bool(cfg.runtime_cache) and cfg.cache_rate > 0,
         )
 
     def setup(self) -> None:
@@ -437,6 +446,8 @@ class Trainer:
             prob_threshold=cfg.prob_threshold,
             label_space=cfg.label_space,
             refresh_index=cfg.refresh_index,
+            limit=cfg.max_train_clips,
+            limit_seed=derive_seed(cfg.seed, "limit-train"),
         )
         self.raw_val = mimic_echo.MimicEchoDataset(
             self.data_root,
@@ -445,6 +456,8 @@ class Trainer:
             prob_threshold=cfg.prob_threshold,
             label_space=cfg.label_space,
             refresh_index=cfg.refresh_index,
+            limit=cfg.max_val_clips,
+            limit_seed=derive_seed(cfg.seed, "limit-val"),
         )
         assert_datasets_disjoint(self.raw_train.datalist, self.raw_val.datalist)
         for name, raw in (("train", self.raw_train), ("val", self.raw_val)):
@@ -503,15 +516,18 @@ class Trainer:
         )
         self.recon_indices = select_recon_clips(self.raw_val.datalist, self.raw_val.classes)
         sources = Counter(
-            str(it.get("mask_source")) for it in self.cache_base._cache if isinstance(it, dict)
+            str(it.get("mask_source"))
+            for it in getattr(self.cache_base, "_cache", [])
+            if isinstance(it, dict)
         )
         env["mask_source_train"] = dict(sources)
         self.paths.env.write_text(
             "\n".join(f"{k}: {v}" for k, v in env.items()) + "\n", encoding="utf-8"
         )
         self.logger.info(
-            "cached train clips %d; mask_source %s; steps per epoch %d; validation windows %d; "
+            "%s: %d clips; mask_source %s; steps per epoch %d; validation windows %d; "
             "recon clips %d",
+            "cached train clips" if getattr(self.cache_base, "_cache", None) else "train clips",
             len(self.cache_base),
             dict(sources),
             len(self.train_loader),
@@ -664,13 +680,15 @@ class Trainer:
                 )
                 metrics["val_proto_acc"] = acc
                 metrics["val_proto_counts"] = counts
+        self.val_embeddings = emb.astype(np.float32)
+        self.val_labels = labels if len(labels) == len(emb) else None
         return metrics
 
     def _cache_ids(self) -> list[str]:
         """DICOM paths of the clips currently held by the train cache."""
         return [
             str(it.get("image_meta_dict", {}).get("filename_or_obj", ""))
-            for it in self.cache_base._cache
+            for it in getattr(self.cache_base, "_cache", [])
             if isinstance(it, dict)
         ]
 

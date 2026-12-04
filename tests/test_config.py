@@ -32,11 +32,31 @@ def test_shipped_base_yaml_loads():
     assert cfg.paths.splits == Path("data/splits")
 
 
+def test_zero_cache_rate_is_allowed_for_no_cache_runs():
+    cfg = Config.model_validate({"cache_rate": 0.0, "_env_file": None})
+    assert cfg.cache_rate == 0.0
+
+
+def test_runtime_cache_defaults_to_false():
+    cfg = Config.model_validate({"_env_file": None})
+    assert cfg.runtime_cache is False
+    assert Config.model_validate({"runtime_cache": True, "_env_file": None}).runtime_cache is True
+
+
 def test_unknown_key_is_rejected():
     with pytest.raises(pydantic.ValidationError):
         Config.model_validate({"nope": 1, "_env_file": None})
     with pytest.raises(pydantic.ValidationError):
         Config.model_validate({"sector": {"threshold": 0.1, "unknown": 1}, "_env_file": None})
+
+
+def test_clip_limits_default_to_none_and_must_be_positive():
+    cfg = Config.model_validate({"_env_file": None})
+    assert cfg.max_train_clips is None and cfg.max_val_clips is None
+    with pytest.raises(pydantic.ValidationError):
+        Config.model_validate({"max_train_clips": 0, "_env_file": None})
+    with pytest.raises(pydantic.ValidationError):
+        Config.model_validate({"max_val_clips": -1, "_env_file": None})
 
 
 def test_invalid_values_are_rejected():

@@ -168,6 +168,9 @@ class Config(DatasetPaths, BaseSettings):
     val_fraction: float = Field(0.2, gt=0.0, lt=1.0)
     val_windows_per_clip: int = Field(4, ge=1)  # per-epoch validation control
     eval_windows_per_clip: int = Field(16, ge=1)  # export / offline evaluation
+    # fast/EDA caps: seeded random subsets of the split datalists (None = full split)
+    max_train_clips: int | None = Field(None, ge=1)
+    max_val_clips: int | None = Field(None, ge=1)
 
     # model
     decoder: Decoders = "D2"
@@ -192,7 +195,8 @@ class Config(DatasetPaths, BaseSettings):
 
     # MONAI cache dataset / DataLoader (the cache holds whole preprocessed clips)
     num_workers: int = Field(0, ge=0)  # DataLoader processes: must be 0 on Windows (spawn)
-    cache_rate: float = Field(1.0, gt=0.0, le=1.0)  # CacheDataset: fraction of clips cached
+    cache_rate: float = Field(1.0, ge=0.0, le=1.0)  # CacheDataset fraction; 0 = no cache at all
+    runtime_cache: bool = Field(False)  # fill the cache in background threads (no preflight block)
     cache_num: int = Field(50000, ge=1)  # SmartCacheDataset: clips kept in memory
     replace_rate: float = Field(0.0, ge=0.0, le=1.0)  # > 0 selects SmartCacheDataset
     num_init_workers: int = Field(16, ge=1)  # threads filling the cache

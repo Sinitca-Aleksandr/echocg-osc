@@ -64,6 +64,39 @@ def test_reader_handles_colour_and_single_frame(paths, tmp_path):
     assert arr.shape == (1, 32, 40)
 
 
+def test_single_frame_colour_clip_runs_through_both_chains(paths, tmp_path):
+    from monai.data import Dataset
+
+    from tests.helpers import write_dicom
+
+    frame = np.stack([np.linspace(0, 255, 40, dtype=np.uint8)] * 32)
+    colour = np.stack([frame] * 3, axis=-1)  # (H, W, 3): a thumbnail-like single colour frame
+    single = write_dicom(
+        tmp_path / "single_colour.dcm",
+        colour.tobytes(),
+        rows=32,
+        cols=40,
+        n_frames=1,
+        samples_per_pixel=3,
+        photometric="YBR_FULL",
+    )
+    arr, meta = T.DicomCineReader().get_data(T.DicomCineReader().read(str(single)))
+    assert arr.shape == (1, 32, 40, 3) and meta["original_channel_dim"] == 3
+
+    items = {}
+    for select_early in (False, True):
+        chain = Compose(
+            T.build_transform_chain(
+                "val", 40, 3, with_mask=False, select_early=select_early, seed=0
+            )
+            + [Lambda(T.clip_and_label)]
+        )
+        clip, label = Dataset(data=[{"image": str(single), "label": 7}], transform=chain)[0]
+        assert clip.shape == (3, 40, 40) and label == 7  # the single frame is tiled to k
+        items[select_early] = clip
+    assert torch.equal(items[False], items[True])
+
+
 def test_load_image_keeps_the_meta_dict(paths):
     d = LoadImaged(keys="image", reader=T.DicomCineReader(with_mask=True), image_only=False)(
         _item(paths)

@@ -8,6 +8,8 @@ split_seed: 0               # seed of the patient-level 80/20 split
 val_fraction: 0.2
 val_windows_per_clip: 4     # per-epoch validation control
 eval_windows_per_clip: 16   # export / offline evaluation
+#max_train_clips: 1000      # fast/EDA: seeded random subset of the train datalist (None = full split)
+#max_val_clips: 512         # fast/EDA: same for val; unchecking both keeps the full pipeline
 decoder: D2                 # D1 | D2 | D3
 latent_dim: 128
 beta: 1.0e-3                # KL weight after warm-up (sweep 1e-4, 1e-3, 1e-2)
@@ -23,7 +25,8 @@ amp_dtype: bfloat16
 scheduler: cosine
 warmup_epochs: 5            # LR warm-up
 num_workers: 0              # DataLoader processes: must be 0 on Windows (spawn)
-cache_rate: 1.0             # CacheDataset: fraction of the clips held in memory (~45 GB at 1.0)
+cache_rate: 1.0             # CacheDataset: fraction of the clips held in memory (~45 GB at 1.0); 0 = no cache
+runtime_cache: false        # fill the cache in background threads (no blocking preflight; true = "threads")
 cache_num: 50000            # SmartCacheDataset: clips kept in memory (only if replace_rate > 0)
 replace_rate: 0.0           # > 0 selects SmartCacheDataset (swaps this share of the cache per epoch)
 num_init_workers: 16        # threads filling the cache
