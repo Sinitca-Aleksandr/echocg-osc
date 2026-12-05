@@ -171,6 +171,7 @@ class Config(DatasetPaths, BaseSettings):
     # fast/EDA caps: seeded random subsets of the split datalists (None = full split)
     max_train_clips: int | None = Field(None, ge=1)
     max_val_clips: int | None = Field(None, ge=1)
+    final_full_eval: bool = Field(False)  # once after training: evaluate over the FULL val split
 
     # model
     decoder: Decoders = "D2"

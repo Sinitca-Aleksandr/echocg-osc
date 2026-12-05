@@ -177,6 +177,20 @@ def test_val_limit_reduces_validation_and_keeps_alignment(trainer_factory):
     ]
 
 
+def test_final_full_eval_covers_the_whole_val_split(trainer_factory):
+    trainer = trainer_factory("finale", max_val_clips=1, final_full_eval=True, max_epochs=2)
+    summary = trainer.fit()
+    assert len(trainer.raw_val) == 1  # training-time validation stays capped
+    assert trainer.val_embeddings is not None  # the training-time state is restored
+    final = json.loads(trainer.paths.final_eval.read_text(encoding="utf-8"))
+    assert final["val_frames"] == 4 * 2 * 3  # the corpus's full val split (4 clips), k=3
+    assert np.isfinite(final["val_elbo"]) and "val_active_dims" in final
+    complete = json.loads((trainer.paths.root / "COMPLETE").read_text(encoding="utf-8"))
+    assert complete["final_full_val_elbo"] == pytest.approx(final["val_elbo"])
+    assert summary["final_full_val_elbo"] == pytest.approx(final["val_elbo"])
+    assert "final full evaluation" in (trainer.paths.root / "train.log").read_text(encoding="utf-8")
+
+
 def test_best_checkpoint_loads_as_an_encoder(trainer_factory):
     trainer = trainer_factory("smoke")
     trainer.fit()

@@ -84,6 +84,7 @@ class RunPaths:
         if root.exists():
             (root / "metrics.jsonl").unlink(missing_ok=True)
             (root / "cache_hash.jsonl").unlink(missing_ok=True)
+            (root / "final_eval.json").unlink(missing_ok=True)
             shutil.rmtree(root / "recon", ignore_errors=True)
             shutil.rmtree(root / "checkpoints", ignore_errors=True)
         (root / "checkpoints").mkdir(parents=True, exist_ok=True)
@@ -97,6 +98,10 @@ class RunPaths:
     @property
     def metrics(self) -> Path:
         return self.root / "metrics.jsonl"
+
+    @property
+    def final_eval(self) -> Path:
+        return self.root / "final_eval.json"
 
     @property
     def cache_hash(self) -> Path:
@@ -692,6 +697,72 @@ class Trainer:
             if isinstance(it, dict)
         ]
 
+    def _full_val_eval(self) -> dict[str, Any]:
+        """Evaluate once over the FULL validation split, ignoring ``max_val_clips``.
+
+        Training-time validation can be capped for speed (``max_val_clips``); this pass
+        recomputes the same metrics on every validation clip (one decode per clip, no cache).
+        The training-time datasets are restored afterwards, so callers keep their state.
+        """
+        cfg = self.cfg
+        full_raw = mimic_echo.MimicEchoDataset(
+            self.data_root,
+            self.split_dir,
+            split="val",
+            prob_threshold=cfg.prob_threshold,
+            label_space=cfg.label_space,
+            refresh_index=cfg.refresh_index,
+        )
+        full_dataset = mimic_echo.build_dataset(
+            self.data_root,
+            self.split_dir,
+            split="val",
+            frames_per_clip=cfg.k,
+            image_size=cfg.size,
+            seed=derive_seed(cfg.seed, "val-chain"),
+            with_mask=True,
+            windows_per_clip=cfg.val_windows_per_clip,
+            cache_rate=0.0,
+            prob_threshold=cfg.prob_threshold,
+            sector=cfg.sector,
+            raw=full_raw,
+        )
+        full_loader = DataLoader(
+            full_dataset,
+            batch_size=cfg.batch_size,
+            shuffle=False,
+            num_workers=0,
+            collate_fn=collate_cine_batches,
+            pin_memory=self.device.type == "cuda",
+        )
+        keep = (
+            self.raw_val,
+            self.val_dataset,
+            self.val_loader,
+            self.val_labels,
+            self.val_embeddings,
+        )
+        self.raw_val, self.val_dataset, self.val_loader = full_raw, full_dataset, full_loader
+        self.val_labels, self.val_embeddings = None, None
+        try:
+            self.logger.info(
+                "final evaluation over the full validation split: %d clips, %d windows",
+                len(full_raw),
+                len(full_raw) * cfg.val_windows_per_clip,
+            )
+            metrics = self._validate()
+        finally:
+            (
+                self.raw_val,
+                self.val_dataset,
+                self.val_loader,
+                self.val_labels,
+                self.val_embeddings,
+            ) = keep
+        floats = {k: round(v, 4) for k, v in metrics.items() if isinstance(v, float)}
+        self.logger.info("final full evaluation: %s", floats)
+        return metrics
+
     def _cache_record(self, epoch: int, previous: set[str] | None, wait_s: float) -> set[str]:
         ids = self._cache_ids()
         current = set(ids)
@@ -716,6 +787,7 @@ class Trainer:
             self.cache_base.start()
         previous: set[str] | None = None
         wait_s = 0.0
+        final_metrics = None
         try:
             for epoch in range(1, cfg.max_epochs + 1):
                 t_epoch = time.perf_counter()
@@ -766,6 +838,12 @@ class Trainer:
                     wait_s = time.perf_counter() - t0
                     if wait_s > 1.0:
                         self.logger.info("cache update waited %.1fs for replacements", wait_s)
+            if cfg.final_full_eval:
+                final_metrics = self._full_val_eval()
+                self.paths.final_eval.write_text(
+                    json.dumps(final_metrics, default=_json_default, indent=2) + "\n",
+                    encoding="utf-8",
+                )
         finally:
             if smart:
                 self.cache_base.shutdown()
@@ -777,6 +855,9 @@ class Trainer:
                     "epochs": cfg.max_epochs,
                     "best_epoch": self.best_epoch,
                     "best_val_elbo": float(self.best_elbo),
+                    "final_full_val_elbo": (
+                        float(final_metrics["val_elbo"]) if final_metrics is not None else None
+                    ),
                 },
                 indent=2,
             )
@@ -789,6 +870,9 @@ class Trainer:
             "best_epoch": self.best_epoch,
             "best_val_elbo": float(self.best_elbo),
             "last_epoch": cfg.max_epochs,
+            "final_full_val_elbo": (
+                float(final_metrics["val_elbo"]) if final_metrics is not None else None
+            ),
         }
         self.logger.info("done: %s", summary)
         return summary

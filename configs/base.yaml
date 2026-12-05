@@ -10,6 +10,7 @@ val_windows_per_clip: 4     # per-epoch validation control
 eval_windows_per_clip: 16   # export / offline evaluation
 #max_train_clips: 1000      # fast/EDA: seeded random subset of the train datalist (None = full split)
 #max_val_clips: 512         # fast/EDA: same for val; unchecking both keeps the full pipeline
+final_full_eval: false      # once after training: evaluate over the FULL val split (final_eval.json)
 decoder: D2                 # D1 | D2 | D3
 latent_dim: 128
 beta: 1.0e-3                # KL weight after warm-up (sweep 1e-4, 1e-3, 1e-2)
