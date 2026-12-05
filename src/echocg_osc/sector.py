@@ -1,11 +1,15 @@
 """Imaging-sector masks.
 
-Primary source is the DICOM *Ultrasound Region Calibration* module
-(``SequenceOfUltrasoundRegions``). A sector is reconstructed from its apex (``ReferencePixelX0/Y0``,
-read RELATIVE TO THE REGION BOX -- the MIMIC-IV-ECHO writer puts the apex at the horizontal centre
-of the region with y at its top edge), its far boundary (the box edge along the axis) and its field
-of view (``TransducerData`` theta when present, else ``2·asin(width / 2R)`` from the box); a 2D
-rectangular region is its bounding box. Candidates that fail the sanity checks are rejected.
+Primary source is the DICOM *US Region Calibration* module (``SequenceOfUltrasoundRegions``).
+A sector is reconstructed from its region box -- the MIMIC-IV-ECHO writer stores the fan's
+bounding box with the apex at the horizontal centre of the top edge: its ``ReferencePixelX0/Y0``
+tags (box-relative) repeat exactly that when written, and are used as the apex; a region whose
+tags are missing or not apex-like still describes the sector, built from the box itself (apex at
+the top-edge centre, depth to the box bottom, ``TransducerData`` theta when valid, else the angle
+that inscribes the box width at the apex depth). Philips exports write ``RegionSpatialFormat=1``
+for these spatial regions and may type them tissue (1) or colour flow (2); both are accepted and
+the largest area wins. A genuinely linear probe (``TransducerType`` LINEAR) keeps its rectangular
+box. Candidates that fail the sanity checks are rejected.
 Fallbacks: a threshold-based mask computed from the frames, then the full frame. The chosen source
 is reported so the paper can state its share.
 """
@@ -25,8 +29,9 @@ MASK_SOURCES: tuple[str, ...] = ("dicom", "image", "full")
 
 #: Region Spatial Format values accepted as B-mode image regions.
 SPATIAL_FORMATS: frozenset[int] = frozenset({1, 4, 5})
-#: Region Data Type "tissue" (B-mode).
-DATA_TYPES: frozenset[int] = frozenset({1})
+#: Region Data Type values accepted: tissue (1) and colour flow (2) -- Philips boxes both the
+#: same way, and the area-based pick keeps the tissue region when both are present.
+DATA_TYPES: frozenset[int] = frozenset({1, 2})
 #: ``TransducerData`` type code of the theta angle.
 TRANSDUCER_THETA_TYPE = 4
 MIN_ANGLE_DEG, MAX_ANGLE_DEG = 10.0, 120.0
@@ -93,6 +98,39 @@ def _is_linear_transducer(item: pydicom.Dataset) -> bool:
     return "LINEAR" in kind
 
 
+def _sector_from_box(
+    item: pydicom.Dataset, x0: float, y0: float, x1: float, y1: float
+) -> RegionSpec | None:
+    """Sector from the region box alone: apex at the top-edge centre, depth to the box bottom.
+
+    The writer stores the box as the fan's bounding box, so the opening angle inscribes the box
+    width at the apex depth unless ``TransducerData`` carries a valid theta. ``None`` when the
+    box is degenerate or the angle is out of bounds.
+    """
+    radius = y1 - y0
+    if radius <= 0:
+        return None
+    theta = theta_from_transducer_data(item)
+    source = "TransducerData"
+    if theta is None or not (MIN_ANGLE_DEG <= theta <= MAX_ANGLE_DEG):
+        theta = math.degrees(2.0 * math.asin(min(1.0, (x1 - x0) / (2.0 * radius))))
+        source = "box"
+    if not (MIN_ANGLE_DEG <= theta <= MAX_ANGLE_DEG):
+        return None
+    return RegionSpec(
+        "sector",
+        x0,
+        y0,
+        x1,
+        y1,
+        apex=((x0 + x1) / 2.0, y0),
+        radius=radius,
+        half_angle_deg=theta / 2.0,
+        axis=(0.0, 1.0),
+        angle_source=source,
+    )
+
+
 def _make_spec(
     item: pydicom.Dataset,
     x0: float,
@@ -105,8 +143,10 @@ def _make_spec(
     cx, cy = (x0 + x1) / 2.0, (y0 + y1) / 2.0
     eps = 1e-6
     has_ref = ref_x is not None and ref_y is not None
-    if not has_ref or _is_linear_transducer(item):
+    if _is_linear_transducer(item):
         return RegionSpec("rect", x0, y0, x1, y1)
+    if not has_ref:
+        return _sector_from_box(item, x0, y0, x1, y1)
     # the MIMIC-IV-ECHO writer stores the reference pixel relative to the REGION box (the apex
     # sits at the horizontal centre of the box, y at its top edge); translate to image coordinates
     ax, ay = x0 + float(ref_x), y0 + float(ref_y)
@@ -114,7 +154,9 @@ def _make_spec(
     centred = abs(ax - cx) <= 0.1 * (x1 - x0) + eps
     is_sector = not at_corner and (centred or ay < y0 - eps)
     if not is_sector:
-        return RegionSpec("rect", x0, y0, x1, y1)
+        # the tags are inconsistently written across exports and may not mark the apex; the box
+        # still bounds the fan with the apex at its top-edge centre, so build the sector from it
+        return _sector_from_box(item, x0, y0, x1, y1)
 
     vx, vy = cx - ax, cy - ay
     if abs(vx) > abs(vy):
@@ -251,11 +293,12 @@ def disk_structure(radius: int) -> np.ndarray:
 
 
 def image_mask(frames: np.ndarray, threshold: float = 0.02, closing_radius: int = 5) -> np.ndarray:
-    """Threshold-based sector mask: median of up to three frames, closing, largest component, fill.
+    """Threshold-based sector mask: median of up to three frames, despeckle, closing, largest.
 
     *frames* are uint8, shape ``[H, W]`` or ``[n, H, W]``. Pixels brighter than ``threshold``
-    of the [0, 1] range are foreground. The border is treated as foreground during closing so
-    that a sector touching the image edge is not eroded.
+    of the [0, 1] range are foreground after a 5x5 median filter suppresses the thin bright
+    overlays (ECG traces, text strokes) that would otherwise bleed into the mask. The border is
+    treated as foreground during closing so that a sector touching the image edge is not eroded.
     """
     stack = frames[None] if frames.ndim == 2 else frames
     if stack.shape[0] > 3:
@@ -263,6 +306,7 @@ def image_mask(frames: np.ndarray, threshold: float = 0.02, closing_radius: int 
         stack = stack[idx]
     h, w = stack.shape[-2:]
     med = np.median(stack.astype(np.float32), axis=0) / 255.0
+    med = ndimage.median_filter(med, size=5)
     binary = med > threshold
     if closing_radius > 0:
         disk = disk_structure(closing_radius)

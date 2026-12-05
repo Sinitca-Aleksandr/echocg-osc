@@ -58,14 +58,20 @@ def test_sector_with_apex_outside_the_frame(tmp_path):
     assert _iou(S.region_mask(spec, (h, w)), true) > 0.9
 
 
-def test_rectangular_region_is_its_box(tmp_path):
+def test_region_without_an_apex_tag_is_the_box_sector(tmp_path):
     h, w = 48, 64
     box = (4, 6, w - 4, h - 3)
     ds = _write(tmp_path, draw_sector(h, w, (32, 8), 30, 30)[None], [region_item(box)])
     spec = S.region_geometry(ds, (h, w))
-    assert spec is not None and spec.kind == "rect"
+    # the writer boxes the fan with the apex at the top-edge centre, even without the tag
+    assert spec is not None and spec.kind == "sector"
+    assert spec.apex == ((box[0] + box[2]) / 2.0, box[1])
+    assert spec.half_angle_deg == pytest.approx(
+        math.degrees(2.0 * math.asin((box[2] - box[0]) / (2.0 * (box[3] - box[1])))) / 2.0,
+        abs=1.0,
+    )
     mask = S.region_mask(spec, (h, w))
-    assert mask[6 : h - 2, 4 : w - 3].all() and not mask[:6].any() and not mask[:, w - 3 :].any()
+    assert mask[6 : h - 2].any() and not mask[:6].any()
 
 
 def test_theta_from_transducer_data_and_linear_transducer(tmp_path):
@@ -85,15 +91,34 @@ def test_theta_from_transducer_data_and_linear_transducer(tmp_path):
     [
         region_item((0, 8, 79, 63), apex=(40, 8), physical_delta=(0.3, 0.6)),  # anisotropic
         region_item((0, 8, 79, 63), apex=(40, 8), physical_delta=(0.0, 0.3)),  # non-positive
-        region_item((0, 8, 79, 63), apex=(40, 8), data_type=2),  # not tissue
+        region_item((0, 8, 79, 63), apex=(40, 8), data_type=3),  # PW spectrum, not tissue/colour
         region_item((0, 8, 79, 63), apex=(40, 8), spatial_format=2),  # M-mode
         region_item((200, 300, 260, 340), apex=(230, 300)),  # box outside the frame
-        region_item((0, 8, 79, 63), apex=(40, 30)),  # box wider than the radius: angle > 120 deg
+        region_item((0, 20, 79, 63), apex=(40, 20)),  # box wider than the radius: angle > 120 deg
     ],
 )
 def test_failed_sanity_checks_reject_the_region(tmp_path, item):
     ds = _write(tmp_path, np.zeros((1, 64, 80), np.uint8), [item])
     assert S.region_geometry(ds, (64, 80)) is None
+
+
+def test_colour_flow_region_yields_the_fan_box_sector(tmp_path):
+    # the Philips export of an unlabelled MIMIC clip: SpatialFormat 1, Data Type 2 (colour flow),
+    # a box bounding the fan and an off-apex ReferencePixel -- still the fan's sector
+    h, w = 708, 1016
+    box = (210, 70, 806, 658)
+    item = region_item(
+        box,
+        apex=(678, 71),  # the raw file's box-relative tag (468, 1): NOT the apex
+        data_type=2,
+        physical_delta=(0.02895606, 0.02895606),
+        units=(3, 3),
+    )
+    ds = _write(tmp_path, np.zeros((1, h, w), np.uint8), [item])
+    spec = S.region_geometry(ds, (h, w))
+    assert spec is not None and spec.kind == "sector"
+    assert spec.apex == ((box[0] + box[2]) / 2.0, box[1])
+    assert spec.angle_source == "box"
 
 
 def test_angular_units_skip_the_isotropy_check(tmp_path):
