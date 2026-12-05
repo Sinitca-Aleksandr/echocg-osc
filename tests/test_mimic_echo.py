@@ -2,10 +2,12 @@ import shutil
 from pathlib import Path
 
 import numpy as np
+import pandas as pd
 import pytest
 import torch
 from monai.data import CacheDataset, SmartCacheDataset
 
+from echocg_osc import mimic_echo
 from echocg_osc import transforms as T
 from echocg_osc.mimic_echo import (
     LABEL_SPACE_CLASSES,
@@ -13,11 +15,14 @@ from echocg_osc.mimic_echo import (
     build_dataset,
     build_mimic_datalist,
     default_index_path,
+    load_checksums,
     load_subject_splits,
     parse_image_name,
+    parse_sha256sums,
     scan_dicom_index,
 )
 from echocg_osc.taxonomy import ECHOVIEW_KEYS, RESERVED_UNKNOWN, VIEW9, echoview_index, view_index
+from tests.helpers import dicom_relpath, write_checksums
 
 
 def _index(ds, image: str) -> int:
@@ -70,6 +75,116 @@ def test_index_cache_is_used_until_refreshed(corpus, tmp_path):
 def test_datasets_share_the_per_root_index_cache(corpus, split_dir):
     MimicEchoDataset(corpus["mimic_root"], split_dir, split="train")
     assert default_index_path(split_dir, corpus["mimic_root"]).is_file()
+
+
+# ----- SHA256SUMS verification -----------------------------------------------------------------
+def test_load_checksums_parses_sha256sum_format(tmp_path):
+    text = (
+        "\ufeff"
+        f"{'a' * 64}  files/p10/p10000001/s10000001/10000001_0001.dcm\r\n"
+        f"{'b' * 64}\tfiles/x.dcm\n"
+        f"{'c' * 64} *files/y.dcm\n"
+        "garbage\n"
+        "\n"
+        f"{'D' * 64}  odd\\rel\\NAME.dcm\n"
+    )
+    assert parse_sha256sums(text) == {
+        "files/p10/p10000001/s10000001/10000001_0001.dcm": "a" * 64,
+        "files/x.dcm": "b" * 64,
+        "files/y.dcm": "c" * 64,
+        "odd/rel/NAME.dcm": "d" * 64,
+    }
+    (tmp_path / "SHA256SUMS.txt").write_text(f"{'e' * 64}  one two.dcm\n", encoding="utf-8")
+    assert load_checksums(tmp_path) == {"one two.dcm": "e" * 64}
+    assert load_checksums(tmp_path / "missing") == {}
+
+
+def test_scan_skips_corrupt_files_with_warning(corpus, split_dir, tmp_path, capsys):
+    root = tmp_path / "mimic"
+    shutil.copytree(corpus["mimic_root"], root)
+    write_checksums(root)
+    victim = root / "files" / "p10" / "p10000001" / "s10000001" / "10000001_0001.dcm"
+    victim.write_bytes(b"corrupt")  # the annotated a4c clip of train subject 10000001
+    index, counters = scan_dicom_index(root, tmp_path / "i.parquet", refresh=True)
+    assert counters["skipped_corrupt"] == 1 and counters["unverified"] == 0 and len(index) == 21
+    err = capsys.readouterr().err
+    assert err.count("warning") == 1
+    assert "SHA256SUMS.txt mismatch" in err and "10000001_0001.dcm" in err
+    entries, datalist_counters = build_mimic_datalist(root, split_dir, split="train")
+    assert len(entries) == 17
+    assert datalist_counters["skipped_corrupt"] == 1 and datalist_counters["skipped_missing"] == 1
+    err = capsys.readouterr().err
+    assert "1 corrupt" in err
+
+
+def test_unlisted_files_are_kept_and_counted(corpus, tmp_path, capsys):
+    root = tmp_path / "mimic"
+    shutil.copytree(corpus["mimic_root"], root)
+    unlisted = dicom_relpath({"subject": 10000009, "study": 10000009, "seq": 1})
+    write_checksums(root, skip=(unlisted,))
+    index, counters = scan_dicom_index(root, tmp_path / "i.parquet", refresh=True)
+    assert counters["unverified"] == 1 and counters["skipped_corrupt"] == 0
+    assert len(index) == 22 and index["dicom_relpath"].eq(unlisted).any()
+    assert capsys.readouterr().err == ""  # kept files are not warned about by the scan
+
+
+def test_unreadable_file_is_skipped_as_corrupt_and_retried(corpus, tmp_path, monkeypatch):
+    root = tmp_path / "mimic"
+    shutil.copytree(corpus["mimic_root"], root)
+    write_checksums(root)
+    cache, sums_cache = tmp_path / "i.parquet", tmp_path / "verdicts.parquet"
+    victim = "files/p10/p10000001/s10000001/10000001_0001.dcm"
+    real_sha = mimic_echo._sha256_file
+
+    def flaky_sha(path):  # simulates a network share hiccup on one file
+        if Path(path).relative_to(root).as_posix() == victim:
+            raise OSError(22, "Invalid argument")
+        return real_sha(path)
+
+    monkeypatch.setattr(mimic_echo, "_sha256_file", flaky_sha)
+    index, counters = scan_dicom_index(root, cache, checksum_cache_path=sums_cache)
+    assert counters["skipped_corrupt"] == 1 and len(index) == 21
+    verdicts = pd.read_parquet(sums_cache)
+    assert len(verdicts) == 21 and not verdicts["relpath"].eq(victim).any()  # verdict not cached
+
+    def healed_sha(path):
+        return real_sha(path)
+
+    monkeypatch.setattr(mimic_echo, "_sha256_file", healed_sha)
+    index, counters = scan_dicom_index(root, cache, refresh=True, checksum_cache_path=sums_cache)
+    assert counters == {
+        "skipped_no_parse": 0,
+        "skipped_no_subject": 3,
+        "skipped_duplicate": 0,
+        "skipped_corrupt": 0,
+        "unverified": 0,
+    }
+    assert len(index) == 22  # the retried file healed into the index on the next scan
+
+
+def test_verification_cache_reuses_verdicts_and_catches_changes(corpus, tmp_path, monkeypatch):
+    root = tmp_path / "mimic"
+    shutil.copytree(corpus["mimic_root"], root)
+    write_checksums(root)
+    cache, sums_cache = tmp_path / "i.parquet", tmp_path / "verdicts.parquet"
+    calls: list[str] = []
+    real_sha = mimic_echo._sha256_file
+
+    def spy(path):
+        calls.append(Path(path).name)
+        return real_sha(path)
+
+    monkeypatch.setattr(mimic_echo, "_sha256_file", spy)
+    scan_dicom_index(root, cache, checksum_cache_path=sums_cache)
+    assert len(calls) == 22  # first scan hashes every indexed file once
+    scan_dicom_index(root, cache, refresh=True, checksum_cache_path=sums_cache)
+    assert len(calls) == 22  # unchanged files reuse the cached verdicts: zero hash calls
+    victim = root / "files" / "p10" / "p10000001" / "s10000001" / "10000001_0001.dcm"
+    victim.write_bytes(b"corrupt")  # new size -> exactly this file is re-hashed and dropped
+    index, counters = scan_dicom_index(root, cache, refresh=True, checksum_cache_path=sums_cache)
+    assert len(calls) == 23 and calls.count("10000001_0001.dcm") == 2
+    assert counters["skipped_corrupt"] == 1 and len(index) == 21
+    assert sums_cache.is_file()
 
 
 # ----- raw dataset -----------------------------------------------------------------------------

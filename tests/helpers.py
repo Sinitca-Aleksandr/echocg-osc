@@ -5,6 +5,7 @@ with or without an Ultrasound Region Calibration sequence. No dataset, network o
 weights are needed.
 """
 
+import hashlib
 import math
 from pathlib import Path
 
@@ -514,6 +515,23 @@ def write_study_list(path: Path) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     study_list_table().to_csv(path, index=False, lineterminator="\n")
     return path
+
+
+def write_checksums(root: Path, skip: tuple[str, ...] = ()) -> Path:
+    """``SHA256SUMS.txt`` with true digests of every corpus ``*.dcm`` file under *root*.
+
+    Standard ``sha256sum`` format (two-space separator, POSIX relpaths, ``\\n`` endings).
+    *skip* excludes relpaths, e.g. to simulate a file missing from a newer dataset version.
+    Never written into the shared session corpus: tests copy the corpus and opt in.
+    """
+    lines = []
+    for path in sorted((root / "files").rglob("*.dcm")):
+        rel = path.relative_to(root).as_posix()
+        if rel not in skip:
+            lines.append(f"{hashlib.sha256(path.read_bytes()).hexdigest()}  {rel}")
+    sums = root / "SHA256SUMS.txt"
+    sums.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return sums
 
 
 def build_corpus(root: Path, seed: int = 0) -> dict[str, Path]:

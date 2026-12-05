@@ -56,7 +56,12 @@ test = cameo.build_dataset(data_root, "data/cameo/split.csv", split="test", fram
 ```
 
 * MIMIC-IV-ECHO takes the LOCAL DATASET as its base: a scan of `files/**/*.dcm` (cached as a
-  parquet index keyed by the corpus root; set `refresh_index=true` after new downloads). The
+  parquet index keyed by the corpus root; set `refresh_index=true` after new downloads). Place
+  PhysioNet's `SHA256SUMS.txt` at the dataset root and the scan verifies every file against it:
+  corrupt files are skipped with a warning listing them (re-download those from the files
+  panel), files missing from the sums (version drift) stay indexed with an `unverified` count.
+  Verification is incremental: verdicts are cached next to the index, so a re-scan after new
+  downloads hashes only new or changed files. The
   ECHOVIEW annotations are joined by `(study_id, instance_seq)` where available; subjects come
   from `echo-study-list.csv`, so the directory layout is never interpreted. Every clip follows
   its subject's split (`echocg split` manifests, patient-level 80/20 over all annotated

@@ -21,6 +21,13 @@ ones carry ``label=None`` and stay usable for label-free training. Every clip fo
 its subject's split (``subjects.{train,val}.csv``); subjects outside the manifests own
 unannotated clips only and are always trained on, never validated on.
 
+When PhysioNet's ``SHA256SUMS.txt`` sits at the data root, the scan verifies every candidate
+file against it as well: corrupt files (digest mismatch) are skipped with a warning, so no
+downstream consumer ever touches them, while locally present files that the sums do not list
+(version drift between dataset releases) stay indexed and are counted as ``unverified``.
+Verification is incremental: verdicts are cached next to the index and only new or changed
+files are hashed again (re-scan with ``refresh_index=True`` after new downloads).
+
 The supervised label space is selectable (:data:`LabelSpace`): the nine designated
 views (``view9``, classification) or the 23 raw ECHOVIEW keys (``echoview``, the VAE's
 supervised clustering, where the reserved unknowns ``a5c`` / ``rvinf`` /
@@ -57,6 +64,9 @@ from echocg_osc.transforms import compose_cached_dataset
 
 DEFAULT_PROB_THRESHOLD = 0.9
 
+#: Name of the PhysioNet checksum file at the dataset root (its presence enables verification).
+CHECKSUMS_NAME = "SHA256SUMS.txt"
+
 #: Selectable supervised label spaces: the designated views or the raw ECHOVIEW keys.
 LabelSpace = Literal["view9", "echoview"]
 LABEL_SPACE_CLASSES: dict[str, tuple[str, ...]] = {"view9": VIEW9, "echoview": tuple(ECHOVIEW_KEYS)}
@@ -68,6 +78,14 @@ _INDEX_SCHEMA = pa.schema(
         ("study_id", pa.int64()),
         ("instance_seq", pa.int64()),
         ("subject_id", pa.int64()),
+    ]
+)
+_CHECKSUMS_SCHEMA = pa.schema(
+    [
+        ("relpath", pa.string()),
+        ("size", pa.int64()),
+        ("mtime_ns", pa.int64()),
+        ("ok", pa.bool_()),
     ]
 )
 
@@ -94,10 +112,54 @@ def default_index_path(split_dir: str | Path, data_root: str | Path) -> Path:
     return Path(split_dir).parent / "index" / f"dicom-index-{digest}.parquet"
 
 
+def parse_sha256sums(text: str) -> dict[str, str]:
+    """``{path: digest}`` from ``sha256sum`` output; malformed lines are skipped.
+
+    Accepts the two-space separator, the ``*`` binary-mode marker and a single space or tab,
+    strips a BOM and line endings and normalizes ``\\`` to ``/`` in paths (POSIX relpaths,
+    like the index values).
+    """
+    sums: dict[str, str] = {}
+    for line in text.lstrip("\ufeff").splitlines():
+        match = re.fullmatch(r"\s*([0-9a-fA-F]{64})[ \t]+\*?(.+?)\s*", line)
+        if match:
+            sums[match.group(2).replace("\\", "/")] = match.group(1).lower()
+    return sums
+
+
+def load_checksums(data_root: str | Path) -> dict[str, str]:
+    """``{relpath: sha256}`` from ``SHA256SUMS.txt`` at the corpus root; ``{}`` when absent."""
+    sums = Path(data_root) / CHECKSUMS_NAME
+    if not sums.is_file():
+        return {}
+    return parse_sha256sums(sums.read_text(encoding="utf-8-sig"))
+
+
+def default_checksums_path(split_dir: str | Path, data_root: str | Path) -> Path | None:
+    """Parquet cache of the verification verdicts, keyed by the root and the sums bytes.
+
+    Mirrors :func:`default_index_path`, so a changed sums file (new download batch, new
+    dataset version) automatically switches to a fresh cache. ``None`` when
+    ``SHA256SUMS.txt`` is absent and verification stays inactive.
+    """
+    sums = Path(data_root) / CHECKSUMS_NAME
+    if not sums.is_file():
+        return None
+    root_digest = hashlib.md5(str(Path(data_root).resolve()).encode()).hexdigest()[:12]
+    sums_digest = hashlib.md5(sums.read_bytes()).hexdigest()[:12]
+    return Path(split_dir).parent / "index" / f"checksums-{root_digest}-{sums_digest}.parquet"
+
+
+def _sha256_file(path: Path) -> str:
+    with open(path, "rb") as handle:
+        return hashlib.file_digest(handle, "sha256").hexdigest()
+
+
 def scan_dicom_index(
     data_root: str | Path,
     cache_path: str | Path | None = None,
     refresh: bool = False,
+    checksum_cache_path: str | Path | None = None,
 ) -> tuple[pd.DataFrame, dict[str, int]]:
     """Index of the locally available MIMIC-IV-ECHO DICOMs under ``data_root/files``.
 
@@ -107,9 +169,19 @@ def scan_dicom_index(
     (from ``echo-study-list.csv`` at the corpus root). Files with an unparsable name
     (``skipped_no_parse``), a study missing from the study list (``skipped_no_subject``)
     or a duplicated ``(study_id, instance_seq)`` pair (``skipped_duplicate``) are dropped
-    and counted. The frame is sorted by ``(study_id, instance_seq)``. When *cache_path*
-    exists and *refresh* is false, the cached parquet is returned (empty counters);
-    otherwise the scan runs and the cache is rewritten.
+    and counted. When ``SHA256SUMS.txt`` exists at the corpus root, every candidate that
+    passes these checks is also verified against it: a digest mismatch drops the file
+    (``skipped_corrupt``, one stderr warning naming the files), a locally present file
+    that the sums do not list (version drift) is kept and counted (``unverified``).
+    Files that cannot be read (network share hiccup, bad sector) are dropped as corrupt
+    as well, but their verdict is not cached -- the next scan retries them, so transient
+    I/O failures heal without manual intervention. Verdicts are cached per
+    ``(size, mtime_ns)`` in *checksum_cache_path* (when given), so only new or changed
+    files are hashed again. The frame is sorted by
+    ``(study_id, instance_seq)``. When *cache_path* exists and *refresh* is false, the
+    cached parquet is returned (empty counters, no verification -- re-scan with
+    ``refresh=True`` after new downloads); otherwise the scan runs and the cache is
+    rewritten.
     """
     root = Path(data_root)
     cache = Path(cache_path) if cache_path is not None else None
@@ -126,10 +198,24 @@ def scan_dicom_index(
             strict=True,
         )
     )
+    checksums = load_checksums(root)
+    checksum_cache = Path(checksum_cache_path) if checksum_cache_path is not None else None
+    verdicts: dict[str, tuple[int, int, bool]] = {}
+    if checksums and checksum_cache is not None and checksum_cache.is_file():
+        cached = pd.read_parquet(checksum_cache)
+        verdicts = {
+            str(r.relpath): (int(r.size), int(r.mtime_ns), bool(r.ok))
+            for r in cached.itertuples(index=False)
+        }
     rows: list[dict] = []
     counters = {"skipped_no_parse": 0, "skipped_no_subject": 0, "skipped_duplicate": 0}
+    if checksums:
+        counters["skipped_corrupt"] = 0
+        counters["unverified"] = 0
+    corrupt: list[str] = []
     seen: set[tuple[int, int]] = set()
-    for rel in sorted(p.relative_to(root).as_posix() for p in files_dir.rglob("*.dcm")):
+    rels = sorted(p.relative_to(root).as_posix() for p in files_dir.rglob("*.dcm"))
+    for rel in rels:
         parsed = parse_image_name(Path(rel).name)
         if parsed is None:
             counters["skipped_no_parse"] += 1
@@ -142,6 +228,25 @@ def scan_dicom_index(
             counters["skipped_duplicate"] += 1
             continue
         seen.add(parsed)
+        if checksums:
+            expected = checksums.get(rel)
+            try:
+                stat = (root / rel).stat()
+                verdict = verdicts.get(rel)
+                if verdict is None or (verdict[0], verdict[1]) != (stat.st_size, stat.st_mtime_ns):
+                    ok = expected is None or _sha256_file(root / rel) == expected
+                    verdict = (stat.st_size, stat.st_mtime_ns, ok)
+                    verdicts[rel] = verdict
+            except OSError:
+                counters["skipped_corrupt"] += 1  # unreadable now: drop, retry on the next scan
+                corrupt.append(rel)
+                continue
+            if expected is None:
+                counters["unverified"] += 1
+            elif not verdict[2]:
+                counters["skipped_corrupt"] += 1
+                corrupt.append(rel)
+                continue
         rows.append(
             {
                 "dicom_relpath": rel,
@@ -155,6 +260,25 @@ def scan_dicom_index(
     if cache is not None:
         table = pa.Table.from_pandas(index, schema=_INDEX_SCHEMA, preserve_index=False)
         write_parquet(table, cache)
+    if checksums and checksum_cache is not None:
+        live = set(rels)
+        table = pa.Table.from_pylist(
+            [
+                {"relpath": rel, "size": size, "mtime_ns": mtime, "ok": ok}
+                for rel, (size, mtime, ok) in sorted(verdicts.items())
+                if rel in live
+            ],
+            schema=_CHECKSUMS_SCHEMA,
+        )
+        write_parquet(table, checksum_cache)
+    if corrupt:
+        shown = ", ".join(corrupt[:10])
+        more = f" ... and {len(corrupt) - 10} more" if len(corrupt) > 10 else ""
+        print(
+            f"warning: {len(corrupt)} corrupt files skipped (SHA256SUMS.txt mismatch): "
+            f"{shown}{more}",
+            file=sys.stderr,
+        )
     return index, counters
 
 
@@ -179,9 +303,9 @@ def build_mimic_datalist(
     ``prob_threshold=None`` trusts every hard label. ``views`` (default: every class of
     the space) filters the supervised classes only -- unlabelled clips are always kept.
     Counters (*split*'s annotated DICOMs missing locally, unparsable names, unknown subjects,
-    duplicates) come back as a dict, and one warning is printed to stderr when anything
-    was skipped. The list is deterministically sorted by ``(subject_id, class index,
-    image)``.
+    duplicates, corrupt files when ``SHA256SUMS.txt`` is present, files missing from it)
+    come back as a dict, and one warning is printed to stderr when anything was skipped.
+    The list is deterministically sorted by ``(subject_id, class index, image)``.
     """
     if label_space not in LABEL_SPACE_CLASSES:
         raise ValueError(f"label_space must be one of {sorted(LABEL_SPACE_CLASSES)}")
@@ -195,11 +319,16 @@ def build_mimic_datalist(
 
     root = Path(data_root)
     cache = Path(index_path) if index_path is not None else default_index_path(split_dir, root)
-    index, counters = scan_dicom_index(root, cache, refresh=refresh_index)
+    checksum_cache = default_checksums_path(split_dir, root)
+    index, counters = scan_dicom_index(
+        root, cache, refresh=refresh_index, checksum_cache_path=checksum_cache
+    )
     counters = {  # zero-filled on a cache hit: the keys must always be present
         "skipped_no_parse": 0,
         "skipped_no_subject": 0,
         "skipped_duplicate": 0,
+        "skipped_corrupt": 0,
+        "unverified": 0,
         **counters,
     }
     manifest = load_split_manifests(split_dir)
@@ -434,14 +563,18 @@ def build_dataset(
 
 
 __all__ = [
+    "CHECKSUMS_NAME",
     "DEFAULT_PROB_THRESHOLD",
     "LABEL_SPACE_CLASSES",
     "LabelSpace",
     "MimicEchoDataset",
     "build_dataset",
     "build_mimic_datalist",
+    "default_checksums_path",
     "default_index_path",
+    "load_checksums",
     "load_subject_splits",
     "parse_image_name",
+    "parse_sha256sums",
     "scan_dicom_index",
 ]
