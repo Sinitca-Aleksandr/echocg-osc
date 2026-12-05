@@ -27,10 +27,12 @@ Verified MONAI 1.6 behaviour this module relies on (checked against the pinned i
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from io import BytesIO
 from typing import Any
 
 import numpy as np
 import pydicom
+import pydicom.encaps
 import torch
 from monai.config.type_definitions import PathLike
 from monai.data import CacheDataset, ImageReader, MetaTensor, SmartCacheDataset
@@ -49,6 +51,7 @@ from monai.transforms import (
     ToTensord,
 )
 from monai.utils import MAX_SEED, ensure_tuple
+from PIL import Image
 from pydicom.pixels import pixel_array as _decode_pixel_frame
 from torch.utils.data import Dataset, default_collate
 
@@ -56,6 +59,7 @@ from echocg_osc import sector as sector_lib
 from echocg_osc.config import SectorConfig
 
 _DCM_SUFFIXES = (".dcm", ".dicom")
+_JPEG_BASELINE = "1.2.840.10008.1.2.4.50"
 
 
 #: BT.601 luma weights for RGB -> grayscale.
@@ -174,6 +178,11 @@ class DicomCineReader(ImageReader):
     DICOM region calibration module, else a threshold on the pixels, else the
     full frame) together with its source (``dicom`` / ``image`` / ``full``).
 
+    JPEG Baseline 8-bit multiframes (the MIMIC-IV-ECHO format) decode through Pillow as
+    BT.601 luma directly -- ``(N, H, W)`` uint8 instead of the pydicom ``(N, H, W, 3)``
+    RGB layout, within +-3/255 of it and over an order of magnitude faster; every other
+    format keeps the exact pydicom layout and values.
+
     With ``lazy_frames=True`` the pixel data is NOT decoded frame by frame up front: the
     reader uses ``frame_selector`` (typically ``SelectKFramesd.select``) to get the indices of
     the frames the chain will keep and decodes only those, so a no-cache chain costs K frame
@@ -201,9 +210,56 @@ class DicomCineReader(ImageReader):
         imgs = [pydicom.dcmread(str(name)) for name in names]
         return imgs if len(imgs) > 1 else imgs[0]
 
+    @staticmethod
+    def _decode_jpeg_luma(img, indices: Sequence[int] | None = None) -> np.ndarray | None:
+        """Frames of a JPEG Baseline multiframe cine as BT.601 luma, ``(len(indices), H, W)``.
+
+        Pillow (libjpeg-turbo) decodes the encapsulated JPEG frames and takes the luma channel
+        in a single pass -- over an order of magnitude faster than the per-frame pydicom decode
+        with its YBR->RGB conversion and buffer copies, and the chain turns every clip into
+        grayscale anyway (measured within +-3/255 of the pydicom RGB path on MIMIC-IV-ECHO).
+        Returns ``None`` when the clip is not an 8-bit JPEG Baseline multiframe or any frame
+        fails to decode, so the caller falls back to the exact pydicom path.
+        """
+        if str(getattr(img.file_meta, "TransferSyntaxUID", "")) != _JPEG_BASELINE:
+            return None
+        n_frames = int(img.get("NumberOfFrames", 1))
+        if n_frames <= 1 or int(img.get("BitsAllocated", 8)) != 8:
+            return None
+        try:
+            frames = list(
+                pydicom.encaps.generate_frames(img["PixelData"].value, number_of_frames=n_frames)
+            )
+            picked = frames if indices is None else [frames[int(i)] for i in indices]
+            decoded = [Image.open(BytesIO(frame)).convert("L") for frame in picked]
+            return np.stack([np.asarray(frame, dtype=np.uint8) for frame in decoded])
+        except Exception:
+            return None
+
     def get_data(self, img) -> tuple[np.ndarray, dict]:
         if self.lazy_frames:
             return self._get_data_lazy(img)
+        gray = self._decode_jpeg_luma(img)
+        if gray is not None:
+            arr = gray[None] if gray.ndim == 2 else gray
+            meta: dict = {
+                "spatial_shape": [int(arr.shape[1]), int(arr.shape[2])],
+                "original_channel_dim": "no_channel",
+                "space": "RAS",
+                "photometric": str(img.get("PhotometricInterpretation", "")),
+                "bits_allocated": 8,
+                "smallest": None,
+                "largest": None,
+                "pixel_aspect": physical_aspect(img),
+            }
+            if self.with_mask:
+                gray_samples = self._grayscale_samples(arr, meta)
+                mask, source = sector_lib.resolve_mask(
+                    img, gray_samples, tuple(meta["spatial_shape"]), self.sector
+                )
+                meta["sector_mask"] = mask
+                meta["mask_source"] = source
+            return arr, meta
         arr = np.asarray(img.pixel_array)
         n_declared = int(img.get("NumberOfFrames", 1))
         if arr.ndim == 2:  # single-frame monochrome file -> N=1
@@ -274,8 +330,10 @@ class DicomCineReader(ImageReader):
             if self.frame_selector is not None
             else list(range(n_frames))
         )
-        frames = [_decode_pixel_frame(img, index=i) for i in indices]
-        arr = np.stack(frames, axis=0)
+        arr = self._decode_jpeg_luma(img, indices)
+        if arr is None:
+            frames = [_decode_pixel_frame(img, index=i) for i in indices]
+            arr = np.stack(frames, axis=0)
         if arr.ndim == 2:  # single channel-less frame -> N=1
             arr = arr[None]
         meta["frame_indices"] = indices
@@ -292,6 +350,9 @@ class DicomCineReader(ImageReader):
     def _grayscale_samples_lazy(img, meta: dict, n_frames: int) -> np.ndarray:
         """Up to three decoded frames as uint8 grayscale, input of the threshold mask fallback."""
         idx = sorted({0, n_frames // 2, n_frames - 1})
+        gray = DicomCineReader._decode_jpeg_luma(img, idx)
+        if gray is not None:
+            return gray
         frames = [
             to_grayscale(
                 _decode_pixel_frame(img, index=i),

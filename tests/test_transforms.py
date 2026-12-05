@@ -97,6 +97,84 @@ def test_single_frame_colour_clip_runs_through_both_chains(paths, tmp_path):
     assert torch.equal(items[False], items[True])
 
 
+def test_jpeg_baseline_cine_decodes_luma_and_matches_fallback(tmp_path, monkeypatch):
+    from tests.helpers import draw_sector, region_item, sector_geometry, write_jpeg_cine
+
+    geom = sector_geometry(32, 40)
+    base = draw_sector(32, 40, geom["apex"], geom["radius"], geom["half"])
+    frames = np.stack(
+        [np.clip(base.astype(np.int16) + 10 * i, 0, 255).astype(np.uint8) for i in range(4)]
+    )
+    p = write_jpeg_cine(
+        tmp_path / "cine_gray.dcm", frames, regions=[region_item(geom["box"], apex=geom["apex"])]
+    )
+
+    reader = T.DicomCineReader(with_mask=True)
+    arr, meta = reader.get_data(reader.read(str(p)))
+    assert arr.shape == (4, 32, 40) and arr.dtype == np.uint8  # fast path: luma, not RGB
+    assert meta["bits_allocated"] == 8 and meta["original_channel_dim"] == "no_channel"
+    assert meta["mask_source"] == "dicom"
+    assert np.abs(arr.astype(np.int16) - frames.astype(np.int16)).max() <= 16  # lossy JPEG rings
+
+    monkeypatch.setattr(
+        T.DicomCineReader, "_decode_jpeg_luma", staticmethod(lambda img, indices=None: None)
+    )
+    arr_fb, meta_fb = reader.get_data(reader.read(str(p)))
+    assert arr_fb.shape == arr.shape
+    assert np.abs(arr.astype(np.int16) - arr_fb.astype(np.int16)).max() <= 4
+    assert meta_fb["mask_source"] == "dicom"
+
+
+def test_jpeg_cine_chain_matches_the_pydicom_fallback(tmp_path, monkeypatch):
+    from monai.data import Dataset
+
+    from tests.helpers import draw_sector, region_item, sector_geometry, write_jpeg_cine
+
+    geom = sector_geometry(32, 40)
+    base = draw_sector(32, 40, geom["apex"], geom["radius"], geom["half"])
+    colour = np.stack([base, np.roll(base, 3, axis=1), np.full_like(base, 12)], axis=-1)
+    frames = np.stack([colour, colour[:, ::-1, :]], axis=0)
+    p = write_jpeg_cine(
+        tmp_path / "cine_ybr.dcm",
+        frames,
+        photometric="YBR_FULL_422",
+        regions=[region_item(geom["box"], apex=geom["apex"])],
+    )
+
+    def run():
+        chain = Compose(T.build_transform_chain("val", 32, 3, with_mask=True, seed=0))
+        return Dataset(data=[{"image": str(p), "label": 3}], transform=chain)[0]
+
+    fast = run()
+    monkeypatch.setattr(
+        T.DicomCineReader, "_decode_jpeg_luma", staticmethod(lambda img, indices=None: None)
+    )
+    fallback = run()
+    assert fast["image"].shape == fallback["image"].shape == (3, 32, 32)
+    assert fast["frame_indices"] == fallback["frame_indices"]
+    assert fast["mask_source"] == fallback["mask_source"] == "dicom"
+    assert torch.equal(fast["mask"], fallback["mask"])  # both from the region geometry
+    assert torch.allclose(fast["image"], fallback["image"], atol=0.03)  # within JPEG noise
+
+
+def test_jpeg_lazy_reader_decodes_only_selected_frames(tmp_path, monkeypatch):
+    from tests.helpers import write_jpeg_cine
+
+    frames = np.stack([np.full((16, 24), 10 * i, dtype=np.uint8) for i in range(6)])
+    p = write_jpeg_cine(tmp_path / "cine_lazy.dcm", frames)
+    reader = T.DicomCineReader(lazy_frames=True, frame_selector=lambda n: [1, n - 1])
+    arr, meta = reader.get_data(reader.read(str(p)))
+    assert meta["frame_indices"] == [1, 5] and arr.shape == (2, 16, 24)
+    assert arr.mean() == pytest.approx(30.0, abs=6.0)  # frames 10 and 50, JPEG rounding
+
+    monkeypatch.setattr(
+        T.DicomCineReader, "_decode_jpeg_luma", staticmethod(lambda img, indices=None: None)
+    )
+    arr_fb, meta_fb = reader.get_data(reader.read(str(p)))
+    assert meta_fb["frame_indices"] == [1, 5]
+    assert np.abs(arr.astype(np.int16) - arr_fb.astype(np.int16)).max() <= 4
+
+
 def test_load_image_keeps_the_meta_dict(paths):
     d = LoadImaged(keys="image", reader=T.DicomCineReader(with_mask=True), image_only=False)(
         _item(paths)

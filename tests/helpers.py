@@ -7,12 +7,15 @@ weights are needed.
 
 import hashlib
 import math
+from io import BytesIO
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pydicom
-from pydicom.uid import ExplicitVRLittleEndian, generate_uid
+import pydicom.encaps
+from PIL import Image
+from pydicom.uid import ExplicitVRLittleEndian, JPEGBaseline8Bit, generate_uid
 
 from echocg_osc.splits import mimic_dicom_relpath
 from echocg_osc.taxonomy import ECHOVIEW_KEYS
@@ -153,6 +156,57 @@ def frames_to_bytes(frames: np.ndarray, photometric: str) -> bytes:
     groups[..., 2] = 128
     groups[..., 3] = 128
     return groups.tobytes()
+
+
+def write_jpeg_cine(
+    path: Path,
+    frames: np.ndarray,
+    *,
+    photometric: str = "MONOCHROME2",
+    quality: int = 92,
+    regions: list[pydicom.Dataset] | None = None,
+) -> Path:
+    """JPEG Baseline multiframe DICOM (transfer syntax ``1.2.840.10008.1.2.4.50``).
+
+    Every frame of the ``(N, H, W)`` grayscale or ``(N, H, W, 3)`` colour stack is encoded as
+    one JPEG fragment with Pillow and encapsulated -- the MIMIC-IV-ECHO storage format that
+    the reader's Pillow fast path decodes (``photometric`` is only the declared tag).
+    """
+    fragments = []
+    for frame in frames:
+        img = Image.fromarray(frame, mode="L" if frame.ndim == 2 else "RGB")
+        buf = BytesIO()
+        img.save(buf, format="JPEG", quality=quality)
+        fragments.append(buf.getvalue())
+
+    ds = pydicom.Dataset()
+    ds.SOPClassUID = "1.2.840.10008.5.1.4.1.1.3.1"
+    ds.SOPInstanceUID = generate_uid()
+    ds.PatientName = "TEST^SYNTHETIC"
+    ds.Modality = "US"
+    ds.Rows, ds.Columns = int(frames.shape[1]), int(frames.shape[2])
+    ds.NumberOfFrames = int(frames.shape[0])
+    ds.SamplesPerPixel = 1 if frames.ndim == 3 else 3
+    if frames.ndim == 4:
+        ds.PlanarConfiguration = 0
+    ds.PhotometricInterpretation = photometric
+    ds.BitsAllocated = ds.BitsStored = 8
+    ds.HighBit = 7
+    ds.PixelRepresentation = 0
+    if regions:
+        ds.SequenceOfUltrasoundRegions = pydicom.Sequence(regions)
+    ds.file_meta = pydicom.dataset.FileMetaDataset()
+    ds.file_meta.TransferSyntaxUID = JPEGBaseline8Bit
+    ds.file_meta.MediaStorageSOPClassUID = ds.SOPClassUID
+    ds.file_meta.MediaStorageSOPInstanceUID = ds.SOPInstanceUID
+    ds.PixelData = pydicom.encaps.encapsulate(fragments)
+    ds["PixelData"].is_undefined_length = True
+    ds.is_little_endian = True
+    ds.is_implicit_VR = False
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    ds.save_as(path, enforce_file_format=True)
+    return path
 
 
 #: The synthetic corpus: one dict per clip.
