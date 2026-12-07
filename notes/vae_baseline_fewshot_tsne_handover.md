@@ -1,40 +1,48 @@
 # Handover: finish the VAE latent-space experiment (`notebooks/vae_baseline_fewshot_tsne.ipynb`)
 
-You are continuing work that was started on another machine (a laptop). Read this file completely
-before doing anything. Nothing here is committed yet. Do not commit unless the user asks for it.
+**Status 2026-12-08: done on the main computer.** The notebook was executed on the full data twice, its
+section 9 is written and the analysis proved reproducible; section 11 lists what was done. The text
+below is kept as the runbook for a re-execution. Nothing is committed: the notebook, `artifacts/paper/`
+and this note are ready to commit on request. Do not commit unless the user asks for it.
 
 ## 1. Goal
 
 Execute the notebook `notebooks/vae_baseline_fewshot_tsne.ipynb` on the full data (the "main computer"
 has the corpus and the GPU the four runs were trained on), write its conclusions section from the real
-numbers, prove that the analysis is reproducible, and report. The notebook itself is written and must
-not be redesigned; the only code you may add is the final markdown cell of section 9.
+numbers, prove that the analysis is reproducible, and report. Before the first execution the notebook
+received the two changes of the approved plan
+`.kilo/plans/1796665957239-vae-fewshot-tsne-calibration-single-export.md`: the labelled clips of the
+train split are the **calibration part** (identifiers `calib_*`, prose and printed lines say
+calibration; the validation part keeps `val_*`), and the embeddings are exported in **one pass** for
+all clips and all four encoders. The notebook is not to be redesigned further, and no code cell may
+change without a full re-execution (outputs must belong to the code next to them).
 
 Background documents, when present on this machine:
 
 * `docs/tasks/vae_baseline_fewshot_tsne.md` — the task statement (class counts, protocol, file names);
-* `.kilo/plans/1796651650171-vae-baseline-fewshot-tsne.md` — the approved implementation plan
-  (gitignored; optional, everything needed is repeated here).
+* `.kilo/plans/1796651650171-vae-baseline-fewshot-tsne.md` — the approved implementation plan of the
+  laptop (absent on the main computer; gitignored; optional, everything needed is repeated here);
+* `.kilo/plans/1796665957239-vae-fewshot-tsne-calibration-single-export.md` — the approved plan of the
+  calibration vocabulary and the single export pass (followed on 2026-12-07).
 
-## 2. State handed over
+## 2. State
 
-| Item | State |
+| Item | State (2026-12-08) |
 | --- | --- |
-| `notebooks/vae_baseline_fewshot_tsne.ipynb` | final build, 31 cells (8 markdown, 23 code), **no outputs**; sections 1–8 complete; section 9 is deliberately missing (it needs the numbers of the full run) |
-| `pyproject.toml`, `uv.lock` | `opentsne>=1.0.4` added (binary wheel, no compiler; cp312 win_amd64 is in the lock) |
-| `src/`, `tests/` | untouched |
-| `runs/vae-baseline-fewshot-tsne/` | nothing usable: the only export pass that was started got interrupted, nothing persisted |
-| `artifacts/paper/` | still empty (`tables/.gitkeep` only) |
+| `notebooks/vae_baseline_fewshot_tsne.ipynb` | executed build, 31 cells (9 markdown, 22 code): the laptop build committed in `f9519af` (31 cells, eight export passes) became a 30-cell build (calibration vocabulary; one cell `export` instead of `export-train` + `export-val`) before the first execution, and the `conclusions` cell is appended last. Outputs = the second full run; execution counts 1..22; sections 1–9 complete |
+| `pyproject.toml`, `uv.lock` | unchanged (`opentsne>=1.0.4` was added on the laptop) |
+| `src/`, `tests/` | untouched: `uv run ruff check src tests` clean, `uv run pytest` 168 passed |
+| `runs/vae-baseline-fewshot-tsne/embeddings/` | the single export pass: `manifest.json` and, per encoder, `clips_mu.npy`, `clips_logvar.npy` (`[172 880, 3, 128]` float32), `clips_index.parquet` — 2.1 GB, gitignored (patient ids). Keep it: it makes every re-execution skip the pass |
+| `artifacts/paper/` | `tables/vae_fewshot_{prototype,accuracy,macro_f1,per_class}.csv` and the six figures of section 6 — untracked, ready to commit |
 
-What was verified on the laptop, on the final or a near-final build:
+What was verified, on the laptop before and on the main computer after the changes:
 
-* the notebook is valid nbformat 4.5; its code is lint-clean (`ruff check --select E,F,B,I`, only the
-  notebook display idiom `class_sizes` as a bare cell result is intentionally not lint-rule clean);
-* `uv run ruff check src tests` clean, `uv run pytest` 168 passed;
-* every cell executed end to end on a small real subset (150 training / 236 validation clips) in a
-  Jupyter kernel and, for the final build, as a plain dry run; no cell output contains a subject or
-  clip identifier;
-* **the full run was never completed** — that is your job.
+* the notebook is valid nbformat 4.5; its code is lint-clean (`ruff check --select E,F,B,I`; the ruff of
+  the main computer reports no finding at all, the laptop reported the bare `class_sizes` cell result);
+* every cell executed end to end on a small real subset (150 calibration / 236 validation clips) in a
+  Jupyter kernel, then on the full data twice (2026-12-07 / 08); the four CSVs of the two full runs
+  are byte-identical; no cell output contains a subject or clip identifier;
+* a fresh execution of the whole notebook takes 2.4 minutes when the export cache matches.
 
 Known harmless findings you will meet:
 
@@ -43,14 +51,20 @@ Known harmless findings you will meet:
 * The dataset prints `warning: 1 'val' entries skipped (1 missing)`: one annotated `plax_plax`
   validation clip is absent from the corpus. The counts of the task statement (5 696 validation clips,
   1 236 labelled) already include this absence, and the training runs saw the same 5 696 clips.
+* On the main computer all four `full-d3-*` runs carry their `COMPLETE` marker (250 epochs, best epochs
+  243 / 241 / 247 / 247), so the notebook's `no COMPLETE marker` warning does not appear there; on the
+  laptop `full-d3-mobilevit_s` had none.
 * `tqdm ... IProgress not found` in the first cell: harmless (no ipywidgets in the environment).
 
 ## 3. Hard rules
 
 1. **Do not relaunch training under the name `full-d3-mobilevit_s`** (or any `full-d3-*` name):
-   `RunPaths.create` deletes `checkpoints/` of a run that has no `COMPLETE` marker, and
-   `full-d3-mobilevit_s` has none. The notebook only warns about it and uses `best.pt`.
-2. **Do not edit `src/` or `tests/`.** The notebook uses `echocg_osc.export.export_embeddings` as is.
+   `RunPaths.create` deletes `checkpoints/` of a run that has no `COMPLETE` marker (the laptop copy of
+   `full-d3-mobilevit_s` had none; the main computer's copy has it). The notebook only warns and uses
+   `best.pt`.
+2. **Do not edit `src/` or `tests/`.** The export pass of the notebook mirrors
+   `echocg_osc.export.export_embeddings` (same chain, flags and index columns) with a notebook-local
+   loop over the four encoders; the library itself stays untouched.
 3. **Do not print or save `subject_id` / `clip_id` values** anywhere (PhysioNet DUA). The exported
    indices under `runs/` carry patient identifiers; that directory is gitignored for that reason.
    Figure titles use class names only.
@@ -73,22 +87,24 @@ uv run ruff check src tests                                        # All checks 
 uv run pytest                                                      # 168 passed on the laptop
 ```
 
-Check that the notebook is the un-executed build: 31 cells, every code cell with
-`"execution_count": null` and empty `"outputs"`. If the notebook is missing or differs, stop and ask.
+The build committed in `f9519af` was the un-executed 31-cell laptop build; it was edited into the
+30-cell as-built build (31 with the conclusions cell) before anything was executed. A re-execution
+takes the notebook as it is.
 
 The corpus and the split manifests are read from `.env` (`DATASET_MIMIC_IV_ECHO_PATH`,
 `DATASET_ECHO_VIEW_PATH`) and `data/splits/mimic-echoview/`. The notebook regenerates the manifests
 like `echocg split` does when they are missing.
 
-Put the three helper scripts of section 9 into a scratch directory outside the repository (referred to
+Put the helper scripts of section 9 into a scratch directory outside the repository (referred to
 as `<tools>` below); create `<work>` for logs and scratch outputs.
 
-## 5. Step 2 — smoke test on a small subset (about 15–20 minutes, GPU + data needed)
+## 5. Step 2 — smoke test on a small subset (about 5–10 minutes, GPU + data needed)
 
 Purpose: exercise every code path of the real notebook on real data before paying for the long run.
 `make_smoke.py` writes a copy of the notebook in which the three output paths point to `<work>`, the
-repeat counts are reduced and the clip lists are subsampled (150 training clips; the `a2c` and part of
-the `a4c` validation clips plus 170 random validation clips). Everything else is byte-identical.
+repeat counts are reduced and the clip lists are subsampled (150 calibration clips; the `a2c` and part
+of the `a4c` validation clips plus 170 random validation clips — 386 clips in all). Everything else is
+byte-identical.
 
 ```powershell
 python <tools>\make_smoke.py notebooks\vae_baseline_fewshot_tsne.ipynb <work>\smoke\smoke.ipynb
@@ -96,50 +112,59 @@ uv run --with nbclient --with ipykernel python <tools>\run_notebook.py <work>\sm
 ```
 
 Pass criteria: the log ends with `failed=None`; the tail contains `export order check passed`,
-`train and val exports share neither a clip nor a patient`, `self-checks passed`, `t-SNE reproducibility
-check passed`, four `saved ...tables\vae_fewshot_*.csv` lines and six `saved ...figures\vae_*.png` lines.
+`calibration and validation clips share neither a clip nor a patient`, `self-checks passed`, `t-SNE
+reproducibility check passed` (150 points on the subset), four `saved ...tables\vae_fewshot_*.csv` lines
+and six `saved ...figures\vae_*.png` lines. Measured on the main computer: 4.5 min (export 3.9 min).
 
-Run the same command a second time (`run2.log`): the eight `[skip] ... already exported` lines prove
-that the manifest mechanism works and the analysis is fast without exports (about 1–2 minutes).
+Run the same command a second time (`run2.log`): the single line `[skip]   embeddings already exported:
+386 clips x 4 encoders` proves that the manifest mechanism works and the analysis is fast without the
+pass (0.6 min measured).
 
 On the small subset a warning `the total support size is not monotonic in k` is expected (k = 20 keeps
 only two classes there); on the full data it must not appear.
 
 Open `<work>\smoke\smoke.ipynb` (or the saved PNGs) and look at the figures once: echo-looking
-reconstructions and prior samples mean that checkpoints, chain and decoders are wired correctly.
+reconstructions and prior samples mean that checkpoints, chain and decoders are wired correctly. On
+2026-12-07 this check was made through image statistics (the executing model could not view images):
+high contrast, non-uniform encoder bands, different outputs of the four decoders and of the eight
+prior draws.
 
-## 6. Step 3 — full run (about 5–6 hours, mostly decoding)
+## 6. Step 3 — full run (about 2 hours, almost all of it decoding)
 
 ```powershell
 uv run --with nbclient --with ipykernel python <tools>\run_notebook.py notebooks\vae_baseline_fewshot_tsne.ipynb <repo>\notebooks <work>\full_run1.log
 ```
 
-Run it as a background process and disable sleep. The notebook first makes eight export passes in this
-order — `train` then `val`, each for `resnet18`, `mobilenetv4_conv_s`, `efficientnet_b0`,
-`mobilevit_s` — and then analyses. Decoding costs about 0.43 s per clip and pass (the GPU time is small
-on this machine): a training pass is ~38 minutes, a validation pass ~43 minutes, ~5.4 h in total. For
-comparison: the laptop needed 12 h, so do not worry if the first minutes look slow.
+Run it as a background process and disable sleep (`run_notebook.py` already calls
+`SetThreadExecutionState`). The notebook makes **one** export pass over the labelled calibration clips
+followed by every validation clip — 10 805 clips, each decoded once and encoded by all four encoders —
+and then analyses. Measured on the main computer (RTX 5090) on 2026-12-07: 0.59–0.62 s per clip, the
+pass 107.1 min, the analysis 2 min 8 s, 109.4 min in total (the eight passes of the laptop build would
+have cost about 5.4 h here).
 
 Progress indicators:
 
-* the log: `[export] <encoder>/<split>: N clips x 16 windows ...`, then a line every 200 clips, then
-  `[done] ... in X min`; 5 109 clips per training pass, 5 696 per validation pass;
-* `runs/vae-baseline-fewshot-tsne/embeddings/<encoder>/<split>/manifest.json` appears when a pass
-  completes.
+* the log: `[export] 10805 clips x 16 windows x 4 encoders ...`, then a line every 200 clips
+  (`    200/10805 clips, 2.0 min, 0.61 s/clip`), then `[done]   export in 107.1 min`;
+* `runs/vae-baseline-fewshot-tsne/embeddings/manifest.json` appears when the pass completes (written
+  last and atomically).
 
-If the run is interrupted, start the same command again: completed passes print `[skip]` and are not
-repeated. A pass halves `EXPORT_BATCH_SIZE` by itself on a CUDA out-of-memory error.
+If the run is interrupted, start the same command again: an interrupted pass leaves no manifest and is
+repeated from its start (no partial resume); a completed one prints `[skip]` and is not repeated. The
+pass halves `EXPORT_BATCH_SIZE` by itself on a CUDA out-of-memory error.
 
-Pass criteria: log ends with `failed=None`; no `error` output in the notebook; after the exports the log
+Pass criteria: log ends with `failed=None`; no `error` output in the notebook; after the export the log
 shows exactly these analysis lines (among others):
 
 ```
 export order check passed: exported and freshly encoded posteriors agree
-train and val exports share neither a clip nor a patient
+calibration and validation clips share neither a clip nor a patient
+the calibration / validation partition follows the split manifests
 validation: 1236 labelled in 20 classes, 2197 `other`, 2263 low-confidence / unannotated
 k =   1: 20 classes,   20 support clips, 1236 queries; dropped: psax_apex (no validation clips), a2c_lvocc_s (no validation clips)
-k =   2: 19 classes,   38 support clips, 1234 queries; dropped: psax_apex (no validation clips), a2c_lvocc_s (no validation clips), a3c_lvocc_s (1 training clip < k)
+k =   2: 19 classes,   38 support clips, 1234 queries; dropped: psax_apex (no validation clips), a2c_lvocc_s (no validation clips), a3c_lvocc_s (1 calibration clip < k)
 k = all: 20 classes, 5108 support clips, 1236 queries; dropped: psax_apex (no validation clips), a2c_lvocc_s (no validation clips)
+reference set: 5109 labelled calibration clips, 21 classes, perplexity 30
 ```
 
 and the files exist: `artifacts/paper/tables/vae_fewshot_prototype.csv`, `vae_fewshot_accuracy.csv`,
@@ -147,11 +172,13 @@ and the files exist: `artifacts/paper/tables/vae_fewshot_prototype.csv`, `vae_fe
 `vae_fewshot_metrics_vs_k.png`, `vae_fewshot_confusion_matrices.png`, `vae_latent_tsne.png`,
 `vae_latent_interpolation.png`, `vae_reconstructions.png`, `vae_prior_samples.png`.
 
-Expected warnings in the outputs: the missing `COMPLETE` marker of `full-d3-mobilevit_s`, and two
+Expected warnings in the outputs: `1 'val' entries skipped (1 missing)`, `IProgress not found`, and two
 `INTERP_CLIPS[...] is empty -> using the most confident ... validation clip` warnings (the user has not
-chosen the interpolation pair yet; the fallback is the intended behaviour).
+chosen the interpolation pair yet; the fallback is the intended behaviour). On the full data neither
+`no COMPLETE marker` (all four runs are complete on the main computer) nor `not monotonic in k` may
+appear.
 
-## 7. Step 4 — reproducibility (about 10–15 minutes)
+## 7. Step 4 — reproducibility (about 3 minutes with the cached export)
 
 ```powershell
 New-Item -ItemType Directory -Force <work>\run1_tables | Out-Null
@@ -162,14 +189,19 @@ Get-FileHash artifacts\paper\tables\*.csv | Export-Csv <work>\hashes_run2.csv -N
 Compare-Object (Import-Csv <work>\hashes_run1.csv) (Import-Csv <work>\hashes_run2.csv) -Property Hash, Path   # empty
 ```
 
-The second run executes everything in a fresh kernel, skips the eight export passes through their
-manifests, and must produce byte-identical CSVs. The t-SNE and few-shot self-checks are assertions
-inside the notebook (`self-checks passed`, `t-SNE reproducibility check passed`); they must pass again.
+The second run executes everything in a fresh kernel, skips the export pass through its manifest (one
+`[skip]` line; 2.4 min measured on 2026-12-08) and must produce byte-identical CSVs — it did: all four
+files. The t-SNE and few-shot self-checks are assertions inside the notebook (`self-checks passed`,
+`t-SNE reproducibility check passed`); they must pass again.
 
 Finally run `summarize_nb.py` on the notebook: `FAILED` means an `error` output, a broken execution
 count sequence, or an identifier pattern (eight-digit subject ids, `M…` study ids) in some output.
 
 ## 8. Step 5 — section 9, then report
+
+Done on 2026-12-08: the cell `conclusions` is the last cell of the notebook. It follows the six points
+below and adds the limitation that the calibration part is not held-out data. To rewrite it, edit the
+markdown file and run the script again — it replaces the cell and leaves the code outputs untouched.
 
 Write `## 9. Conclusions and limitations` **from the saved tables** — no placeholders, no numbers you
 did not read from `artifacts/paper/tables/*.csv` or the notebook outputs, no identifiers. English, like
@@ -179,7 +211,7 @@ the rest of the notebook. Suggested content:
    order is stable; the k at which each encoder saturates; `k = all` with its bootstrap intervals
    (overlapping intervals mean "not distinguishable", say so).
 2. Rule A versus rule B: where the scaled distance helps and where it hurts; B is defined from k = 2 and
-   can never predict `a3c_lvocc_s` at `k = all` (one training clip, zero scale) — check the per-class
+   can never predict `a3c_lvocc_s` at `k = all` (one calibration clip, zero scale) — check the per-class
    table before judging B.
 3. Per class (`vae_fewshot_per_class.csv`, confusion matrices): the easiest and hardest classes, the
    typical confusions, and whether they are plausible view similarities.
@@ -202,10 +234,11 @@ Append the cell with `insert_conclusions.py` (adds it as the last cell; code out
 uv run --with nbformat python <tools>\insert_conclusions.py notebooks\vae_baseline_fewshot_tsne.ipynb <work>\conclusions.md
 ```
 
-Report to the user: timings of the eight passes and of the analysis, the smoke-test result, the
+Report to the user: timings of the export pass and of the analysis, the smoke-test result, the
 byte-identity result, the headline numbers (k = all and k = 5 for every encoder and rule), anything
-that deviated from this handover, and the open items (the user may fill `INTERP_CLIPS` and re-run; the
-notebook, `pyproject.toml`, `uv.lock` and `artifacts/paper/` are ready to commit).
+that deviated from this handover, and the open items (the user may fill `INTERP_CLIPS` and re-run —
+one execution of about 3 minutes with the cached export; the notebook, `pyproject.toml`, `uv.lock`,
+`artifacts/paper/` and this note are ready to commit).
 
 ## 9. Helper scripts (save them outside the repository)
 
@@ -252,7 +285,7 @@ entries["source"] += [
     "\n",
     "# --- smoke subset ---\n",
     "_rng = np.random.default_rng(123)\n",
-    "train_entries = [train_entries[i] for i in np.sort(_rng.choice(len(train_entries), 150, replace=False))]\n",
+    "calib_entries = [calib_entries[i] for i in np.sort(_rng.choice(len(calib_entries), 150, replace=False))]\n",
     "_a2c = [i for i, e in enumerate(val_entries) if is_labelled(e) and e['view'] == 'a2c']\n",
     "_a4c = [i for i, e in enumerate(val_entries) if is_labelled(e) and e['view'] == 'a4c'][:12]\n",
     "_rest = list(np.sort(_rng.choice(len(val_entries), 170, replace=False)))\n",
@@ -273,12 +306,16 @@ print("wrote", target)
 Cell starts / ends and the streamed stdout of every cell go to the log in real time.
 """
 
+import ctypes
 import sys
 import time
 from pathlib import Path
 
 import nbformat
 from nbclient import NotebookClient
+
+if sys.platform == "win32":  # ES_CONTINUOUS | ES_SYSTEM_REQUIRED: no system sleep while this runs
+    ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001)
 
 nb_path, kernel_cwd, log_path = (Path(arg).resolve() for arg in sys.argv[1:4])
 log = open(log_path, "a", encoding="utf-8")
@@ -392,20 +429,71 @@ sys.exit(0 if ok else 1)
 ## 10. Facts about the notebook you may need when something looks odd
 
 * Cell ids in order: `title, setup, config-md, config, data-md, data, class-sizes, entries, export-md,
-  models, export-helpers, export-train, export-val, export-checks, fewshot-md, fewshot-protocol,
-  fewshot-run, fewshot-all, fewshot-tables, fewshot-figure, confusion-figure, tsne-md, tsne-setup,
-  tsne-fit, tsne-figure, interp-md, interp-pair, interp-figure, learned-md, reconstructions,
-  prior-samples`; `conclusions` is appended at the end.
+  models, export-helpers, export, export-checks, fewshot-md, fewshot-protocol, fewshot-run, fewshot-all,
+  fewshot-tables, fewshot-figure, confusion-figure, tsne-md, tsne-setup, tsne-fit, tsne-figure,
+  interp-md, interp-pair, interp-figure, learned-md, reconstructions, prior-samples, conclusions`.
+* Vocabulary: the labelled clips of the train split are the **calibration part** (`calib_entries`,
+  `X_calib`, `y_calib`, `calib_clips`, `calib_idx_by_class`, `tsne_xy[name]["calibration"]`); the
+  validation part keeps `val_*` and `tsne_xy[name]["val"]`. The columns of `class_sizes` are
+  `calibration` / `validation` (+ `calibration (task)` / `validation (task)`).
 * The t-SNE parameter dict is called `TSNE_FIT` (the plan sketched `TSNE`): the name `TSNE` is the
   imported openTSNE class.
 * openTSNE 1.0.4: `TSNE(...).fit(X)` returns a `TSNEEmbedding`; `transform()` recentres the reference
-  embedding in place, so the notebook copies the training coordinates only after `transform()`.
-* Rule B at `k = all`: `a3c_lvocc_s` has a single training clip, hence zero class scale; its scaled
+  embedding in place, so the notebook copies the calibration coordinates only after `transform()`.
+* Rule B at `k = all`: `a3c_lvocc_s` has a single calibration clip, hence zero class scale; its scaled
   distance is treated as infinite (never predicted) and its two validation clips count as errors for
   rule B. This is documented in the section 5 text.
 * The class-size table is compared with the counts of the task statement; a mismatch is only a warning.
-* Peak GPU memory of one export batch (8 clips = 384 frames of 224²): 2.8 GB (resnet18), 1.5 GB
-  (mobilenetv4_conv_s), 4.9 GB (efficientnet_b0), 6.1 GB (mobilevit_s).
-* One export pass per (encoder, split) is identified by `manifest.json` (run, checkpoint size / mtime /
-  epoch, windows, k, size, clip count, hash of the clip list). Changing `WINDOWS_PER_CLIP`, the clip
-  lists or a checkpoint invalidates the manifests; changing `EXPORT_BATCH_SIZE` does not.
+* Peak GPU memory of one export batch (8 clips = 384 frames of 224²) is the largest of the four
+  encoders, which run one after another on every batch: 6.1 GB (mobilevit_s; 4.9 GB efficientnet_b0,
+  2.8 GB resnet18, 1.5 GB mobilenetv4_conv_s). The result arrays of the whole pass stay in RAM
+  (8 x 266 MB).
+* The export pass is identified by one `embeddings/manifest.json` (`format` 2: per encoder the run,
+  checkpoint size / mtime / epoch; windows, k, size, clip count, hash of the clip list). The cache
+  carries no split names: the first 5 109 clips of every file are the calibration part, and the
+  boundary is applied in memory. Changing `WINDOWS_PER_CLIP`, the clip lists or a checkpoint
+  invalidates the manifest; changing `EXPORT_BATCH_SIZE` does not.
+* The VAE objective is masked L1 + SSIM inside the eroded ultrasound sector (`train.py`): outside the
+  sector the decoders output unconstrained bright content, so reconstructions must not be compared
+  with the inputs pixel by pixel over the whole frame.
+
+## 11. What was done (2026-12-07 / 08, main computer)
+
+Followed `.kilo/plans/1796665957239-vae-fewshot-tsne-calibration-single-export.md`.
+
+1. Notebook changes before any execution: the calibration vocabulary (section 1); the cells
+   `export-train` + `export-val` merged into `export` (two lines); `export-helpers` gained
+   `export_manifest`, `export_all`, `export_index` and `ensure_export` (a notebook-local mirror of
+   `export_embeddings`: float32, cuDNN autotuning off, `INDEX_SCHEMA`, manifest written last and
+   atomically); `export-checks` separates the two parts in memory (`n_calib = 5109`), checks the export
+   order at both ends of the merged file and asserts that the partition follows the split manifests.
+   No protocol constant changed.
+2. Static checks: `ruff check --select E,F,B,I` clean on the notebook (one line-length finding was fixed
+   before the execution), `ruff check src tests` clean, pytest 168 passed.
+3. Smoke test: 386 clips, run 1 4.5 min, run 2 0.6 min with the single `[skip]` line; all expected
+   lines and warnings of section 5.
+4. Full run 1: 109.4 min (export 107.1 min at 0.59–0.62 s per clip, analysis 2 min 8 s), `failed=None`.
+5. Reproducibility: run 2 in a fresh kernel 2.4 min, one `[skip]` line, all four CSVs byte-identical;
+   `summarize_nb.py` printed `SUMMARY OK` (22 code cells, counts 1..22, no identifiers).
+6. Section 9 written from the tables and inserted with `insert_conclusions.py`.
+
+Deviations from the older text of this note:
+
+* Scratch directories: `C:\Users\<user>\AppData\Local\Temp\vae-fewshot-tsne\tools` and `...\work`
+  (`Temp\kilo` is blocked by a permission rule on the main computer). Helper scripts as in section 9,
+  plus `apply_edits.py` (the notebook edit; every replacement asserted) and the scratch analyses
+  `dump_outputs.py`, `figure_descriptors.py`, `recon_masked.py`, `audit_numbers.py`.
+* The executing model could not view images. The smoke figures were judged from image statistics; for
+  section 9 the figures were read numerically: the k = all tables were recomputed from the export cache
+  and matched `vae_fewshot_per_class.csv` exactly, the t-SNE was refitted with the notebook's seeds and
+  reproduced the printed KL divergences, and the reconstructions were measured inside the sector mask
+  with the training's own masked L1 / SSIM. A human glance at the six figures is still recommended.
+* Headline numbers (accuracy, rule A / rule B; macro-F1 in brackets):
+  k = 5 — resnet18 0.506 / 0.329 (0.452 / 0.299), mobilenetv4_conv_s 0.469 / 0.302 (0.425 / 0.270),
+  efficientnet_b0 0.516 / 0.308 (0.469 / 0.286), mobilevit_s 0.520 / 0.356 (0.468 / 0.325);
+  k = all — resnet18 0.705 / 0.694 (0.587 / 0.588), mobilenetv4_conv_s 0.718 / 0.631 (0.600 / 0.549),
+  efficientnet_b0 0.769 / 0.661 (0.644 / 0.578), mobilevit_s 0.713 / 0.677 (0.596 / 0.578).
+
+Open items: `INTERP_CLIPS` is still empty (the fallback pair was used); filling it costs one
+re-execution of about 3 minutes with the cached export and a fresh look at section 9. Nothing is
+committed; the notebook, `artifacts/paper/` and this note are ready to commit on request.
