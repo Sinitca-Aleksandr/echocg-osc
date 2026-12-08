@@ -52,7 +52,7 @@ from echocg_osc import cameo, mimic_echo
 
 train = mimic_echo.build_dataset(data_root, "data/splits/mimic-echoview", split="train", frames_per_clip=3, seed=0)
 clip, label = train[0]        # clip (3, 224, 224) float32 in [0, 1]; label = class index or None
-test = cameo.build_dataset(data_root, "data/cameo/split.csv", split="test", frames_per_clip=3)
+test = cameo.build_dataset(data_root, "configs/cameo/split.csv", split="test", frames_per_clip=3)
 ```
 
 * MIMIC-IV-ECHO takes the LOCAL DATASET as its base: a scan of `files/**/*.dcm` (cached as a
@@ -72,8 +72,15 @@ test = cameo.build_dataset(data_root, "data/cameo/split.csv", split="test", fram
   when the ECHOVIEW confidence is not above `prob_threshold` (default 0.9) or the clip is
   unannotated; such clips stay in the dataset for label-free training. Batch such datasets
   with `collate_fn=collate_cine_batches` (torch's default collate rejects `None` labels).
-* CAMEO reads the committed `split.csv` (subject-level) and `manifest.csv`
-  (`subject,view,dicom_path,frame_count,split`) next to it.
+* CAMEO reads two committed artifacts, `configs/cameo/split.csv` (subject-level)
+  and the `manifest.csv` (`subject,view,dicom_path,frame_count,split`) next to it.
+  `split.csv` is converted from the official `CAMEO_Train_Test_Split.txt`
+  (`load_official_split` / `convert_split_txt`: 80 training / 20 testing subjects) and
+  `manifest.csv` is scanned from the dataset tree (`<subject>/<View>/*.dcm`). Regenerate
+  both after a new download with
+  `cameo.write_cameo_artifacts(data_root, split_txt, "configs/cameo")` (deterministic:
+  an unchanged tree gives byte-identical files; a split subject without a folder or an
+  unreadable DICOM raises, local deviations warn).
 * `with_mask=True` returns `{"image", "mask", "label"}` with the sector mask instead of a tuple;
   `windows_per_clip=m` (val/test) stacks `m` evenly spaced windows of one clip.
 * Pass the chain as a flat list (or one `Compose`): a `Compose` nested inside another counts as
