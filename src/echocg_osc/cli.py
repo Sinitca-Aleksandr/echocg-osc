@@ -1,5 +1,6 @@
-"""Command line interface: split, inspect-masks, train, export-embeddings."""
+"""Command line interface: split, inspect-masks, train, train-gan, gan-pool, export-embeddings."""
 
+import json
 import logging
 from pathlib import Path
 from typing import Annotated
@@ -7,9 +8,11 @@ from typing import Annotated
 import typer
 import yaml
 
+from echocg_osc.cine import freeze_pool
 from echocg_osc.config import (
     Config,
     describe_environment,
+    find_repo_root,
     load_config,
     load_settings,
     merge_overrides,
@@ -17,6 +20,7 @@ from echocg_osc.config import (
 from echocg_osc.export import export_embeddings, load_encoder
 from echocg_osc.inspect import inspect_masks
 from echocg_osc.mimic_echo import MimicEchoDataset, build_dataset
+from echocg_osc.seeds import derive_seed
 from echocg_osc.splits import (
     assert_manifest_disjoint,
     build_split_manifests,
@@ -25,6 +29,7 @@ from echocg_osc.splits import (
     role_counts,
 )
 from echocg_osc.train import Trainer
+from echocg_osc.train_gan import GanTrainer, default_run_name
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
 LOGGER = logging.getLogger("echocg_osc")
@@ -231,6 +236,68 @@ def export_embeddings_cmd(
         f"{result.n_windows} windows x {result.k} frames x {result.latent_dim} dims "
         f"-> {result.mu_path}"
     )
+
+
+@app.command("train-gan")
+def train_gan_cmd(
+    name: Annotated[
+        str,
+        typer.Option("--name", help="Run name; defaults to gan-full-<tag>-lam<lambda_cycle>."),
+    ] = "",
+    config: ConfigOption = None,
+    backbone: Annotated[str | None, typer.Option()] = None,
+    seed: Annotated[int | None, typer.Option(min=0)] = None,
+    device: DeviceOption = "cuda",
+    resume: Annotated[
+        bool, typer.Option("--resume", help="Continue an interrupted run from checkpoints/last.pt.")
+    ] = False,
+    set: Annotated[
+        list[str] | None, typer.Option("--set", help="Extra override key=value (repeatable).")
+    ] = None,
+    verbose: VerboseOption = False,
+) -> None:
+    """Train the encoder inside the progressive GAN with the cardiac-cycle constraint."""
+    _configure_logging(verbose)
+    base = config if config is not None else find_repo_root() / "configs" / "gan.yaml"
+    overrides = {k: v for k, v in (("backbone", backbone), ("seed", seed)) if v is not None}
+    cfg = load_config(base, merge_overrides(overrides, parse_set(set or [])))
+    run_name = name or default_run_name(cfg)
+    root = load_settings().require("dataset_mimic_iv_echo_path")
+    summary = GanTrainer(cfg, run_name, data_root=root, device=device, resume=resume).fit()
+    typer.echo(summary)
+
+
+@app.command("gan-pool")
+def gan_pool_cmd(
+    config: ConfigOption = None,
+    set: Annotated[
+        list[str] | None, typer.Option("--set", help="Extra override key=value (repeatable).")
+    ] = None,
+    verbose: VerboseOption = False,
+) -> None:
+    """Stage 0 of the GAN cycle task: rescan the DICOM index, audit the cine timing, freeze
+    the pool.
+
+    ``--set refresh_index=true`` rebuilds the DICOM index (a full SHA-256 pass); without it the
+    cached index is used.
+    """
+    _configure_logging(verbose)
+    base = config if config is not None else find_repo_root() / "configs" / "gan.yaml"
+    cfg = load_config(base, parse_set(set or []))
+    root = load_settings().require("dataset_mimic_iv_echo_path")
+    summary = freeze_pool(
+        root,
+        cfg.split_dir,
+        prob_threshold=cfg.prob_threshold,
+        label_space=cfg.label_space,
+        default_heart_rate=cfg.gan.default_heart_rate,
+        default_fps=cfg.gan.default_fps,
+        refresh_index=cfg.refresh_index,
+        timing_workers=cfg.gan.timing_workers,
+        max_val_clips=cfg.max_val_clips,
+        limit_seed=derive_seed(cfg.seed, "limit-val"),
+    )
+    typer.echo(json.dumps(summary, indent=2))
 
 
 if __name__ == "__main__":

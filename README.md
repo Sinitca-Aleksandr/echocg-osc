@@ -4,6 +4,8 @@ Code for the article on reliability-aware open-set echocardiographic view classi
 Block 1 implements training regime (a): a variational autoencoder (ImageNet backbone + latent
 head, shared convolutional decoder) over the locally available MIMIC-IV-ECHO clips, trained
 semi-unsupervised with a supervised clustering loss on the trusted ECHOVIEW labels.
+The same frame encoder is also trained inside a progressive GAN with a cardiac-cycle
+constraint (`echocg train-gan`, configured by `configs/gan.yaml`).
 
 ## Installation
 
@@ -32,12 +34,25 @@ uv run echocg split                                   # patient-level 80/20 mani
 uv run echocg inspect-masks --split val --n 50        # PNG overlays for visual QA of the sector masks
 uv run echocg train --backbone resnet18 --decoder D2 --beta 0.001 --name r18-D2-b1e-3
 uv run echocg export-embeddings runs/r18-D2-b1e-3 --split val
-.\scripts\run_grid.ps1 -Stage All                     # beta sweep -> decoder -> backbone (artifacts/paper/*)
+.\scripts\run_grid.ps1 -Stage All                     # beta / decoder / backbone grid (artifacts/paper/*)
+
+uv run echocg gan-pool --set refresh_index=true      # GAN stage 0: DICOM index, cine timing, frozen pool
+uv run echocg train-gan --set gan.lambda_cycle=1     # GAN: the frame encoder inside a progressive GAN
+.\scripts\run_gan.ps1 -Stage Fast                    # Fast / Pilot / Full profiles of the GAN task
 ```
 
 `configs/base.yaml` holds every hyperparameter; CLI flags and `--set key=value` override it.
 Each run directory contains `config.yaml`, `metrics.jsonl`, `cache_hash.jsonl`,
 `checkpoints/{best,last}.pt`, `recon/`, `env.txt` and `train.log`.
+
+A GAN run (`echocg train-gan`, base file `configs/gan.yaml`) contains `config.yaml`,
+`env.txt` (pool sizes and digests, cycle counters), `train.log`, `metrics.jsonl` (every
+`gan.val_every` steps and at every segment end, with the few-shot accuracy at segment ends),
+`cache_hash.jsonl`, `checkpoints/{last,final}.pt`, `checkpoints/seg<NN>-<r>-<fade|stab>.pt`
+(one per schedule segment), `samples/` (generated and reconstructed frames per segment) and
+`COMPLETE`; there is no `best.pt`. `--resume` continues an interrupted run from `last.pt`.
+Every training run checks its clips against the frozen pool `gan-pool.{train,val}.txt` written
+by `echocg gan-pool` and stops when a frozen list does not match.
 
 ## Datasets (MONAI)
 
@@ -85,6 +100,15 @@ test = cameo.build_dataset(data_root, "configs/cameo/split.csv", split="test", f
   `windows_per_clip=m` (val/test) stacks `m` evenly spaced windows of one clip.
 * Pass the chain as a flat list (or one `Compose`): a `Compose` nested inside another counts as
   random for MONAI and would disable caching.
+* **Cardiac-cycle chain** (`echocg train-gan`). Every clip feeds nine frames of one cardiac
+  cycle instead of K consecutive frames: eight at phase steps `i0 + round(j*tau/8)` and the
+  closing frame `i0 + round(tau)`, with `tau = 60 fps / heart rate` in frames. The timing comes
+  from the headers (`FrameTime`, else `CineRate`, else `gan.default_fps`; `HeartRate` inside
+  20-250 bpm, else `gan.default_heart_rate`) in a table next to the DICOM index
+  (`data/splits/index/cine-timing-<digest>.parquet`, one header read per file, cached by the
+  index's file list); clips that hold no cycle are dropped. The cache still holds the whole uint8
+  clip and the cycle is drawn per access (`gan.sampling=chain`) or gathered in the collate from
+  the cached clip (`buffer`).
 
 ## Notes
 

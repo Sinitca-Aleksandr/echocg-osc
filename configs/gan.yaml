@@ -1,0 +1,50 @@
+# Base configuration of `echocg train-gan`: the progressive GAN with the cardiac-cycle
+# constraint. Overridden per profile by `--set key=value` (the `gan` section by
+# `gan.<field>=value`); `scripts/run_gan.ps1` carries the profiles of the task.
+backbone: mobilenetv4_conv_s
+pretrained: true
+spatial_size: [224, 224]
+k: 3
+label_space: echoview
+prob_threshold: 0.9
+seed: 0
+split_seed: 0
+val_fraction: 0.2
+eval_windows_per_clip: 16
+max_train_clips: null
+max_val_clips: 256
+latent_dim: 128
+lr: 1.0e-4
+weight_decay: 1.0e-4
+grad_clip: 1.0
+amp: true
+amp_dtype: bfloat16
+num_workers: 0
+cache_rate: 1.0
+cache_num: 10240
+replace_rate: 0.025
+num_init_workers: 16
+num_replace_workers: 16
+output_root: runs
+sector:
+  threshold: 0.02
+  closing_radius: 5
+paths:
+  splits: data/splits
+gan:
+  resolutions: [14, 28, 56, 112, 224]
+  widths: [256, 128, 64, 32, 16]
+  batch_clips: 16
+  steps_fade: 4000
+  steps_stab: 7000
+  lambda_cycle: 1.0
+  enc_gen_rounds: 2
+  lr_generator: 2.0e-4
+  lr_discriminator: 2.0e-4
+  adam_betas: [0.5, 0.999]
+  val_every: 500
+  default_heart_rate: 65.0
+  default_fps: 30.0
+  timing_workers: 16
+  sampling: chain
+  val_fewshot: true

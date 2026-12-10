@@ -68,27 +68,36 @@ class RunPaths:
     root: Path
 
     @classmethod
-    def create(cls, cfg: Config, name: str) -> Self:
+    def create(
+        cls,
+        cfg: Config,
+        name: str,
+        *,
+        dirs: Sequence[str] = ("checkpoints", "recon"),
+        resume: bool = False,
+    ) -> Self:
         """Create the run directory; refuse completed runs, wipe leftovers of interrupted ones.
 
         Starting fresh into a directory that holds a *completed* run (a ``COMPLETE`` marker)
         is refused: pick a new name or delete the directory. Leftovers of an *interrupted*
-        attempt (per-epoch logs, checkpoints, reconstructions) are removed first, so the
-        rerun cannot mix artifacts of the two attempts or report stale results as current.
+        attempt (per-epoch logs, checkpoints, the directories of *dirs*) are removed first,
+        so the rerun cannot mix artifacts of the two attempts or report stale results as
+        current. With ``resume=True`` nothing is deleted: the run continues from
+        ``checkpoints/last.pt``.
         """
         root = cfg.output_root / name
         if (root / "COMPLETE").is_file():
             raise ValueError(
                 f"{root} already holds a completed run; pick a new name or delete the directory"
             )
-        if root.exists():
+        if root.exists() and not resume:
             (root / "metrics.jsonl").unlink(missing_ok=True)
             (root / "cache_hash.jsonl").unlink(missing_ok=True)
             (root / "final_eval.json").unlink(missing_ok=True)
-            shutil.rmtree(root / "recon", ignore_errors=True)
-            shutil.rmtree(root / "checkpoints", ignore_errors=True)
-        (root / "checkpoints").mkdir(parents=True, exist_ok=True)
-        (root / "recon").mkdir(parents=True, exist_ok=True)
+            for directory in dirs:
+                shutil.rmtree(root / directory, ignore_errors=True)
+        for directory in dirs:
+            (root / directory).mkdir(parents=True, exist_ok=True)
         return cls(root)
 
     @property
@@ -129,12 +138,43 @@ class RunPaths:
         return self.root / "recon"
 
     @property
+    def samples(self) -> Path:
+        """Sample grids of the GAN runs (``samples/``)."""
+        return self.root / "samples"
+
+    @property
+    def final(self) -> Path:
+        return self.checkpoints / "final.pt"
+
+    @property
     def env(self) -> Path:
         return self.root / "env.txt"
 
     @property
     def log(self) -> Path:
         return self.root / "train.log"
+
+
+def configure_logging(logger: logging.Logger, log_path: Path | str) -> list[logging.Handler]:
+    """Log *logger* to *log_path* and to stdout; returns the handlers to release afterwards."""
+    logger.setLevel(logging.INFO)
+    logger.propagate = False
+    for handler in list(logger.handlers):
+        logger.removeHandler(handler)
+    fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S")
+    file_handler = logging.FileHandler(log_path, encoding="utf-8")
+    console = logging.StreamHandler(sys.stdout)
+    for handler in (file_handler, console):
+        handler.setFormatter(fmt)
+        logger.addHandler(handler)
+    return [file_handler, console]
+
+
+def release_handlers(logger: logging.Logger, handlers: list[logging.Handler]) -> None:
+    """Detach and close handlers obtained from :func:`configure_logging` (frees the log file)."""
+    for handler in handlers:
+        logger.removeHandler(handler)
+        handler.close()
 
 
 def resolve_device(name: str | None = None) -> torch.device:
@@ -291,6 +331,19 @@ def plot_reconstructions(
     plt.close(fig)
 
 
+def save_payload(path: Path | str, payload: dict[str, Any]) -> None:
+    """Write a checkpoint atomically: ``<name>.tmp`` next to *path*, then ``os.replace``.
+
+    A reader never sees a half-written file, and an interrupted write leaves the previous
+    checkpoint in place (only the ``.tmp`` file is stale).
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".tmp")
+    torch.save(payload, tmp)
+    os.replace(tmp, path)
+
+
 def save_checkpoint(
     path: Path, model: VAE, cfg: Config, epoch: int, val_metrics: dict[str, Any]
 ) -> None:
@@ -307,9 +360,7 @@ def save_checkpoint(
         "git_commit": git_commit(),
         "config": cfg.model_dump(mode="json"),
     }
-    tmp = path.with_suffix(".tmp")
-    torch.save(payload, tmp)
-    os.replace(tmp, path)
+    save_payload(path, payload)
 
 
 def load_checkpoint(path: Path | str, map_location="cpu") -> dict[str, Any]:
@@ -369,23 +420,10 @@ class Trainer:
 
     # ----- setup ---------------------------------------------------------------------------
     def _configure_logging(self) -> None:
-        logger = self.logger
-        logger.setLevel(logging.INFO)
-        logger.propagate = False
-        for h in list(logger.handlers):
-            logger.removeHandler(h)
-        fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%H:%M:%S")
-        file_handler = logging.FileHandler(self.paths.log, encoding="utf-8")
-        console = logging.StreamHandler(sys.stdout)
-        for h in (file_handler, console):
-            h.setFormatter(fmt)
-            logger.addHandler(h)
-        self._handlers = [file_handler, console]
+        self._handlers = configure_logging(self.logger, self.paths.log)
 
     def close(self) -> None:
-        for h in self._handlers:
-            self.logger.removeHandler(h)
-            h.close()
+        release_handlers(self.logger, self._handlers)
         self._handlers = []
 
     def _build_train_dataset(self):

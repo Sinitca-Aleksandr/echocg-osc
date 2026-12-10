@@ -1,0 +1,604 @@
+import copy
+import json
+import sys
+from pathlib import Path
+
+import numpy as np
+import pytest
+import torch
+from monai.data import SmartCacheDataset
+
+from echocg_osc import cine
+from echocg_osc import gan as G
+from echocg_osc import train as T
+from echocg_osc import train_gan as Q
+from echocg_osc import transforms as X
+from echocg_osc.export import load_encoder, load_run_config
+from echocg_osc.mimic_echo import MimicEchoDataset, build_cycle_dataset
+from tests.conftest import make_gan_config
+
+SEGMENT_FILES = [
+    "seg01-8-stab.pt",
+    "seg02-16-fade.pt",
+    "seg03-16-stab.pt",
+    "seg04-32-fade.pt",
+    "seg05-32-stab.pt",
+]
+TERMS = (
+    "l_d",
+    "l_g",
+    "l_e",
+    "l_rec",
+    "cycle",
+    "cycle_plane",
+    "cycle_radius",
+    "cycle_angle",
+    "cycle_close",
+    "grad_e",
+    "grad_g",
+    "grad_d",
+    "d_acc_real",
+    "d_acc_fake",
+)
+
+
+class Stopped(Exception):
+    """Raised by the tests to interrupt a run from inside ``train_step``."""
+
+
+TRAINER_ONLY = ("resume", "train_dataset", "val_dataset", "fewshot_support", "fewshot_queries")
+
+
+@pytest.fixture
+def gan_factory(cycle_corpus, cycle_split_dir, tiny_backbone):
+    """CPU trainers over the cycle corpus with the tiny backbone.
+
+    Overrides name config fields, except the trainer arguments ``resume``, ``train_dataset``,
+    ``val_dataset``, ``fewshot_support`` and ``fewshot_queries``.
+    """
+
+    def _make(tmp_path, name="gan-test", **overrides):
+        cfg = make_gan_config(
+            tmp_path,
+            cycle_split_dir.parent,
+            **{k: v for k, v in overrides.items() if k not in TRAINER_ONLY},
+        )
+        return Q.GanTrainer(
+            cfg,
+            name,
+            data_root=cycle_corpus["mimic_root"],
+            device="cpu",
+            **{k: v for k, v in overrides.items() if k in TRAINER_ONLY},
+        )
+
+    return _make
+
+
+def _lines(path):
+    return [
+        json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()
+    ]
+
+
+def _log(trainer) -> str:
+    return trainer.paths.log.read_text(encoding="utf-8")
+
+
+# ----- a whole run -----------------------------------------------------------------------------
+def test_fit_runs_the_schedule_and_writes_the_run_directory(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-smoke")
+    summary = trainer.fit()
+    root = trainer.paths.root
+    assert summary["run"] == "gan-smoke" and summary["steps"] == 13 and summary["resolution"] == 32
+    assert summary["final_val_fewshot_acc"] is None  # gan.val_fewshot is off
+    for name in (
+        "config.yaml",
+        "env.txt",
+        "train.log",
+        "metrics.jsonl",
+        "cache_hash.jsonl",
+        "checkpoints/last.pt",
+        "checkpoints/final.pt",
+        "COMPLETE",
+    ):
+        assert (root / name).is_file(), name
+    assert sorted(p.name for p in (root / "checkpoints").glob("seg*.pt")) == SEGMENT_FILES
+    assert sorted(p.name for p in (root / "samples").glob("*.png")) == [
+        f[:-3] + ".png" for f in SEGMENT_FILES
+    ]
+    assert not (root / "checkpoints/best.pt").exists() and not (root / "recon").exists()
+    assert not list((root / "checkpoints").glob("*.tmp"))
+    complete = json.loads((root / "COMPLETE").read_text(encoding="utf-8"))
+    assert complete == {
+        "run": "gan-smoke",
+        "backbone": "tiny",
+        "lambda_cycle": 1.0,
+        "sampling": "chain",
+        "steps": 13,
+        "resolution": 32,
+        "git_commit": T.git_commit(),
+        "final_val_fewshot_acc": None,
+    }
+
+
+def test_metrics_follow_val_every_and_segment_ends(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-records")
+    trainer.fit()
+    records = _lines(trainer.paths.metrics)
+    # monitoring at every 4th step and at every segment end: 3, 4, 5, 8, 10, 12, 13
+    assert [r["step"] for r in records] == [3, 4, 5, 8, 10, 12, 13]
+    assert [r["segment_end"] for r in records] == [True, False, True, True, True, False, True]
+    assert [r["segment_index"] for r in records] == [1, 2, 2, 3, 4, 5, 5]
+    assert [r["resolution"] for r in records] == [8, 16, 16, 16, 32, 32, 32]
+    assert [r["level"] for r in records] == [0, 1, 1, 1, 2, 2, 2]
+    assert [r["segment"] for r in records] == [
+        "stab",
+        "fade",
+        "fade",
+        "stab",
+        "fade",
+        "stab",
+        "stab",
+    ]
+    assert [r["alpha"] for r in records] == [1.0, 0.0, 0.5, 1.0, 0.5, 1.0, 1.0]
+    first = records[0]
+    for key in (
+        "train_l_d",
+        "train_l_g",
+        "train_l_e",
+        "train_l_rec",
+        "train_cycle",
+        "train_cycle_plane",
+        "train_cycle_radius",
+        "train_cycle_angle",
+        "train_cycle_close",
+        "train_grad_e",
+        "train_grad_g",
+        "train_grad_d",
+        "train_d_acc_real",
+        "train_d_acc_fake",
+        "train_data_wait_frac",
+        "train_step_s",
+        "val_rec",
+        "val_cycle_relative_radius",
+        "val_cycle_flatness",
+        "val_cycle_radius_spread",
+        "val_cycle_angle_error_deg",
+        "val_cycle_closure",
+    ):
+        assert isinstance(first[key], float), key
+    assert 0.0 <= first["train_d_acc_real"] <= 1.0 and first["val_rec"] >= 0.0
+    assert 0.0 <= first["train_data_wait_frac"] <= 1.0 and first["train_step_s"] > 0.0
+    assert first["cache"]["n_items"] == 6 and "val_fewshot_acc" not in first  # few-shot is off
+    # the train means cover the steps since the previous record
+    between = records[1]
+    assert between["step"] == 4 and records[2]["step"] == 5
+    cache = _lines(trainer.paths.cache_hash)
+    assert len(cache) >= 5 and cache[0]["n_items"] == 6 and cache[0]["n_new"] is None
+    assert all(record["hash"] for record in cache)
+
+
+def test_checkpoints_load_as_encoder_and_config(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-ckpt")
+    trainer.fit()
+    encoder, payload = load_encoder(trainer.paths.root, "final.pt")
+    assert payload["step"] == 13 and payload["resolution"] == 32 and payload["level"] == 2
+    assert payload["segment"] == 5 and payload["phase"] == "stab" and payload["alpha"] == 1.0
+    assert payload["backbone"] == "tiny" and payload["seed"] == 0
+    assert "generator" in payload and "discriminator" in payload and "training" not in payload
+    assert load_run_config(trainer.paths.root, "final.pt") == trainer.cfg
+    assert encoder.latent_dim == trainer.cfg.latent_dim and encoder.in_features > 0
+    last = T.load_checkpoint(trainer.paths.last)
+    assert last["step"] == 13 and set(last["training"]) == {"opt_e", "opt_g", "opt_d", "rng"}
+    segment = T.load_checkpoint(trainer.paths.checkpoints / "seg02-16-fade.pt")
+    assert segment["step"] == 5 and segment["segment"] == 2 and segment["phase"] == "fade"
+    assert segment["resolution"] == 16 and segment["level"] == 1 and "training" not in segment
+
+
+def test_env_and_log_report_the_data(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-env")
+    trainer.fit()
+    env = json.loads(trainer.paths.env.read_text(encoding="utf-8"))
+    assert env["git_commit"] == T.git_commit() and env["device"] == "cpu"
+    assert (
+        env["pool_frozen"] is False and env["pool_train_clips"] == 7 and env["pool_val_clips"] == 3
+    )
+    assert len(env["pool_train_sha256"]) == 64 and len(env["pool_val_sha256"]) == 64
+    assert env["cycle"]["train"]["n_kept"] == 7 and env["cycle"]["val"]["n_single_frame"] == 1
+    assert env["fewshot_clips"] == {"support": 6, "queries": 3}
+    assert isinstance(env["mask_source_train"], str)
+    log = _log(trainer)
+    # the composition lines of the VAE trainer, then the cycle filter
+    assert "train: 8 clips (6 annotated, 2 label-free; 0 skipped: DICOM missing)" in log
+    assert "val: 4 clips (3 annotated, 1 label-free; 0 skipped: DICOM missing)" in log
+    assert "train cycle filter: 7 of 8 clips hold one cycle" in log
+    assert "no frozen train pool" in log and "segment 5/5 closed: seg05-32-stab.pt" in log
+    assert "run complete: 13 steps" in log
+
+
+def test_summarize_metrics_averages_per_segment(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-summary")
+    trainer.fit()
+    table = Q.summarize_metrics(trainer.paths.root).set_index("segment_index")
+    assert table.index.tolist() == [1, 2, 3, 4, 5]
+    assert table["steps"].tolist() == [3, 2, 3, 2, 3] and table["end_step"].tolist() == [
+        3,
+        5,
+        8,
+        10,
+        13,
+    ]
+    assert table["resolution"].tolist() == [8, 16, 16, 32, 32]
+    assert table["segment"].tolist() == ["stab", "fade", "stab", "fade", "stab"]
+    assert table["records"].tolist() == [1, 2, 1, 1, 2]
+    assert (table["train_step_s"] > 0).all() and table["train_data_wait_frac"].between(
+        0.0, 1.0
+    ).all()
+    assert (table["val_rec"] > 0).all() and np.isnan(table["val_fewshot_acc"]).all()
+    records = _lines(trainer.paths.metrics)
+    second = [r for r in records if r["segment_index"] == 2]
+    assert table.loc[2, "train_l_rec"] == pytest.approx(np.mean([r["train_l_rec"] for r in second]))
+
+
+def test_buffer_path_runs_the_same_schedule(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-buffer", **{"gan.sampling": "buffer"})
+    assert trainer.train_dataset is None  # nothing is built before setup
+    summary = trainer.fit()
+    assert summary["steps"] == 13
+    assert isinstance(trainer.train_dataset, SmartCacheDataset)
+    assert trainer.train_loader.collate_fn is X.collate_cycle_clips
+    assert json.loads((trainer.paths.complete).read_text(encoding="utf-8"))["sampling"] == "buffer"
+    assert load_run_config(trainer.paths.root, "final.pt").gan.sampling == "buffer"
+    assert sorted(p.name for p in (trainer.paths.checkpoints).glob("seg*.pt")) == SEGMENT_FILES
+
+
+def test_fewshot_runs_at_segment_ends(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-fewshot", **{"gan.val_fewshot": True})
+    summary = trainer.fit()
+    records = _lines(trainer.paths.metrics)
+    with_fewshot = [r for r in records if "val_fewshot_acc" in r]
+    assert [r["step"] for r in with_fewshot] == [3, 5, 8, 10, 13]  # one evaluation per segment end
+    for record in with_fewshot:
+        assert 0.0 <= record["val_fewshot_acc"] <= 1.0
+        assert record["val_fewshot_n_classes"] == 3 and record["val_fewshot_n_queries"] == 3
+    assert all("val_fewshot_acc" not in r for r in records if not r["segment_end"])
+    assert summary["final_val_fewshot_acc"] == with_fewshot[-1]["val_fewshot_acc"]
+    complete = json.loads((trainer.paths.complete).read_text(encoding="utf-8"))
+    assert complete["final_val_fewshot_acc"] == summary["final_val_fewshot_acc"]
+    assert "few-shot: accuracy" in _log(trainer)
+
+
+# ----- reproducibility and invariants ----------------------------------------------------------
+def _trace(gan_factory, tmp_path, seed):
+    """Per-step losses of the first 50 steps of a longer schedule."""
+    trainer = gan_factory(
+        tmp_path, f"trace-{seed}", seed=seed, **{"gan.steps_fade": 10, "gan.steps_stab": 20}
+    )
+    trainer.trace_steps = True
+    step = trainer.train_step
+
+    def stop(batch, level, alpha, fetch_s=0.0):
+        if trainer.step == 50:
+            raise Stopped
+        return step(batch, level, alpha, fetch_s)
+
+    trainer.train_step = stop
+    with pytest.raises(Stopped):
+        trainer.fit()
+    return trainer.step_log
+
+
+def test_same_seed_gives_the_same_losses(gan_factory, tmp_path):
+    first, again, other = (
+        _trace(gan_factory, tmp_path, 0),
+        _trace(gan_factory, tmp_path, 0),
+        _trace(gan_factory, tmp_path, 1),
+    )
+    assert len(first) == len(again) == len(other) == 50
+    for a, b in zip(first, again, strict=True):
+        assert {k: a[k] for k in TERMS} == {k: b[k] for k in TERMS}
+    assert any(a[k] != c[k] for a, c in zip(first, other, strict=True) for k in TERMS)
+
+
+def test_losses_do_not_depend_on_labels(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-labels")
+    trainer.setup()
+    batch = next(iter(trainer.train_loader))
+    models = (trainer.encoder, trainer.generator, trainer.discriminator)
+    opts = (trainer.opt_e, trainer.opt_g, trainer.opt_d)
+    state = copy.deepcopy([m.state_dict() for m in models] + [o.state_dict() for o in opts])
+    rng = copy.deepcopy(trainer._rng_snapshot())
+
+    def run(labels):
+        for module, saved in zip((*models, *opts), state, strict=True):
+            module.load_state_dict(saved)
+        trainer._rng_restore(rng)
+        out = trainer.train_step({**batch, "label": labels}, 0, 1.0)
+        return {k: float(v) for k, v in out.items() if k not in ("step_s", "data_s")}
+
+    assert run(torch.tensor([0, 1])) == run([None, None])  # the same step from the same state
+
+
+def test_inactive_parameters_are_untouched_and_logvar_stays_put(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-params")
+    trainer.setup()
+    generator, discriminator, encoder = trainer.generator, trainer.discriminator, trainer.encoder
+    generator.set_level(0)
+    discriminator.set_level(0)
+    above = [
+        *generator.blocks,
+        *generator.to_rgb[1:],
+        *discriminator.blocks,
+        *discriminator.from_rgb[1:],
+    ]
+    frozen = [p for module in above for p in module.parameters()]
+    before = [p.detach().clone() for p in frozen]
+    logvar_before = {k: v.detach().clone() for k, v in encoder.head.logvar.state_dict().items()}
+    batch = next(iter(trainer.train_loader))
+    for _ in range(3):
+        trainer.train_step(batch, 0, 1.0)
+    assert all(p.grad is None for p in frozen)
+    assert all(torch.equal(p, saved) for p, saved in zip(frozen, before, strict=True))
+    assert all(p.grad is None for p in encoder.head.logvar.parameters())  # never used
+    assert all(
+        torch.equal(value, logvar_before[key])
+        for key, value in encoder.head.logvar.state_dict().items()
+    )
+    # AdamW would decay a zero gradient: set_to_none keeps an unused parameter untouched
+    parameter = torch.nn.Parameter(torch.ones(3))
+    optimizer = torch.optim.AdamW([parameter], lr=0.1, weight_decay=0.1)
+    optimizer.zero_grad(set_to_none=True)
+    optimizer.step()
+    assert torch.equal(parameter.detach(), torch.ones(3))
+    parameter.grad = torch.zeros(3)
+    optimizer.zero_grad(set_to_none=True)
+    optimizer.step()
+    assert torch.equal(parameter.detach(), torch.ones(3))
+    parameter.grad = torch.zeros(3)
+    optimizer.step()
+    assert not torch.equal(parameter.detach(), torch.ones(3))  # a zero gradient is decayed
+
+
+def test_given_datasets_are_used(gan_factory, tmp_path):
+    first = gan_factory(tmp_path, "gan-one")
+    first.setup()
+    second = gan_factory(
+        tmp_path, "gan-two", train_dataset=first.train_dataset, val_dataset=first.val_dataset
+    )
+    second.setup()
+    assert second.train_dataset is first.train_dataset and second.val_dataset is first.val_dataset
+
+
+# ----- resume ----------------------------------------------------------------------------------
+def test_resume_continues_from_the_last_record(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-resume")
+    step = trainer.train_step
+
+    def crash(batch, level, alpha, fetch_s=0.0):
+        if trainer.step == 6:  # inside segment 3, after the record of step 5
+            raise KeyboardInterrupt
+        return step(batch, level, alpha, fetch_s)
+
+    trainer.train_step = crash
+    with pytest.raises(KeyboardInterrupt):
+        trainer.fit()
+    root = trainer.paths.root
+    assert not (root / "COMPLETE").exists()
+    assert T.load_checkpoint(root / "checkpoints/last.pt")["step"] == 5
+    assert [r["step"] for r in _lines(root / "metrics.jsonl")] == [3, 4, 5]
+    assert (root / "checkpoints/seg02-16-fade.pt").is_file() and not (
+        root / "checkpoints/seg03-16-stab.pt"
+    ).exists()
+    again = gan_factory(tmp_path, "gan-resume", resume=True)
+    summary = again.fit()
+    assert summary["steps"] == 13 and (root / "COMPLETE").is_file()
+    assert [r["step"] for r in _lines(root / "metrics.jsonl")] == [3, 4, 5, 8, 10, 12, 13]
+    assert sorted(p.name for p in (root / "checkpoints").glob("seg*.pt")) == SEGMENT_FILES
+    assert "resumed after step 5 (segment 2, fade)" in _log(again)
+    with pytest.raises(ValueError, match="completed run"):
+        gan_factory(tmp_path, "gan-resume", resume=True)
+
+
+def test_resume_closes_a_segment_interrupted_before_its_checkpoint(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-resume-segment")
+    calls = []
+
+    def crash(segment):
+        calls.append(segment.index)
+        raise Stopped
+
+    trainer._finish_segment = crash  # last.pt of step 3 is written, the segment files are not
+    with pytest.raises(Stopped):
+        trainer.fit()
+    root = trainer.paths.root
+    assert calls == [0] and T.load_checkpoint(root / "checkpoints/last.pt")["step"] == 3
+    assert not list((root / "checkpoints").glob("seg*.pt")) and not list(
+        (root / "samples").glob("*.png")
+    )
+    again = gan_factory(tmp_path, "gan-resume-segment", resume=True)
+    assert again.fit()["steps"] == 13
+    assert sorted(p.name for p in (root / "checkpoints").glob("seg*.pt")) == SEGMENT_FILES
+    assert [r["step"] for r in _lines(root / "metrics.jsonl")] == [3, 4, 5, 8, 10, 12, 13]
+
+
+def test_resume_needs_a_checkpoint_with_training_state(gan_factory, tmp_path):
+    with pytest.raises(ValueError, match="nothing to resume from"):
+        gan_factory(tmp_path, "gan-empty", resume=True).fit()
+    trainer = gan_factory(tmp_path, "gan-no-training")
+    trainer.setup()
+    # a checkpoint without the training state cannot be resumed
+    trainer.paths.last.write_bytes(b"")
+    trainer.paths.last.unlink()
+    save = Q.save_gan_checkpoint
+    save(
+        trainer.paths.last,
+        trainer.encoder,
+        trainer.generator,
+        trainer.discriminator,
+        trainer.cfg,
+        step=1,
+        level=0,
+        alpha=1.0,
+    )
+    with pytest.raises(ValueError, match="training state"):
+        gan_factory(tmp_path, "gan-no-training", resume=True).fit()
+
+
+# ----- pool, guards, small pieces --------------------------------------------------------------
+def test_frozen_pool_is_checked(gan_factory, tmp_path):
+    first = gan_factory(tmp_path, "gan-pool")
+    first.setup()
+    env = json.loads(first.paths.env.read_text(encoding="utf-8"))
+    assert env["pool_frozen"] is False and "no frozen train pool" in _log(first)
+    split_dir = first.split_dir
+    train_pool, val_pool = split_dir / "gan-pool.train.txt", split_dir / "gan-pool.val.txt"
+    try:  # the split directory is shared by the session: leave no pool list behind
+        cine.write_pool(train_pool, cine.pool_relpaths(first.train_set))
+        cine.write_pool(val_pool, cine.pool_relpaths(first.val_full_set))
+        second = gan_factory(tmp_path, "gan-pool")
+        second.setup()
+        env = json.loads(second.paths.env.read_text(encoding="utf-8"))
+        assert env["pool_frozen"] is True and "train pool matches" in _log(second)
+        assert env["pool_train_clips"] == 7 and env["pool_val_clips"] == 3
+        train_pool.write_text("files/p10/another.dcm\n", encoding="utf-8")
+        third = gan_factory(tmp_path, "gan-pool")
+        with pytest.raises(RuntimeError, match="frozen pool"):
+            third.setup()
+    finally:
+        train_pool.unlink(missing_ok=True)
+        val_pool.unlink(missing_ok=True)
+
+
+def test_loader_workers_are_rejected_on_windows(make_gan_cfg):
+    if sys.platform != "win32":
+        pytest.skip("Windows-specific guard")
+    cfg = make_gan_cfg(num_workers=1)  # the chain path: the buffer path has its own guard
+    with pytest.raises(ValueError, match="Windows"):
+        Q.GanTrainer(cfg, "gan-workers", data_root=Path("unused"), device="cpu")
+
+
+def test_buffer_path_rejects_loader_workers(make_gan_cfg):
+    cfg = make_gan_cfg(num_workers=1, **{"gan.sampling": "buffer"})
+    with pytest.raises(ValueError, match="num_workers must be 0 with gan.sampling"):
+        Q.GanTrainer(cfg, "gan-workers", data_root=Path("unused"), device="cpu")
+
+
+def test_fewshot_accuracy_matches_a_brute_force():
+    rng = np.random.default_rng(0)
+    x_support, y_support = rng.normal(size=(5, 3)), np.array([0, 0, 1, 2, 2])
+    x_query, y_query = rng.normal(size=(5, 3)), np.array([0, 1, 1, 2, 3])
+    acc, n_classes, n_queries = Q.fewshot_accuracy(x_support, y_support, x_query, y_query)
+    assert n_classes == 3 and n_queries == 4  # class 3 has no support clip
+    centres = np.stack([x_support[y_support == c].mean(axis=0) for c in (0, 1, 2)])
+    brute = [
+        np.argmin(((x_query[i] - centres) ** 2).sum(axis=1)) == y_query[i] for i in (0, 1, 2, 3)
+    ]
+    assert acc == pytest.approx(np.mean(brute))
+    support = np.array([[0.0, 0.0], [0.0, 0.1], [10.0, 10.0], [10.0, 10.1]])
+    query = np.array([[0.05, 0.0], [9.0, 9.0], [2.0, 2.0]])
+    assert Q.fewshot_accuracy(support, np.array([0, 0, 1, 1]), query, np.array([0, 1, 1])) == (
+        2 / 3,
+        2,
+        3,
+    )
+    assert (
+        Q.fewshot_accuracy(support, np.array([0, 0]), query, np.array([1, 1]))[0]
+        != Q.fewshot_accuracy(support, np.array([0, 0]), query, np.array([1, 1]))[0]
+    )  # nan
+    assert Q.fewshot_accuracy(support, np.array([0, 0]), query, np.array([1, 1]))[1:] == (0, 0)
+    assert (
+        Q.FEWSHOT_CLASSES != ()
+        and "other" not in Q.FEWSHOT_CLASSES
+        and len(Q.FEWSHOT_CLASSES) == 22
+    )
+
+
+def test_fewshot_entries_follow_the_protocol(cycle_corpus, cycle_split_dir):
+    raw = MimicEchoDataset(
+        cycle_corpus["mimic_root"], cycle_split_dir, split="train", label_space="echoview"
+    )
+    entries = Q.fewshot_entries(raw.datalist, 0.9)
+    assert {e["view"] for e in entries} == {
+        "psax_az",
+        "a3c",
+        "a4c_laocc",
+        "subcostal",
+        "rvinf",
+        "plax_laz",
+        "a4c",
+    }
+    assert len(entries) == 7  # every labelled train clip, the too-short one included
+    assert Q.fewshot_entries(raw.datalist, 0.999) == []  # every confidence lies below 0.999
+    assert all(e["label"] is not None or e["view"] == "rvinf" for e in entries)  # rvinf is reserved
+
+
+def test_prepare_cycle_batch_matches_between_the_two_paths(cycle_corpus, cycle_split_dir):
+    timing = cine.load_cine_timing(cycle_corpus["mimic_root"], cycle_split_dir, workers=2)
+    raw = MimicEchoDataset(
+        cycle_corpus["mimic_root"], cycle_split_dir, split="val", label_space="echoview"
+    )
+    timed, _ = cine.with_cine_timing(
+        raw, cycle_corpus["mimic_root"], timing, default_heart_rate=65.0, default_fps=30.0
+    )
+    mean, std = torch.zeros(3), torch.ones(3)
+    device = torch.device("cpu")
+    chain = build_cycle_dataset(
+        cycle_corpus["mimic_root"], cycle_split_dir, "val", raw=timed, image_size=32, cache_rate=0.0
+    )
+    batch = X.collate_cine_batches([chain[0], chain[1]])
+    flat_frames = batch["image"].flatten(0, 1)[:, None]
+    flat_mask = batch["mask"].flatten(0, 1)[:, None]
+    for resolution in (8, 16, 32):
+        prepared = Q.prepare_cycle_batch(batch, mean, std, device, resolution)
+        assert prepared.x.shape == (18, 3, 32, 32) and prepared.n_clips == 2
+        assert prepared.target.shape == (18, 1, resolution, resolution)
+        assert (
+            prepared.mask.shape == (18, 1, resolution, resolution)
+            and prepared.mask.dtype == torch.bool
+        )
+        assert prepared.targets.shape == (2, 8)
+        assert torch.equal(prepared.target, G.downsample_frames(flat_frames, resolution))
+        assert torch.equal(prepared.mask, G.downsample_mask(flat_mask, resolution))
+    full = Q.prepare_cycle_batch(batch, mean, std, device, 32)
+    assert torch.equal(full.target[:, 0], batch["image"].flatten(0, 1))  # r = S: identity
+    assert torch.equal(full.mask[:, 0], batch["mask"].flatten(0, 1))
+    # the buffer path hands uint8 frames and a (B, H, W) mask: the same tensors once prepared
+    raw_items = [chain[i] for i in (0, 1)]
+    buffer_batch = {
+        "image": torch.stack(
+            [item["image"].mul(255).round().to(torch.uint8) for item in raw_items]
+        ),
+        "mask": batch["mask"][:, 0],
+        "angle_targets": batch["angle_targets"],
+    }
+    buffered = Q.prepare_cycle_batch(buffer_batch, mean, std, device, 32)
+    assert torch.equal(buffered.x, full.x)  # uint8 / 255 is the chain's scale, bit for bit
+    assert torch.equal(buffered.target, full.target) and torch.equal(buffered.mask, full.mask)
+    assert torch.equal(buffered.targets, full.targets)
+
+
+def test_build_window_cache_caches_uint8_windows(cycle_corpus, cycle_split_dir):
+    raw = MimicEchoDataset(
+        cycle_corpus["mimic_root"], cycle_split_dir, split="val", label_space="echoview"
+    )
+    cache = Q.build_window_cache(raw, 32, 3, windows_per_clip=2, num_workers=2, seed=0)
+    assert len(cache) == 4 and cache.data is raw  # every val clip, the single-frame one too
+    item = cache[0]
+    assert item["image"].shape == (6, 32, 32) and item["image"].dtype == torch.uint8
+    assert Q._collate_windows([cache[0], cache[1]]).shape == (2, 6, 32, 32)
+    assert set(item) >= {"image", "label", "frame_indices"}
+
+
+def test_default_run_name(make_gan_cfg):
+    cfg = make_gan_cfg(backbone="resnet18", **{"gan.lambda_cycle": 0.0})
+    assert Q.default_run_name(cfg) == "gan-full-r18-lam0"
+    cfg = make_gan_cfg(backbone="mobilenetv4_conv_s", **{"gan.lambda_cycle": 0.1})
+    assert Q.default_run_name(cfg) == "gan-full-mnv4-lam0.1"
+
+
+def test_smart_cache_is_driven_by_the_trainer(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-cache")
+    trainer.fit()
+    cache = _lines(trainer.paths.cache_hash)
+    assert len(cache) >= 5 and all(record["n_items"] == 6 for record in cache)
+    assert any(record["n_new"] for record in cache[1:])  # the window advanced between epochs

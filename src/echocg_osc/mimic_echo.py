@@ -38,6 +38,7 @@ clips are always kept.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import re
 import sys
@@ -60,7 +61,7 @@ from echocg_osc.taxonomy import (
     view9_of,
     view_index,
 )
-from echocg_osc.transforms import compose_cached_dataset
+from echocg_osc.transforms import compose_cached_dataset, compose_cycle_dataset
 
 DEFAULT_PROB_THRESHOLD = 0.9
 
@@ -403,6 +404,29 @@ def build_mimic_datalist(
     return entries, counters
 
 
+def seeded_subset(entries: list, limit: int | None, seed: int) -> list:
+    """A seeded random subset of *limit* entries, or *entries* when the limit is not binding.
+
+    Drawn with ``numpy.default_rng(seed).permutation``: reproducible, keeps the class mix and
+    stays a subset of a disjoint split. The subset keeps its drawn order.
+    """
+    if limit is None or int(limit) >= len(entries):
+        return entries
+    order = np.random.default_rng(int(seed)).permutation(len(entries))[: int(limit)]
+    return [entries[i] for i in order]
+
+
+def limit_dataset(raw: MimicEchoDataset, limit: int | None, seed: int) -> MimicEchoDataset:
+    """Shallow copy of a raw dataset over a :func:`seeded_subset` of its datalist.
+
+    The copy keeps every other attribute of *raw* -- including the ``cycle_stats`` marker of
+    ``echocg_osc.cine.with_cine_timing`` -- so the cycle datasets accept it.
+    """
+    limited = copy.copy(raw)
+    limited.datalist = seeded_subset(raw.datalist, limit, seed)
+    return limited
+
+
 class MimicEchoDataset(Dataset):
     """Raw MIMIC-IV-ECHO clip dataset with dictionary items.
 
@@ -456,10 +480,7 @@ class MimicEchoDataset(Dataset):
         )
         self.limit = limit
         self.limit_seed = limit_seed
-        if limit is not None and int(limit) < len(self.datalist):
-            rng = np.random.default_rng(int(limit_seed))
-            order = rng.permutation(len(self.datalist))[: int(limit)]
-            self.datalist = [self.datalist[i] for i in order]
+        self.datalist = seeded_subset(self.datalist, limit, limit_seed)
 
     @property
     def num_classes(self) -> int:
@@ -562,19 +583,73 @@ def build_dataset(
     )
 
 
+def build_cycle_dataset(
+    data_root: str | Path,
+    split_dir: str | Path,
+    split: str = "train",
+    *,
+    raw: MimicEchoDataset,
+    image_size: int = 224,
+    default_heart_rate: float = 65.0,
+    default_fps: float = 30.0,
+    buffer: bool = False,
+    cache_rate: float = 1.0,
+    cache_num: int | None = None,
+    replace_rate: float = 0.0,
+    num_workers: int = 0,
+    num_replace_workers: int = 1,
+    seed: int = 42,
+    runtime_cache: bool = False,
+    sector: SectorConfig | None = None,
+) -> Dataset:
+    """Build one split's cardiac-cycle dataset of the GAN (``echocg train-gan``).
+
+    *raw* is required and must carry cine timing -- build it with
+    ``echocg_osc.cine.with_cine_timing``, so that every entry holds one cycle; a dataset
+    without that marker raises ``ValueError``. The cache holds the whole preprocessed uint8
+    clip; the chain selects nine frames of one cardiac cycle per access (``chain``) or leaves
+    the whole clip to ``collate_cycle_clips`` (``buffer``, train only). ``replace_rate > 0``
+    selects the ``SmartCacheDataset`` of ``cache_num`` clips; the val chain is deterministic and
+    is cached whole (nine scaled frames per clip).
+    """
+    if not hasattr(raw, "cycle_stats"):
+        raise ValueError(
+            "raw must carry cine timing: build it with echocg_osc.cine.with_cine_timing"
+        )
+    return compose_cycle_dataset(
+        raw,
+        split=split,
+        image_size=image_size,
+        default_heart_rate=default_heart_rate,
+        default_fps=default_fps,
+        buffer=buffer,
+        cache_rate=cache_rate,
+        cache_num=cache_num,
+        replace_rate=replace_rate,
+        num_workers=num_workers,
+        num_replace_workers=num_replace_workers,
+        seed=seed,
+        runtime_cache=runtime_cache,
+        sector=sector,
+    )
+
+
 __all__ = [
     "CHECKSUMS_NAME",
     "DEFAULT_PROB_THRESHOLD",
     "LABEL_SPACE_CLASSES",
     "LabelSpace",
     "MimicEchoDataset",
+    "build_cycle_dataset",
     "build_dataset",
     "build_mimic_datalist",
     "default_checksums_path",
     "default_index_path",
+    "limit_dataset",
     "load_checksums",
     "load_subject_splits",
     "parse_image_name",
     "parse_sha256sums",
     "scan_dicom_index",
+    "seeded_subset",
 ]

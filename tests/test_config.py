@@ -118,3 +118,72 @@ def test_to_yaml_round_trip():
     cfg = Config.model_validate({"beta": 0.5, "_env_file": None})
     again = Config.model_validate({**yaml.safe_load(cfg.to_yaml()), "_env_file": None})
     assert again == cfg
+
+
+GAN_YAML = REPO / "configs" / "gan.yaml"
+
+
+def test_default_gan_section_is_valid_and_checks_its_resolutions():
+    cfg = Config.model_validate({"_env_file": None})
+    assert cfg.gan.resolutions == (14, 28, 56, 112, 224) and cfg.gan.widths[-1] == 16
+    assert cfg.gan.steps_fade == 4000 and cfg.gan.steps_stab == 7000
+    assert cfg.gan.lambda_cycle == 1.0 and cfg.gan.sampling == "chain"
+    assert cfg.gan.val_fewshot is True and cfg.gan.val_every == 500
+    small = Config.model_validate(
+        {
+            "spatial_size": [32, 32],
+            "gan": {"resolutions": [8, 16, 32], "widths": [8, 4, 2]},
+            "_env_file": None,
+        }
+    )
+    assert small.gan.resolutions == (8, 16, 32)
+    with pytest.raises(pydantic.ValidationError, match="twice the previous"):
+        Config.model_validate({"gan": {"resolutions": [14, 30, 56, 112, 224]}, "_env_file": None})
+    with pytest.raises(pydantic.ValidationError, match="share one length"):
+        Config.model_validate({"gan": {"widths": [256, 128]}, "_env_file": None})
+    with pytest.raises(pydantic.ValidationError, match="at least 2"):
+        Config.model_validate({"gan": {"resolutions": [224], "widths": [16]}, "_env_file": None})
+    with pytest.raises(pydantic.ValidationError, match="last gan resolution"):
+        Config.model_validate({"spatial_size": [128, 128], "_env_file": None})
+    with pytest.raises(pydantic.ValidationError, match="sampling"):
+        Config.model_validate({"gan": {"sampling": "lazy"}, "_env_file": None})
+    with pytest.raises(pydantic.ValidationError, match="250"):
+        Config.model_validate({"gan": {"default_heart_rate": 300.0}, "_env_file": None})
+
+
+def test_shipped_gan_yaml_loads():
+    cfg = load_config(GAN_YAML, env_file=None)
+    assert cfg.backbone == "mobilenetv4_conv_s" and cfg.pretrained is True
+    assert cfg.label_space == "echoview" and cfg.prob_threshold == 0.9
+    assert cfg.cache_num == 10240 and cfg.replace_rate == 0.025 and cfg.runtime_cache is False
+    assert cfg.num_init_workers == 16 and cfg.num_replace_workers == 16 and cfg.num_workers == 0
+    assert cfg.max_train_clips is None and cfg.max_val_clips == 256
+    assert cfg.eval_windows_per_clip == 16 and cfg.k == 3 and cfg.latent_dim == 128
+    assert cfg.lr == 1.0e-4 and cfg.weight_decay == 1.0e-4 and cfg.grad_clip == 1.0
+    assert cfg.amp is True and cfg.amp_dtype == "bfloat16"
+    assert cfg.gan.resolutions == (14, 28, 56, 112, 224) and cfg.gan.widths == (
+        256,
+        128,
+        64,
+        32,
+        16,
+    )
+    assert cfg.gan.batch_clips == 16 and cfg.gan.enc_gen_rounds == 2
+    assert cfg.gan.steps_fade == 4000 and cfg.gan.steps_stab == 7000
+    assert cfg.gan.lambda_cycle == 1.0 and cfg.gan.adam_betas == (0.5, 0.999)
+    assert cfg.gan.lr_generator == cfg.gan.lr_discriminator == 2.0e-4
+    assert cfg.gan.default_heart_rate == 65.0 and cfg.gan.default_fps == 30.0
+    assert cfg.gan.timing_workers == 16 and cfg.gan.sampling == "chain"
+    assert cfg.sector.threshold == 0.02 and cfg.sector.closing_radius == 5
+
+
+def test_gan_overrides_by_set_and_round_trip():
+    cfg = load_config(
+        GAN_YAML,
+        parse_set(["gan.lambda_cycle=1", "gan.sampling=buffer", "gan.steps_stab=9000"]),
+        env_file=None,
+    )
+    assert cfg.gan.lambda_cycle == 1.0 and cfg.gan.sampling == "buffer"
+    assert cfg.gan.steps_stab == 9000 and cfg.gan.steps_fade == 4000  # the other keys stay
+    again = Config.model_validate({**yaml.safe_load(cfg.to_yaml()), "_env_file": None})
+    assert again == cfg and again.gan.sampling == "buffer"

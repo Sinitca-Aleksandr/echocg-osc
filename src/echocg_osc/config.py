@@ -144,6 +144,43 @@ class PathsConfig(BaseModel):
     splits: Path = Path("data/splits")
 
 
+class GanConfig(BaseModel):
+    """Hyperparameters of the progressive GAN with the cardiac-cycle constraint (``train-gan``).
+
+    The number of cycle frames (nine: eight phase steps and the closing frame) is a constant of
+    :mod:`echocg_osc.cine`, not a field: the losses are written against it.
+    """
+
+    model_config = {"extra": "forbid"}
+
+    resolutions: tuple[int, ...] = (14, 28, 56, 112, 224)  # generator / discriminator levels
+    widths: tuple[int, ...] = (256, 128, 64, 32, 16)  # channels per resolution, low to high
+    batch_clips: int = Field(16, ge=1)  # clips per step: 9 frames each
+    steps_fade: int = Field(4000, ge=1)  # optimizer steps of a fade-in segment
+    steps_stab: int = Field(7000, ge=1)  # optimizer steps of a stabilisation segment
+    lambda_cycle: float = Field(1.0, ge=0.0)  # weight of the cycle loss in the encoder loss
+    enc_gen_rounds: int = Field(2, ge=1)  # encoder + generator rounds per discriminator step
+    lr_generator: float = Field(2.0e-4, gt=0.0)
+    lr_discriminator: float = Field(2.0e-4, gt=0.0)
+    adam_betas: tuple[float, float] = (0.5, 0.999)  # Adam betas of G and D
+    val_every: int = Field(500, ge=1)  # steps between two monitoring records
+    default_heart_rate: float = Field(65.0, ge=20.0, le=250.0)  # bpm, when the header is unusable
+    default_fps: float = Field(30.0, gt=0.0)  # when neither FrameTime nor CineRate is usable
+    timing_workers: int = Field(16, ge=1)  # threads of the header audit
+    sampling: Literal["chain", "buffer"] = "chain"  # how nine frames are gathered per clip
+    val_fewshot: bool = True  # few-shot accuracy at the end of every segment
+
+    @model_validator(mode="after")
+    def _consistent(self) -> Self:
+        if len(self.resolutions) != len(self.widths) or len(self.resolutions) < 2:
+            raise ValueError("resolutions and widths must share one length of at least 2")
+        if any(
+            b != 2 * a for a, b in zip(self.resolutions[:-1], self.resolutions[1:], strict=True)
+        ):
+            raise ValueError("each resolution must be twice the previous one")
+        return self
+
+
 class Config(DatasetPaths, BaseSettings):
     """All hyperparameters of one training run (regime a: plain VAE)."""
 
@@ -207,6 +244,7 @@ class Config(DatasetPaths, BaseSettings):
     sector: SectorConfig = SectorConfig()
     paths: PathsConfig = PathsConfig()
     output_root: Path = Path("runs")
+    gan: GanConfig = GanConfig()  # read by train-gan only; absent in VAE checkpoints
 
     @field_validator("ssim_window")
     @classmethod
@@ -219,6 +257,8 @@ class Config(DatasetPaths, BaseSettings):
     def _consistent(self) -> Self:
         if self.spatial_size[0] != self.spatial_size[1]:
             raise ValueError("spatial_size must be square (frames are padded to a square)")
+        if self.gan.resolutions[-1] != self.spatial_size[0]:
+            raise ValueError("the last gan resolution must equal spatial_size")
         if self.k < 1:
             raise ValueError("k must be positive")
         if self.warmup_epochs >= self.max_epochs and self.max_epochs > 1:

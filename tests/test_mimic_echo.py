@@ -15,11 +15,13 @@ from echocg_osc.mimic_echo import (
     build_dataset,
     build_mimic_datalist,
     default_index_path,
+    limit_dataset,
     load_checksums,
     load_subject_splits,
     parse_image_name,
     parse_sha256sums,
     scan_dicom_index,
+    seeded_subset,
 )
 from echocg_osc.taxonomy import ECHOVIEW_KEYS, RESERVED_UNKNOWN, VIEW9, echoview_index, view_index
 from tests.helpers import dicom_relpath, write_checksums
@@ -235,6 +237,23 @@ def test_limit_none_or_too_large_keeps_the_full_datalist(corpus, split_dir):
     too_large = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train", limit=10_000)
     assert unbounded.datalist == full.datalist
     assert too_large.datalist == full.datalist
+
+
+def test_seeded_subset_is_what_the_raw_limit_draws(corpus, split_dir):
+    full = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train")
+    subset = seeded_subset(full.datalist, 6, 3)
+    assert (
+        subset
+        == MimicEchoDataset(
+            corpus["mimic_root"], split_dir, split="train", limit=6, limit_seed=3
+        ).datalist
+    )
+    assert seeded_subset(full.datalist, None, 0) is full.datalist
+    assert seeded_subset(full.datalist, 10_000, 0) is full.datalist  # not binding
+    limited = limit_dataset(full, 6, 3)
+    assert limited.datalist == subset and limited is not full
+    assert limited.classes == full.classes and len(limited) == 6
+    assert len(full) == 18  # the original is untouched
 
 
 def test_subject_splits_come_from_the_manifests(corpus, split_dir):

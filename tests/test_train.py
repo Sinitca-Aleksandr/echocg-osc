@@ -1,4 +1,5 @@
 import json
+import logging
 import math
 import sys
 from pathlib import Path
@@ -97,6 +98,60 @@ def test_checkpoint_round_trip(tmp_path, make_cfg, tiny_backbone):
     assert any(key.startswith("backbone.") for key in payload["encoder"])
     assert any(key.startswith("head.") for key in payload["encoder"])
     assert "decoder_state" in payload and load_run_config(tmp_path) == cfg
+
+
+def test_save_payload_is_atomic_and_loads(tmp_path):
+    path = tmp_path / "checkpoints" / "last.pt"
+    payload = {"step": 3, "weights": torch.arange(5), "nested": {"flags": [True, None]}}
+    L.save_payload(path, payload)
+    assert [p.name for p in path.parent.iterdir()] == ["last.pt"]  # no ``.tmp`` left behind
+    loaded = load_checkpoint(path)  # weights_only=True accepts the payload
+    assert loaded["step"] == 3 and loaded["nested"] == {"flags": [True, None]}
+    assert torch.equal(loaded["weights"], torch.arange(5))
+    L.save_payload(path, {"step": 4})  # overwrites in place
+    assert load_checkpoint(path) == {"step": 4}
+    assert not list(path.parent.glob("*.tmp"))
+
+
+def test_run_paths_wipe_an_interrupted_run_or_keep_it_for_a_resume(make_cfg):
+    cfg = make_cfg()
+    root = cfg.output_root / "run-x"
+    for name in (
+        "checkpoints/last.pt",
+        "samples/a.png",
+        "metrics.jsonl",
+        "final_eval.json",
+        "train.log",
+    ):
+        (root / name).parent.mkdir(parents=True, exist_ok=True)
+        (root / name).write_text("stale", encoding="utf-8")
+    paths = L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "samples"))
+    assert (
+        paths.checkpoints.is_dir()
+        and paths.samples.is_dir()
+        and paths.final == paths.checkpoints / "final.pt"
+    )
+    assert not paths.last.exists() and not (paths.samples / "a.png").exists()
+    assert not paths.metrics.exists() and not paths.final_eval.exists()
+    assert paths.log.exists()  # the log of the previous attempt stays
+    paths.last.write_text("resume me", encoding="utf-8")
+    paths.metrics.write_text("{}\n", encoding="utf-8")
+    again = L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "samples"), resume=True)
+    assert again.last.read_text(encoding="utf-8") == "resume me" and again.metrics.exists()
+    paths.complete.write_text("{}", encoding="utf-8")
+    with pytest.raises(ValueError, match="completed run"):
+        L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "samples"), resume=True)
+
+
+def test_logging_handlers_release_the_log_file(tmp_path):
+    logger = logging.getLogger("echocg_osc.test_logging_release")
+    handlers = L.configure_logging(logger, tmp_path / "train.log")
+    logger.info("hello")
+    assert len(logger.handlers) == 2 and not logger.propagate
+    L.release_handlers(logger, handlers)
+    assert "hello" in (tmp_path / "train.log").read_text(encoding="utf-8")
+    assert logger.handlers == []
+    (tmp_path / "train.log").unlink()  # the handle is closed: Windows lets the file go
 
 
 # ----- training ---------------------------------------------------------------------------------

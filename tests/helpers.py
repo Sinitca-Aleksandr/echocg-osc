@@ -106,8 +106,11 @@ def write_dicom(
     photometric: str = "MONOCHROME2",
     regions: list[pydicom.Dataset] | None = None,
     frame_time: float | None = FRAME_TIME_MS,
+    heart_rate: float | None = None,
+    cine_rate: float | None = None,
     extra: dict | None = None,
 ) -> Path:
+    """Write one uncompressed multiframe DICOM; the timing tags go in when they are given."""
     ds = pydicom.Dataset()
     ds.SOPClassUID = "1.2.840.10008.5.1.4.1.1.3.1"
     ds.SOPInstanceUID = generate_uid()
@@ -127,6 +130,10 @@ def write_dicom(
         ds.PlanarConfiguration = 0
     if frame_time is not None:
         ds.FrameTime = float(frame_time)
+    if heart_rate is not None:
+        ds.HeartRate = int(heart_rate)
+    if cine_rate is not None:
+        ds.CineRate = int(cine_rate)
     ds.is_little_endian = True
     ds.is_implicit_VR = False
     if regions:
@@ -165,12 +172,16 @@ def write_jpeg_cine(
     photometric: str = "MONOCHROME2",
     quality: int = 92,
     regions: list[pydicom.Dataset] | None = None,
+    heart_rate: float | None = None,
+    frame_time: float | None = None,
+    cine_rate: float | None = None,
 ) -> Path:
     """JPEG Baseline multiframe DICOM (transfer syntax ``1.2.840.10008.1.2.4.50``).
 
     Every frame of the ``(N, H, W)`` grayscale or ``(N, H, W, 3)`` colour stack is encoded as
     one JPEG fragment with Pillow and encapsulated -- the MIMIC-IV-ECHO storage format that
-    the reader's Pillow fast path decodes (``photometric`` is only the declared tag).
+    the reader's Pillow fast path decodes (``photometric`` is only the declared tag). The
+    timing tags are written only when given.
     """
     fragments = []
     for frame in frames:
@@ -195,6 +206,12 @@ def write_jpeg_cine(
     ds.PixelRepresentation = 0
     if regions:
         ds.SequenceOfUltrasoundRegions = pydicom.Sequence(regions)
+    if frame_time is not None:
+        ds.FrameTime = float(frame_time)
+    if heart_rate is not None:
+        ds.HeartRate = int(heart_rate)
+    if cine_rate is not None:
+        ds.CineRate = int(cine_rate)
     ds.file_meta = pydicom.dataset.FileMetaDataset()
     ds.file_meta.TransferSyntaxUID = JPEGBaseline8Bit
     ds.file_meta.MediaStorageSOPClassUID = ds.SOPClassUID
@@ -451,6 +468,188 @@ CLIP_SPECS: list[dict] = [
     ),
 ]
 
+#: Native frame size of the cycle corpus.
+CYCLE_HW = (24, 32)
+
+#: The cycle corpus: five subjects, native frames 24 x 32, 30-60 frames, every timing variant
+#: once. With ``split_seed=0`` the third of the five subjects (``10000013``) is the validation
+#: subject: it owns 4 clips, 3 of which hold a cycle.
+CYCLE_CLIP_SPECS: list[dict] = [
+    # train subjects 10000011 / 10000012 / 10000014 / 10000015
+    dict(  # HeartRate and FrameTime from the header: the usual clip
+        subject=10000011,
+        study=10000011,
+        seq=1,
+        n_frames=60,
+        hw=CYCLE_HW,
+        label="psax_az",
+        photometric="MONOCHROME2",
+        bits=8,
+        shape="sector",
+        regions=True,
+        heart_rate=60,
+        frame_time=33.3,
+    ),
+    dict(  # HeartRate outside [20, 250]: the default heart rate
+        subject=10000011,
+        study=10000011,
+        seq=2,
+        n_frames=40,
+        hw=CYCLE_HW,
+        label="a3c",
+        photometric="MONOCHROME2",
+        bits=8,
+        shape="rect",
+        regions=False,
+        heart_rate=300,
+        frame_time=33.3,
+    ),
+    dict(  # no FrameTime: the frame rate comes from CineRate
+        subject=10000012,
+        study=10000012,
+        seq=1,
+        n_frames=50,
+        hw=CYCLE_HW,
+        label="a4c_laocc",
+        photometric="MONOCHROME2",
+        bits=8,
+        shape="sector",
+        regions=True,
+        heart_rate=75,
+        frame_time=None,
+        cine_rate=25,
+    ),
+    dict(  # neither FrameTime nor CineRate: the default frame rate
+        subject=10000012,
+        study=10000012,
+        seq=2,
+        n_frames=35,
+        hw=CYCLE_HW,
+        label="subcostal",
+        photometric="MONOCHROME2",
+        bits=8,
+        shape="sector",
+        regions=True,
+        heart_rate=70,
+        frame_time=None,
+        cine_rate=None,
+    ),
+    dict(  # heart rate on the upper boundary of the valid range
+        subject=10000014,
+        study=10000014,
+        seq=1,
+        n_frames=30,
+        hw=CYCLE_HW,
+        label="rvinf",
+        photometric="MONOCHROME2",
+        bits=8,
+        shape="sector",
+        regions=True,
+        heart_rate=250,
+        frame_time=33.3,
+    ),
+    dict(  # slower than the clip is long: one cycle of 60 frames in 40 frames
+        subject=10000014,
+        study=10000014,
+        seq=2,
+        n_frames=40,
+        hw=CYCLE_HW,
+        label="plax_laz",
+        photometric="MONOCHROME2",
+        bits=8,
+        shape="sector",
+        regions=True,
+        heart_rate=30,
+        frame_time=33.3,
+    ),
+    dict(  # JPEG Baseline, the storage format of MIMIC-IV-ECHO
+        subject=10000015,
+        study=10000015,
+        seq=1,
+        n_frames=48,
+        hw=CYCLE_HW,
+        label="a4c",
+        photometric="MONOCHROME2",
+        bits=8,
+        shape="sector",
+        regions=True,
+        heart_rate=80,
+        frame_time=33.3,
+        jpeg=True,
+    ),
+    dict(  # 16-bit, without an ECHOVIEW annotation
+        subject=10000015,
+        study=10000015,
+        seq=90,
+        n_frames=44,
+        hw=CYCLE_HW,
+        photometric="MONOCHROME2",
+        bits=16,
+        shape="sector",
+        regions=True,
+        heart_rate=65,
+        frame_time=33.3,
+        no_annotation=True,
+    ),
+    # the validation subject: 4 clips, 3 of them valid
+    dict(
+        subject=10000013,
+        study=10000013,
+        seq=1,
+        n_frames=40,
+        hw=CYCLE_HW,
+        label="a4c",
+        photometric="MONOCHROME2",
+        bits=8,
+        shape="sector",
+        regions=True,
+        heart_rate=70,
+        frame_time=33.3,
+    ),
+    dict(  # no HeartRate: the default heart rate, fixed 45-degree targets
+        subject=10000013,
+        study=10000013,
+        seq=2,
+        n_frames=45,
+        hw=CYCLE_HW,
+        label="psax_az",
+        photometric="MONOCHROME2",
+        bits=8,
+        shape="sector",
+        regions=True,
+        heart_rate=None,
+        frame_time=33.3,
+    ),
+    dict(  # colour
+        subject=10000013,
+        study=10000013,
+        seq=3,
+        n_frames=36,
+        hw=CYCLE_HW,
+        label="a3c",
+        photometric="YBR_FULL_422",
+        bits=8,
+        shape="sector",
+        regions=True,
+        heart_rate=90,
+        frame_time=33.3,
+    ),
+    dict(  # one frame: no cycle
+        subject=10000013,
+        study=10000013,
+        seq=90,
+        n_frames=1,
+        hw=CYCLE_HW,
+        photometric="MONOCHROME2",
+        bits=8,
+        shape="sector",
+        regions=True,
+        heart_rate=60,
+        frame_time=33.3,
+        no_annotation=True,
+    ),
+]
+
 
 def clip_frames(spec: dict, n_frames: int) -> np.ndarray:
     """Grayscale uint8 frames ``[n, H, W]`` of a clip spec (bright shape, small drift)."""
@@ -479,10 +678,19 @@ def clip_regions(spec: dict) -> list[pydicom.Dataset] | None:
 
 
 def write_clip(spec: dict, root: Path) -> Path:
-    """Write one clip of the corpus at its MIMIC-IV-ECHO location under *root*."""
+    """Write one clip of the corpus at its MIMIC-IV-ECHO location under *root*.
+
+    A spec may carry the timing tags ``heart_rate``, ``frame_time`` and ``cine_rate`` (``None``:
+    the tag is absent; without the key the frame time is the corpus default) and ``jpeg``
+    (the JPEG Baseline storage format of MIMIC-IV-ECHO).
+    """
     h, w = spec["hw"]
     n = spec["n_frames"]
     gray = clip_frames(spec, n)
+    timing = {key: spec[key] for key in ("heart_rate", "frame_time", "cine_rate") if key in spec}
+    regions = clip_regions(spec)
+    if spec.get("jpeg"):
+        return write_jpeg_cine(dicom_path(spec, root), gray, regions=regions, **timing)
     extra: dict = {}
     if spec["bits"] == 16:
         scale = 200
@@ -501,8 +709,9 @@ def write_clip(spec: dict, root: Path) -> Path:
         bits=spec["bits"],
         samples_per_pixel=3 if spec["photometric"].startswith("YBR") else 1,
         photometric=spec["photometric"],
-        regions=clip_regions(spec),
+        regions=regions,
         extra=extra,
+        **timing,
     )
 
 
@@ -522,8 +731,8 @@ def dicom_path(spec: dict, root: Path) -> Path:
     return root / dicom_relpath(spec)
 
 
-def clips_table() -> pd.DataFrame:
-    """Annotated clip specs as a DataFrame (subject, study, seq, image, label)."""
+def clips_table(specs: list[dict] = CLIP_SPECS) -> pd.DataFrame:
+    """Annotated clip specs of a corpus as a DataFrame (subject, study, seq, image, label)."""
     return pd.DataFrame(
         [
             {
@@ -534,20 +743,29 @@ def clips_table() -> pd.DataFrame:
                 "label": s["label"],
                 "no_subject": s.get("no_subject", False),
             }
-            for s in CLIP_SPECS
+            for s in specs
             if not s.get("no_annotation")
         ]
     )
 
 
-def write_echoview_csv(clips: pd.DataFrame, path: Path, seed: int = 0) -> Path:
-    """ECHOVIEW-style CSV: unnamed index, ``image``, 23 ``prob_*`` columns (label = argmax)."""
+def write_echoview_csv(
+    clips: pd.DataFrame,
+    path: Path,
+    seed: int = 0,
+    confidence_range: tuple[float, float] = (0.5, 0.99),
+) -> Path:
+    """ECHOVIEW-style CSV: unnamed index, ``image``, 23 ``prob_*`` columns (label = argmax).
+
+    The confidence of the hard label is drawn uniformly from *confidence_range* (the default
+    straddles the 0.9 trust threshold).
+    """
     rng = np.random.default_rng(seed)
     rows = []
     for _, c in clips.iterrows():
         probs = rng.uniform(0.0, 0.02, size=len(ECHOVIEW_KEYS))
         idx = ECHOVIEW_KEYS.index(c["label"])
-        confidence = rng.uniform(0.5, 0.99)  # straddles the 0.9 trust threshold
+        confidence = rng.uniform(*confidence_range)
         probs[idx] = 0.0
         probs[idx] = confidence * probs.sum() / (1.0 - confidence)
         rows.append(probs / probs.sum())
@@ -558,16 +776,16 @@ def write_echoview_csv(clips: pd.DataFrame, path: Path, seed: int = 0) -> Path:
     return path
 
 
-def study_list_table() -> pd.DataFrame:
-    """Every study of the corpus except the ``no_subject`` ones, as ``study_id, subject_id``."""
-    rows = sorted({(s["study"], s["subject"]) for s in CLIP_SPECS if not s.get("no_subject")})
+def study_list_table(specs: list[dict] = CLIP_SPECS) -> pd.DataFrame:
+    """Every study of a corpus except the ``no_subject`` ones, as ``study_id, subject_id``."""
+    rows = sorted({(s["study"], s["subject"]) for s in specs if not s.get("no_subject")})
     return pd.DataFrame(rows, columns=["study_id", "subject_id"])
 
 
-def write_study_list(path: Path) -> Path:
-    """echo-study-list.csv style table: every study except the ``no_subject`` ones."""
+def write_study_list(path: Path, specs: list[dict] = CLIP_SPECS) -> Path:
+    """echo-study-list.csv style table: every study of a corpus except the ``no_subject`` ones."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    study_list_table().to_csv(path, index=False, lineterminator="\n")
+    study_list_table(specs).to_csv(path, index=False, lineterminator="\n")
     return path
 
 
@@ -600,5 +818,27 @@ def build_corpus(root: Path, seed: int = 0) -> dict[str, Path]:
             clips, root / "echoview" / "MIMIC_ECHO_View_Classifications.csv", seed
         ),
         "study_list": write_study_list(root / "mimic" / "echo-study-list.csv"),
+        "clips": clips,
+    }
+
+
+def build_cycle_corpus(root: Path, seed: int = 0) -> dict[str, Path]:
+    """Write the DICOM tree, the ECHOVIEW CSV and the study list of ``CYCLE_CLIP_SPECS``.
+
+    Every annotated clip is trusted (confidence above 0.9), so the few-shot protocol sees them all.
+    """
+    root = Path(root)
+    for spec in CYCLE_CLIP_SPECS:
+        write_clip(spec, root / "mimic")
+    clips = clips_table(CYCLE_CLIP_SPECS)
+    return {
+        "mimic_root": root / "mimic",
+        "csv": write_echoview_csv(
+            clips,
+            root / "echoview" / "MIMIC_ECHO_View_Classifications.csv",
+            seed,
+            confidence_range=(0.91, 0.99),
+        ),
+        "study_list": write_study_list(root / "mimic" / "echo-study-list.csv", CYCLE_CLIP_SPECS),
         "clips": clips,
     }

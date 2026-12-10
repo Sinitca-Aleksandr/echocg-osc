@@ -9,7 +9,7 @@ from torch import nn
 from echocg_osc.config import Config
 from echocg_osc.models import register_backbones
 from echocg_osc.splits import SPLIT_NAME, build_split_manifests, load_echoview
-from tests.helpers import build_corpus
+from tests.helpers import build_corpus, build_cycle_corpus
 
 
 class TinyCNN(nn.Module):
@@ -42,6 +42,21 @@ def split_dir(corpus, tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Patient-level split manifests of the synthetic corpus (``data/splits/mimic-echoview``)."""
     directory = tmp_path_factory.mktemp("splits") / "splits" / SPLIT_NAME
     clips = load_echoview(corpus["csv"], corpus["study_list"])
+    build_split_manifests(clips, directory, split_seed=0, val_fraction=0.2)
+    return directory
+
+
+@pytest.fixture(scope="session")
+def cycle_corpus(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    """DICOM tree + ECHOVIEW CSV + study list of every clip of ``CYCLE_CLIP_SPECS``."""
+    return build_cycle_corpus(tmp_path_factory.mktemp("cycle-corpus"))
+
+
+@pytest.fixture(scope="session")
+def cycle_split_dir(cycle_corpus, tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """Split manifests of the cycle corpus: subject ``10000013`` is the only validation subject."""
+    directory = tmp_path_factory.mktemp("cycle-splits") / "splits" / SPLIT_NAME
+    clips = load_echoview(cycle_corpus["csv"], cycle_corpus["study_list"])
     build_split_manifests(clips, directory, split_seed=0, val_fraction=0.2)
     return directory
 
@@ -85,5 +100,56 @@ def make_config(tmp_path: Path, splits: Path, **overrides) -> Config:
 def make_cfg(tmp_path, split_dir):
     def _make(**overrides) -> Config:
         return make_config(tmp_path, split_dir.parents[1], **overrides)
+
+    return _make
+
+
+def make_gan_config(tmp_path: Path, splits: Path, **overrides) -> Config:
+    """A small, CPU-only ``train-gan`` configuration over the cycle corpus.
+
+    Keys with a dot (``gan.steps_fade``) override one field of the ``gan`` section.
+    """
+    base = {
+        "backbone": "tiny",
+        "pretrained": False,
+        "amp": False,
+        "amp_dtype": "float32",
+        "spatial_size": (32, 32),
+        "latent_dim": 8,
+        "label_space": "echoview",
+        "prob_threshold": 0.9,
+        "paths": {"splits": splits},
+        "output_root": tmp_path / "runs",
+        "cache_rate": 1.0,
+        "cache_num": 6,
+        "replace_rate": 0.25,
+        "num_init_workers": 2,
+        "num_replace_workers": 2,
+        "num_workers": 0,
+        "eval_windows_per_clip": 1,
+        "gan": {
+            "resolutions": [8, 16, 32],
+            "widths": [8, 4, 2],
+            "batch_clips": 2,
+            "steps_fade": 2,
+            "steps_stab": 3,
+            "val_every": 4,
+            "timing_workers": 2,
+            "val_fewshot": False,
+        },
+        "_env_file": None,
+    }
+    for key, value in overrides.items():
+        if key.startswith("gan."):
+            base["gan"][key.removeprefix("gan.")] = value
+        else:
+            base[key] = value
+    return Config.model_validate(base)
+
+
+@pytest.fixture
+def make_gan_cfg(tmp_path, cycle_split_dir):
+    def _make(**overrides) -> Config:
+        return make_gan_config(tmp_path, cycle_split_dir.parent, **overrides)
 
     return _make

@@ -1,3 +1,5 @@
+import warnings
+
 import numpy as np
 import pytest
 import torch
@@ -5,7 +7,9 @@ from monai.data import CacheDataset, SmartCacheDataset
 from monai.transforms import Compose, Lambda, LoadImaged, RandomizableTrait, Transform
 from torch.utils.data import default_collate
 
+from echocg_osc import cine
 from echocg_osc import transforms as T
+from echocg_osc.mimic_echo import MimicEchoDataset, build_cycle_dataset
 from tests.helpers import build_corpus
 
 
@@ -350,3 +354,270 @@ def test_collate_keeps_none_labels():
     assert dicts["label"] == [None, 2]
     with pytest.raises((TypeError, RuntimeError)):  # torch's default collate rejects None labels
         default_collate([(clip, 4), (clip, None)])
+
+
+# ----- the cardiac-cycle chain of the GAN --------------------------------------------------------
+CYCLE_KEYS = {
+    "image",
+    "mask",
+    "label",
+    "frame_indices",
+    "angle_targets",
+    "angle_target_source",
+    "heart_rate",
+    "fps",
+    "heart_rate_source",
+    "frame_time_source",
+}
+
+
+def _cine(n: int) -> torch.Tensor:
+    """An ``(n, 2, 2)`` clip whose first pixel tells the frame index."""
+    clip = torch.zeros(n, 2, 2, dtype=torch.uint8)
+    clip[:, 0, 0] = torch.arange(n)
+    return clip
+
+
+def _timed(cycle_corpus, cycle_split_dir, split="train"):
+    """The cycle corpus as a raw dataset with cine timing attached."""
+    root = cycle_corpus["mimic_root"]
+    timing = cine.load_cine_timing(root, cycle_split_dir, workers=2)
+    raw = MimicEchoDataset(root, cycle_split_dir, split=split, label_space="echoview")
+    return root, cine.with_cine_timing(
+        raw, root, timing, default_heart_rate=65.0, default_fps=30.0
+    )[0]
+
+
+def test_select_cycle_frames_takes_the_cycle_at_frame_zero():
+    d = {
+        "image": _cine(40),
+        "mask": torch.ones(1, 2, 2),
+        "n_frames": 40,
+        "tau": 24.0,
+        "heart_rate": 70.0,
+        "fps": 28.0,
+        "heart_rate_source": "dicom",
+    }
+    out = T.SelectCycleFramesd()(d)
+    assert out["frame_indices"] == [0, 3, 6, 9, 12, 15, 18, 21, 24]
+    assert out["image"].shape == (9, 2, 2)
+    assert out["image"][0, 0, 0] == 0 and out["image"][-1, 0, 0] == 24
+    assert out["angle_target_source"] == "phase"
+    np.testing.assert_allclose(
+        out["angle_targets"],
+        2 * np.pi * np.diff([0, 3, 6, 9, 12, 15, 18, 21, 24]) / 24.0,
+        rtol=1e-6,
+    )
+    assert out["angle_targets"].dtype == np.float32 and out["mask"].shape == (1, 2, 2)
+
+
+def test_select_cycle_frames_uses_the_default_heart_rate_without_a_tag():
+    out = T.SelectCycleFramesd(default_heart_rate=65.0, default_fps=30.0)(
+        {"image": _cine(40), "n_frames": 40, "fps": 30.0}
+    )
+    assert out["heart_rate"] == 65.0 and out["heart_rate_source"] == "default"
+    assert out["angle_target_source"] == "fixed45"
+    np.testing.assert_array_equal(out["angle_targets"], np.float32(np.pi / 4))
+    bare = T.SelectCycleFramesd()({"image": _cine(40)})  # no timing keys at all
+    assert bare["fps"] == 30.0 and bare["heart_rate"] == 65.0
+    assert bare["frame_indices"] == cine.cycle_positions(40, cine.cycle_length_frames(30.0, 65.0))
+
+
+def test_rand_select_cycle_frames_draws_fresh_starts():
+    def draws(seed, n=10):
+        transform = T.RandSelectCycleFramesd()
+        transform.set_random_state(seed=seed)
+        return [transform(short)["frame_indices"] for _ in range(n)]
+
+    short = {"image": _cine(40), "n_frames": 40, "heart_rate": 120.0, "fps": 30.0}  # tau = 15
+    seeded, repeated, other = draws(1), draws(1), draws(2)
+    assert seeded == repeated and seeded != other  # reproducible by the seed
+    assert len({indices[0] for indices in seeded}) > 1  # a fresh first frame per access
+    assert all(0 <= indices[0] <= 24 for indices in seeded)  # 0 .. 39 - 15
+    assert all(indices[-1] - indices[0] == 15 for indices in seeded)
+    too_short = {"image": _cine(10), "n_frames": 10, "heart_rate": 120.0, "fps": 30.0}
+    with pytest.raises(ValueError, match="cannot hold a cycle"):
+        T.RandSelectCycleFramesd()(too_short)
+
+
+def test_select_cycle_frames_clamps_a_clip_shorter_than_its_header(monkeypatch):
+    monkeypatch.setattr(T.SelectCycleFramesd, "_short_clip_warned", False)
+    d = {  # the header says 40 frames, the pixels hold 10
+        "image": _cine(10),
+        "n_frames": 40,
+        "tau": 24.0,
+        "heart_rate": 70.0,
+        "fps": 28.0,
+        "heart_rate_source": "dicom",
+    }
+    with pytest.warns(UserWarning, match="shorter in pixels"):
+        out = T.SelectCycleFramesd()(d)
+    assert out["frame_indices"] == [0, 3, 6, 9, 9, 9, 9, 9, 9]  # clamped to the last frame
+    assert out["image"].shape == (9, 2, 2)
+    with warnings.catch_warnings(record=True) as caught:  # the warning is shown once
+        warnings.simplefilter("always")
+        T.SelectCycleFramesd()(d)
+    assert not caught
+
+
+def test_cycle_chain_val_caches_nine_scaled_frames(cycle_corpus, cycle_split_dir):
+    root, raw = _timed(cycle_corpus, cycle_split_dir, "val")
+    ds = build_cycle_dataset(
+        root,
+        cycle_split_dir,
+        "val",
+        raw=raw,
+        image_size=32,
+        default_heart_rate=65.0,
+        default_fps=30.0,
+        num_workers=2,
+    )
+    assert isinstance(ds, CacheDataset) and len(ds) == 3
+    assert ds.data is raw and len(ds.data.datalist) == 3
+    for index in range(3):
+        item = ds[index]
+        assert set(item) == CYCLE_KEYS
+        assert item["image"].shape == (9, 32, 32) and item["image"].dtype == torch.float32
+        assert 0.0 <= float(item["image"].min()) and float(item["image"].max()) <= 1.0
+        assert item["mask"].shape == (9, 32, 32) and item["mask"].dtype == torch.bool
+        assert item["frame_indices"][0] == 0 and item["angle_targets"].shape == (8,)
+        entry = raw.datalist[index]
+        if entry["heart_rate_source"] == "default":
+            assert item["angle_target_source"] == "fixed45" and item["heart_rate"] == 65.0
+        else:
+            assert item["angle_target_source"] == "phase"
+            expected = 2 * np.pi * np.diff(item["frame_indices"]) / entry["tau"]
+            np.testing.assert_allclose(item["angle_targets"], expected, rtol=1e-5)
+        for key in ("image", "mask"):  # deterministic chain: the same frames at every access
+            assert torch.equal(item[key], ds[index][key])
+        assert item["frame_indices"] == ds[index]["frame_indices"]
+    colour = ds[1]  # the colour clip: the mask marks the sector on every frame
+    assert colour["mask"].float().mean(dim=(1, 2)).std() < 1e-6
+    assert (
+        colour["image"][colour["mask"]].mean() > 0.5
+        and colour["image"][~colour["mask"]].mean() < 0.05
+    )
+
+
+def test_cycle_chain_train_caches_the_whole_clip_and_draws_cycles(cycle_corpus, cycle_split_dir):
+    root, raw = _timed(cycle_corpus, cycle_split_dir, "train")
+    kwargs = dict(default_heart_rate=65.0, default_fps=30.0, num_workers=2, num_replace_workers=2)
+    ds = build_cycle_dataset(
+        root,
+        cycle_split_dir,
+        "train",
+        raw=raw,
+        image_size=32,
+        cache_num=6,
+        replace_rate=0.25,
+        seed=0,
+        **kwargs,
+    )
+    assert isinstance(ds, SmartCacheDataset) and len(ds) == 6
+    cached = ds._cache[0]
+    assert cached["image"].dtype == torch.uint8 and cached["image"].shape[1:] == (32, 32)
+    assert cached["image"].shape[0] > 9 and cached["mask"].shape == (1, 32, 32)  # whole clip
+    assert "tau" in cached and "dicom_relpath" in cached  # every key of the datalist entry
+
+    def build(seed):  # same seed: the same cycles, access by access
+        return build_cycle_dataset(
+            root,
+            cycle_split_dir,
+            "train",
+            raw=raw,
+            image_size=32,
+            cache_num=6,
+            replace_rate=0.25,
+            seed=seed,
+            **kwargs,
+        )
+
+    again, other = build(0), build(1)  # three fresh datasets, as many accesses each
+    starts = []
+    for _ in range(10):
+        mine, twin, stranger = (
+            ds[0]["frame_indices"],
+            again[0]["frame_indices"],
+            other[0]["frame_indices"],
+        )
+        assert mine == twin  # reproducible by seed
+        starts.append(mine[0])
+        assert mine != stranger
+    assert len(set(starts)) > 1  # a fresh first frame per access
+    item = ds[0]
+    assert set(item) == CYCLE_KEYS and item["image"].shape == (9, 32, 32)
+
+
+def _labels(batch) -> list:
+    label = batch["label"]
+    return label.tolist() if torch.is_tensor(label) else list(label)
+
+
+def test_buffer_path_gives_the_chain_items(cycle_corpus, cycle_split_dir):
+    root, raw = _timed(cycle_corpus, cycle_split_dir, "train")
+    plain = dict(image_size=32, default_heart_rate=65.0, default_fps=30.0, cache_rate=0.0, seed=0)
+    # no-cache variants: every access runs the whole chain, both chains share one RNG state
+    chain = build_cycle_dataset(root, cycle_split_dir, "train", raw=raw, **plain)
+    buffer = build_cycle_dataset(root, cycle_split_dir, "train", raw=raw, buffer=True, **plain)
+    items = []
+    for index in range(len(raw)):
+        expected, item = chain[index], buffer[index]
+        assert item["image"].dtype == torch.uint8 and item["image"].shape[0] > 9  # whole clip
+        assert set(item) == CYCLE_KEYS and item["mask"].shape == (32, 32)
+        items.append(item)
+        batch = T.collate_cycle_clips([item])
+        assert batch["image"].shape == (1, 9, 32, 32) and batch["frame_indices"].shape == (1, 9)
+        assert batch["frame_indices"][0].tolist() == expected["frame_indices"]
+        assert torch.equal(batch["image"][0].float() / 255.0, expected["image"])  # bit for bit
+        assert (expected["mask"] == expected["mask"][0]).all()  # one sector, nine frames
+        assert torch.equal(batch["mask"][0], expected["mask"][0])
+        assert np.array_equal(batch["angle_targets"][0].numpy(), expected["angle_targets"].numpy())
+        assert _labels(batch) == [expected["label"]]
+    batch = T.collate_cycle_clips(items[:3])
+    assert batch["image"].shape == (3, 9, 32, 32) and batch["mask"].shape == (3, 32, 32)
+    assert batch["frame_indices"].shape == (3, 9) and batch["angle_targets"].shape == (3, 8)
+    assert batch["angle_target_source"] == [item["angle_target_source"] for item in items[:3]]
+    unlabelled = next(i for i, entry in enumerate(raw.datalist) if entry["label"] is None)
+    mixed = T.collate_cycle_clips([items[0], items[unlabelled]])
+    assert mixed["image"].shape == (2, 9, 32, 32)
+    assert mixed["label"] == [items[0]["label"], None]  # a list keeps the ``None``
+
+
+def test_buffer_smart_cache_hands_out_its_cached_clips(cycle_corpus, cycle_split_dir):
+    root, raw = _timed(cycle_corpus, cycle_split_dir, "train")
+    ds = build_cycle_dataset(
+        root,
+        cycle_split_dir,
+        "train",
+        raw=raw,
+        image_size=32,
+        buffer=True,
+        cache_num=6,
+        replace_rate=0.25,
+        num_workers=2,
+        num_replace_workers=2,
+        seed=0,
+    )
+    assert isinstance(ds, SmartCacheDataset) and len(ds) == 6
+    for index in range(6):
+        cached, item = ds._cache[index]["image"], ds[index]["image"]
+        assert item.data_ptr() == cached.as_tensor().data_ptr()  # a view, not a copy
+    ds.start()
+    first = {it["dicom_relpath"] for it in ds._cache}
+    ds.update_cache()
+    second = {it["dicom_relpath"] for it in ds._cache}
+    ds.shutdown()
+    assert len(first - second) == 1  # ceil(6 * 0.25) = 2, capped by the one clip outside
+
+
+def test_cycle_chain_rejects_a_buffer_val_chain_and_an_untimed_dataset(
+    cycle_corpus, cycle_split_dir
+):
+    root = cycle_corpus["mimic_root"]
+    with pytest.raises(ValueError, match="train path"):
+        T.build_cycle_chain("val", 32, buffer=True)
+    with pytest.raises(ValueError, match="split must be train or val"):
+        T.build_cycle_chain("test", 32)
+    raw = MimicEchoDataset(root, cycle_split_dir, split="train", label_space="echoview")
+    with pytest.raises(ValueError, match="with_cine_timing"):
+        build_cycle_dataset(root, cycle_split_dir, "train", raw=raw, image_size=32)
