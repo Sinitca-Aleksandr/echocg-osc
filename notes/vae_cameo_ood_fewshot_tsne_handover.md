@@ -1,11 +1,11 @@
 # Handover: run the CAMEO OOD test of the VAE latent space (`notebooks/vae_cameo_ood_fewshot_tsne.ipynb`)
 
-**Status 2026-12-08: built, statically checked and smoke-tested on the build machine; NOT executed on
-the full data.** The notebook, its two committed CAMEO artifacts and this note follow the approved plan
-`.kilo/plans/1796724762764-cameo-ood-fewshot-tsne.md`. Section 11 lists what was done and where it
-departs from the plan. The notebook stays unexecuted here by decision: execute it on the machine that is
-meant to produce the numbers, following sections 4–8. Do not commit the notebook, `artifacts/paper/` or
-this note unless the user asks for it.
+**Status 2026-12-10: executed on the full data on this machine — section 12 documents the run.** Run 1
+finished `failed=None` in 28.1 min, the analysis proved reproducible (byte-identical tables, one
+`[skip]` line on the second run) and section 7 is written from the real tables. Sections 1–11 are the
+build record of 2026-12-08 kept as the runbook for a re-execution. The executed notebook, the
+`vae_cameo_*` tables and figures under `artifacts/paper/` and the section 12 addition are not
+committed unless the user asks for it.
 
 ## 1. Goal
 
@@ -31,18 +31,18 @@ Background documents, when present on the machine:
 
 ## 2. State
 
-| Item | State (2026-12-08, build machine) |
+| Item | State (2026-12-10) |
 | --- | --- |
-| `notebooks/vae_cameo_ood_fewshot_tsne.ipynb` | unexecuted build, 25 cells (7 markdown, 18 code), nbformat 4.5, cell ids unique, no outputs; untracked (not committed by decision) |
+| `notebooks/vae_cameo_ood_fewshot_tsne.ipynb` | executed build, 25 cells (7 markdown, 18 code), nbformat 4.5; outputs = full run 2, execution counts 1..18, sections 1–7 complete; an uncommitted change of the committed unexecuted build `dd13e43` |
 | `configs/cameo/split.csv`, `configs/cameo/manifest.csv` | committed in `11efdee` (branch `init-repo`, **not pushed**): 100 split rows (80 training / 20 testing subjects), 900 manifest rows |
 | `src/echocg_osc/cameo.py`, `tests/test_cameo.py`, `README.md` | committed in `11efdee`: `load_official_split`, `convert_split_txt`, `write_cameo_artifacts`, `OFFICIAL_SECTIONS`, `MANIFEST_COLUMNS`, seven new tests |
 | `pyproject.toml`, `uv.lock` | unchanged (pandas, pydicom, pylibjpeg, openTSNE were already dependencies) |
 | `uv run pytest` | 175 passed (168 before this task) |
 | `uv run ruff check src tests` | All checks passed |
 | `uv run ruff format --check src tests` | `src/echocg_osc/splits.py` reported by ruff 0.17.6 — a drift that predates this work (file untouched); leave it alone |
-| `runs/vae-cameo-ood-fewshot-tsne/embeddings/` | does not exist yet; the first full run creates it (about 180 MB, gitignored). The MIMIC export cache `runs/vae-baseline-fewshot-tsne/` is never touched |
-| `artifacts/paper/` | no `vae_cameo_*` file yet; the full run writes four tables and three figures |
-| `.env` | `DATASET_CAMEO_PATH=D:\Datasets\EchoCG\CAMEO` added on this machine (gitignored); the key is required by the notebook |
+| `runs/vae-cameo-ood-fewshot-tsne/embeddings/` | the export cache of the full run: `manifest.json` and, per encoder, `clips_mu.npy`, `clips_logvar.npy` (`[14 400, 3, 128]` float32), `clips_index.parquet` — about 180 MB, gitignored. Keep it: it makes every re-execution skip the pass. The MIMIC export cache `runs/vae-baseline-fewshot-tsne/` is never touched |
+| `artifacts/paper/` | `tables/vae_cameo_fewshot_{prototype,accuracy,macro_f1,per_class}.csv` and `figures/vae_cameo_{fewshot_metrics_vs_k,fewshot_confusion_matrices,latent_tsne}.png` — untracked, ready to commit |
+| `.env` | `DATASET_CAMEO_PATH=D:\Datasets\EchoCG\CAMEO\CAMEO` (gitignored). On 2026-12-10 the dataset had moved one level deeper (the archive was re-extracted as `<...>\CAMEO\CAMEO\001..100`); the root must be the folder that directly holds the subject folders, and the committed manifest then passes the `data` cell unchanged |
 | `runs/full-d3-mobilevit_s` | has `checkpoints/best.pt` but **no `COMPLETE` marker on this machine**; the notebook warns and uses `best.pt` |
 
 What was verified on the build machine:
@@ -161,16 +161,16 @@ dark-edged test points in nine colours with class contours, the confusion matric
 columns, and the metrics figure has rule B starting at k = 2. **The numbers of the smoke copy are not
 results** (15 subjects) and are not to be reported.
 
-## 6. Step 3 — full run (about 30 minutes on the build machine's GPU, most of it decoding)
+## 6. Step 3 — full run (28.1 min measured on this machine's GPU, most of it decoding)
 
 ```powershell
 uv run --with nbclient --with ipykernel python <tools>\run_notebook.py notebooks\vae_cameo_ood_fewshot_tsne.ipynb <repo>\notebooks <work>\full_run1.log
 ```
 
-The time is an estimate from the smoke pass (900 clips at about 1.4 s per clip is about 21 minutes of
-export); without a GPU the export runs on the CPU and takes considerably longer. Expected lines of the
-full run, derived from the code and the committed artifacts (none of them was produced by a full run
-yet):
+Measured: 28.1 min in all, the export pass 26.5 min (900 clips at about 1.76 s per clip on the RTX 4060
+Laptop, 8 GB, batch 8, no out-of-memory retry); the analysis after the cache takes 1.5 min. Without a
+GPU the export runs on the CPU and takes considerably longer. Expected lines of the
+full run, as produced by run 1:
 
 ```text
 official split: 80 training / 20 testing subjects
@@ -181,7 +181,7 @@ test part: 180 clips of 20 subjects, 9 classes
 clips: calibration 720, test 180, in 9 classes
 clips with fewer than 48 frames: 0 (0 repeated)
 [export] 900 clips x 16 windows x 4 encoders ...
-[done]   export in ... min
+[done]   export in 26.5 min
 export order check passed: exported and freshly encoded posteriors agree
 calibration and test clips share neither a clip nor a patient
 the calibration / test partition follows the official split
@@ -194,7 +194,7 @@ k =  10:  9 classes,   90 support clips, 180 queries
 k =  20:  9 classes,  180 support clips, 180 queries
 k = all:  9 classes,  720 support clips, 180 queries
 self-checks passed: identical support sets for every encoder (one shared draw per repeat), k distinct subjects per support
-3608 evaluations in ...s
+3608 evaluations in 11s
 patient bootstrap: 20 patients, 180 query clips, 2000 resamples
 reference set: 720 labelled calibration clips, 9 classes, perplexity 30
 t-SNE reproducibility check passed: 300 points fitted twice, identical coordinates
@@ -519,3 +519,26 @@ Where the result departs from the plan's text, and why:
 * **Confusion figure:** colourbar ticks `0, 1, 2, 5, 10, 20` (a class has 20 test clips) and a
   figure size for nine classes; `mass_contour` deduplicates equal contour levels (robustness only).
 * **`EXPECTED_TRAIN_SUBJECTS`** is derived (`001`–`100` minus the testing subjects), not typed out.
+
+## 12. Full run (2026-12-10, this machine)
+
+1. **Pre-flight correction.** The dataset had moved one level deeper since the build: the subject
+   folders live at `D:\Datasets\EchoCG\CAMEO\CAMEO\001..100` (the archive was re-extracted with its own
+   folder; the official `CAMEO_Train_Test_Split.txt` stayed next to it). `DATASET_CAMEO_PATH` in the
+   local `.env` was updated to the folder that directly holds the subject folders; every guard of the
+   `data` cell then passes against the committed artifacts unchanged (the manifest paths are relative
+   to that root). The first attempt with the stale root stopped at the notebook's own guard, as
+   designed — nothing was written.
+2. **Run 1** (`full_run1.log`): `failed=None` in 28.1 min; the export pass 26.5 min (900 clips at
+   1.76 s per clip, batch 8, no out-of-memory retry on the 8 GB RTX 4060 Laptop); every expected line
+   of section 6 present; no class-size warning on the full data; the `no COMPLETE marker` warning for
+   `mobilevit_s` as expected on this machine. Four tables and three figures written under
+   `artifacts/paper/`.
+3. **Reproducibility** (`full_run2.log`): fresh kernel, 1.5 min, one `[skip]   embeddings already
+   exported: 900 clips x 4 encoders` line, `failed=None`; all four CSVs byte-identical to run 1.
+4. **Conclusions.** Section 7 written from the tables only and inserted with `insert_conclusions.py`
+   (verbatim script; the placeholder cell replaced); `summarize_nb.py` → `SUMMARY OK` (execution
+   counts 1..18, no error output, no identifier in any output; sections 1–7 complete).
+5. **Not committed** (until the user asks): the executed notebook, the four `vae_cameo_*` tables, the
+   three figures, this note's updates. The export cache `runs/vae-cameo-ood-fewshot-tsne/` stays in
+   place so any re-execution skips the pass.
