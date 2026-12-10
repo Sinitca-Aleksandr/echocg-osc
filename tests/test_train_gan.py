@@ -168,6 +168,9 @@ def test_metrics_follow_val_every_and_segment_ends(gan_factory, tmp_path):
     ):
         assert isinstance(first[key], float), key
     assert 0.0 <= first["train_d_acc_real"] <= 1.0 and first["val_rec"] >= 0.0
+    # three trusted monitoring clips in three classes: each one is its own class centre
+    assert first["val_proto_acc"] == 1.0
+    assert first["val_proto_counts"] == {"a4c": 1, "a3c": 1, "psax_az": 1}
     assert 0.0 <= first["train_data_wait_frac"] <= 1.0 and first["train_step_s"] > 0.0
     assert first["cache"]["n_items"] == 6 and "val_fewshot_acc" not in first  # few-shot is off
     # the train means cover the steps since the previous record
@@ -511,6 +514,38 @@ def test_fewshot_accuracy_matches_a_brute_force():
         and "other" not in Q.FEWSHOT_CLASSES
         and len(Q.FEWSHOT_CLASSES) == 22
     )
+
+
+def test_prototype_accuracy_of_the_monitoring_subset_matches_a_brute_force(gan_factory, tmp_path):
+    # the shape of the real monitoring subset: 51 trusted clips in 15 classes, latent 128
+    trainer = gan_factory(tmp_path, "gan-proto")
+    trainer.setup()
+    rng = np.random.default_rng(0)
+    class_centres = rng.normal(size=(15, 128)) * 5.0
+    h_all = class_centres[np.arange(51) % 15][:, None, :] + rng.normal(scale=0.1, size=(51, 9, 128))
+    h_all[:, 8] = 100.0 * rng.normal(size=(51, 128))  # the closing frame stays out of the centre
+    entries = [
+        {"view": f"view{i % 15}", "label": i % 15} if i % 7 else {"view": "view0", "label": None}
+        for i in range(51)
+    ]
+    trainer.val_set.datalist = entries
+    named = [(i, entry["view"]) for i, entry in enumerate(entries) if entry["label"] is not None]
+    embeddings = np.stack([h_all[i, :8].mean(axis=0) for i, _ in named])
+    labels = np.asarray([view for _, view in named])
+    classes = np.unique(labels)
+    centres = np.stack([embeddings[labels == c].mean(axis=0) for c in classes])
+    predicted = classes[((embeddings[:, None] - centres[None]) ** 2).sum(axis=-1).argmin(axis=1)]
+    assert (predicted == labels).all()  # well separated classes: every clip is assigned rightly
+    assert trainer._prototype_accuracy(h_all) == {
+        "val_proto_acc": 1.0,
+        "val_proto_counts": {str(c): int((labels == c).sum()) for c in classes},
+    }
+    assert len(named) == 43  # the eight untrusted clips (label None) take no part
+    trainer.val_set.datalist = [{"view": "view1", "label": 1}] + [
+        {"view": "other", "label": None}
+    ] * 25
+    assert trainer._prototype_accuracy(h_all[:26]) == {}  # fewer than two named classes
+    assert trainer._prototype_accuracy(h_all[:26]) == {}  # fewer than two named classes
 
 
 def test_fewshot_entries_follow_the_protocol(cycle_corpus, cycle_split_dir):

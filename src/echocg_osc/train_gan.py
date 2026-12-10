@@ -1022,7 +1022,8 @@ class GanTrainer:
         if len({v for _, v in named}) < 2:
             return {}
         emb = np.stack([h_all[i, : G.CYCLE_CENTROID_FRAMES].mean(axis=0) for i, _ in named])
-        acc, counts = T.prototype_accuracy(emb, [v for _, v in named])
+        # the labels go in as an array: `prototype_accuracy` masks with `labels == c`
+        acc, counts = T.prototype_accuracy(emb, np.asarray([v for _, v in named]))
         return {"val_proto_acc": acc, "val_proto_counts": counts}
 
     # ----- records and checkpoints ---------------------------------------------------------
