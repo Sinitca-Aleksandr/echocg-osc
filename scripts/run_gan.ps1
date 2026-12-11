@@ -5,7 +5,7 @@ Stages 0, 2, 4 and 5 of the GAN cycle task (echocg gan-pool / echocg train-gan).
 .DESCRIPTION
 Pool    stage 0: rebuild the DICOM index (a full SHA-256 pass), audit the cine timing, freeze the pool
 Fast    stage 2: gan-fast-512 (chain sampling, few-shot on) and gan-fast-512-buffer (buffer, no few-shot)
-Pilot   stage 4: gan-pilot-mnv4-lam<lambda> for lambda in 0, 0.1, 1, 10 (2 048 clips, 3 700 steps)
+Pilot   stage 4: gan-pilot-mnv4-lam<lambda> for every -Lambdas value (2 048 clips, 3 700 steps)
 Full    stage 5: gan-full-mnv4-lam<lambda>, gan-full-mnv4-lam0, gan-full-mvit-lam<lambda>, gan-full-mvit-lam0
 
 A run with a COMPLETE marker is skipped ([skip]); the runs of one invocation go one after another
@@ -16,15 +16,18 @@ coverage gate of the task): a value that differs from its default adds the match
 (gan.lambda_l1) in the Pilot and Full stages; 0, the default, leaves the objective of the task.
 -ClipNonMse caps the adversarial and cycle terms at a loss value (gan.clip_non_mse), so that the
 reconstruction terms dominate first; 0, the default, leaves them alone.
--NameSuffix is appended to every run name of the Pilot and Full stages (e.g. "-l1" gives
-gan-pilot-mnv4-lam0-l1): a variant of the objective never overwrites the runs of the task.
+-Tag names a variant of the objective: its runs are gan-pilot-<tag>-mnv4-lam<lambda> and
+gan-full-<tag>-mnv4-lam<lambda> (e.g. -Tag l1), so a variant never overwrites the runs of the task.
+-Lambdas lists the lambda_cyc values of the Pilot stage, comma-separated in the invariant form
+(default "0,0.1,1,10"); completed runs are skipped, so an interrupted pilot is completed by
+running the same command again.
 
 .EXAMPLE
 .\scripts\run_gan.ps1 -Stage Pool
 .\scripts\run_gan.ps1 -Stage Fast
 .\scripts\run_gan.ps1 -Stage Pilot -Sampling buffer
 .\scripts\run_gan.ps1 -Stage Full -LambdaCyc 1 -Sampling buffer -CacheNum 14336 -ReplaceRate 0.05
-.\scripts\run_gan.ps1 -Stage Pilot -LambdaL1 1
+.\scripts\run_gan.ps1 -Stage Pilot -Lambdas 1,0.1 -LambdaL1 1 -Tag l1
 #>
 [CmdletBinding()]
 param(
@@ -35,7 +38,8 @@ param(
     [double]$LambdaCyc = 1,
     [double]$LambdaL1 = 0,
     [double]$ClipNonMse = 0,
-    [string]$NameSuffix = '',
+    [string]$Tag = '',
+    [string]$Lambdas = '0,0.1,1,10',
     [int]$CacheNum = 10240,
     [double]$ReplaceRate = 0.025,
     [int]$StepsFade = 4000,
@@ -93,6 +97,8 @@ try {
     }
 
     $objective = @()
+    $stagePrefix = if ($Tag) { "gan-pilot-$Tag" } else { "gan-pilot" }
+    $fullPrefix = if ($Tag) { "gan-full-$Tag" } else { "gan-full" }
     if ($LambdaL1 -ne 0) { $objective += "gan.lambda_l1=$(Format-Number $LambdaL1)" }
     if ($ClipNonMse -ne 0) { $objective += "gan.clip_non_mse=$(Format-Number $ClipNonMse)" }
     $schedule = @()
@@ -111,9 +117,12 @@ try {
     # ---- Stage Pilot: lambda_cyc on 2 048 clips --------------------------------------------
     if ($Stage -eq 'Pilot') {
         $pilot = @('max_train_clips=2048', 'gan.steps_fade=300', 'gan.steps_stab=500', "gan.sampling=$Sampling") + $objective
-        foreach ($lambda in @(0, 0.1, 1, 10)) {
+        $lambdaList = $Lambdas.Split(',') | ForEach-Object {
+            [double]::Parse($_.Trim(), [Globalization.CultureInfo]::InvariantCulture)
+        }
+        foreach ($lambda in $lambdaList) {
             $value = Format-Number $lambda
-            Invoke-Gan "gan-pilot-mnv4-lam$value$NameSuffix" ($pilot + @("gan.lambda_cycle=$value"))
+            Invoke-Gan "$stagePrefix-mnv4-lam$value" ($pilot + @("gan.lambda_cycle=$value"))
         }
     }
 
@@ -121,10 +130,10 @@ try {
     if ($Stage -eq 'Full') {
         $common = @("gan.sampling=$Sampling") + $schedule + $objective
         $value = Format-Number $LambdaCyc
-        Invoke-Gan "gan-full-mnv4-lam$value$NameSuffix" (@('backbone=mobilenetv4_conv_s', "gan.lambda_cycle=$value") + $common)
-        Invoke-Gan "gan-full-mnv4-lam0$NameSuffix" (@('backbone=mobilenetv4_conv_s', 'gan.lambda_cycle=0') + $common)
-        Invoke-Gan "gan-full-mvit-lam$value$NameSuffix" (@('backbone=mobilevit_s', "gan.lambda_cycle=$value") + $common)
-        Invoke-Gan "gan-full-mvit-lam0$NameSuffix" (@('backbone=mobilevit_s', 'gan.lambda_cycle=0') + $common)
+        Invoke-Gan "$fullPrefix-mnv4-lam$value" (@('backbone=mobilenetv4_conv_s', "gan.lambda_cycle=$value") + $common)
+        Invoke-Gan "$fullPrefix-mnv4-lam0" (@('backbone=mobilenetv4_conv_s', 'gan.lambda_cycle=0') + $common)
+        Invoke-Gan "$fullPrefix-mvit-lam$value" (@('backbone=mobilevit_s', "gan.lambda_cycle=$value") + $common)
+        Invoke-Gan "$fullPrefix-mvit-lam0" (@('backbone=mobilevit_s', 'gan.lambda_cycle=0') + $common)
     }
 }
 finally {
