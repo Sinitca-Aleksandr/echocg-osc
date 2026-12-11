@@ -39,6 +39,7 @@ gan:
   steps_stab: 7000
   lambda_cycle: 1.0
   lambda_l1: 0.0  # auxiliary L1 between the encoder input and the generator output; 0 = off
+  clip_non_mse: null  # cap on the adversarial and cycle terms (reconstruction first); null = off
   enc_gen_rounds: 2
   lr_generator: 2.0e-4
   lr_discriminator: 2.0e-4

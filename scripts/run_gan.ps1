@@ -14,6 +14,8 @@ and the script stops at the first non-zero exit code (continue with -Resume). -C
 coverage gate of the task): a value that differs from its default adds the matching --set.
 -LambdaL1 weights the auxiliary L1 term between the encoder input and the generator output
 (gan.lambda_l1) in the Pilot and Full stages; 0, the default, leaves the objective of the task.
+-ClipNonMse caps the adversarial and cycle terms at a loss value (gan.clip_non_mse), so that the
+reconstruction terms dominate first; 0, the default, leaves them alone.
 
 .EXAMPLE
 .\scripts\run_gan.ps1 -Stage Pool
@@ -30,6 +32,7 @@ param(
     [ValidateSet('chain', 'buffer')] [string]$Sampling = 'chain',
     [double]$LambdaCyc = 1,
     [double]$LambdaL1 = 0,
+    [double]$ClipNonMse = 0,
     [int]$CacheNum = 10240,
     [double]$ReplaceRate = 0.025,
     [int]$StepsFade = 4000,
@@ -88,6 +91,7 @@ try {
 
     $objective = @()
     if ($LambdaL1 -ne 0) { $objective += "gan.lambda_l1=$(Format-Number $LambdaL1)" }
+    if ($ClipNonMse -ne 0) { $objective += "gan.clip_non_mse=$(Format-Number $ClipNonMse)" }
     $schedule = @()
     if ($CacheNum -ne 10240) { $schedule += "cache_num=$CacheNum" }
     if ($ReplaceRate -ne 0.025) { $schedule += "replace_rate=$(Format-Number $ReplaceRate)" }

@@ -257,6 +257,36 @@ def test_l1_loss_and_the_weighted_losses():
     assert graded.grad.abs()[recon == target].eq(0.0).all()
 
 
+def test_clip_term_caps_a_term_but_keeps_its_gradient_alive():
+    below = torch.tensor(0.5, requires_grad=True)
+    G.clip_term(below, 1.0).backward()
+    assert float(below.grad) == pytest.approx(1.0)  # under the cap: untouched gradient
+    above = torch.tensor(4.0, requires_grad=True)
+    G.clip_term(above, 1.0).backward()
+    assert float(above.grad) == pytest.approx(0.25)  # cap / term: still pulls downwards
+    assert float(G.clip_term(torch.tensor(4.0), 1.0)) == pytest.approx(1.0)  # counts as the cap
+    plain = torch.tensor(4.0, requires_grad=True)
+    assert G.clip_term(plain, None) is plain and G.clip_term(plain, 0.0) is plain  # off
+    logits, rec, cycle = torch.tensor([-2.0, 3.0]), torch.tensor(0.05), torch.tensor(30.0)
+    adversarial = float(G.adversarial_term(logits, True))
+    assert float(G.encoder_loss(rec, logits, cycle, 1.0, clip=0.2)) == pytest.approx(
+        0.05 + 0.2 + 0.2
+    )  # every non-reconstruction term at the cap
+    assert float(G.encoder_loss(rec, logits, cycle, 1.0)) == pytest.approx(
+        0.05 + adversarial + 30.0
+    )  # the objective of the task
+    both = adversarial + adversarial
+    assert float(G.generator_loss(logits, rec, logits)) == pytest.approx(rec + both)
+    assert float(G.generator_loss(logits, rec, logits, clip=0.2)) == pytest.approx(0.05 + 0.4)
+    l1 = torch.tensor(0.3)
+    assert float(G.encoder_loss(rec, logits, cycle, 1.0, l1, 2.0, 0.2)) == pytest.approx(
+        0.05 + 0.4 + 0.6
+    )  # the L1 term is a reconstruction term: never clipped
+    graded = torch.tensor([30.0], requires_grad=True)
+    G.encoder_loss(rec, logits, graded, 1.0, clip=1.0).sum().backward()
+    assert float(graded.grad[0]) == pytest.approx(1.0 / 30.0)  # the cycle loss stays trainable
+
+
 # ----- the cardiac-cycle loss ------------------------------------------------------------------
 def test_ideal_cycles_have_zero_penalty():
     rng = np.random.default_rng(0)

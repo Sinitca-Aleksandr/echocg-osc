@@ -112,6 +112,8 @@ TRAIN_MEANS = (
     "cycle_radius",
     "cycle_angle",
     "cycle_close",
+    "adv_e",
+    "adv_g",
     "grad_e",
     "grad_g",
     "grad_d",
@@ -131,6 +133,8 @@ ROUND_MEANS = (
     "cycle_radius",
     "cycle_angle",
     "cycle_close",
+    "adv_e",
+    "adv_g",
 )
 
 #: Columns of ``metrics.jsonl`` that :func:`summarize_metrics` averages per segment.
@@ -807,14 +811,17 @@ class GanTrainer:
             rec, empty = G.masked_mse(fake_h, prepared.target, prepared.mask)
             l1 = G.l1_loss(fake_h, prepared.target)
             breakdown, cycle = G.cycle_loss(h, prepared.targets)
+            d_fake_h = discriminator(fake_h, level, alpha)
             l_e = G.encoder_loss(
                 rec,
-                discriminator(fake_h, level, alpha),
+                d_fake_h,
                 cycle,
                 cfg.gan.lambda_cycle,
                 l1,
                 cfg.gan.lambda_l1,
+                cfg.gan.clip_non_mse,
             )
+            adv_e = G.adversarial_term(d_fake_h.detach(), True)
             self.opt_e.zero_grad(set_to_none=True)
             l_e.backward()
             grad_e = nn.utils.clip_grad_norm_(self._encoder_params, cfg.grad_clip)
@@ -825,8 +832,17 @@ class GanTrainer:
             rec_g, _ = G.masked_mse(fake_const, prepared.target, prepared.mask)
             l1_g = G.l1_loss(fake_const, prepared.target)
             d_fake_z = discriminator(generator(z, level, alpha), level, alpha)
+            d_fake_const = discriminator(fake_const, level, alpha)
             l_g = G.generator_loss(
-                d_fake_z, rec_g, discriminator(fake_const, level, alpha), l1_g, cfg.gan.lambda_l1
+                d_fake_z,
+                rec_g,
+                d_fake_const,
+                l1_g,
+                cfg.gan.lambda_l1,
+                cfg.gan.clip_non_mse,
+            )
+            adv_g = G.adversarial_term(d_fake_z.detach(), True) + G.adversarial_term(
+                d_fake_const.detach(), True
             )
             self.opt_g.zero_grad(set_to_none=True)
             l_g.backward()
@@ -839,10 +855,17 @@ class GanTrainer:
                 ("l_rec", rec),
                 ("l1", l1),
                 ("cycle", cycle),
+                ("adv_e", adv_e),
+                ("adv_g", adv_g),
             ):
-                totals[key] += value.detach()
+                totals[key] += (
+                    value.detach()
+                    if torch.is_tensor(value)
+                    else torch.tensor(value, device=self.device)
+                )
             for key in ("plane", "radius", "angle", "close"):
                 totals[f"cycle_{key}"] += getattr(breakdown, key)
+
         rounds = cfg.gan.enc_gen_rounds
         step_s = time.perf_counter() - t0
         return {

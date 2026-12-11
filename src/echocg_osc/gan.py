@@ -242,7 +242,7 @@ def masked_mse(
     return loss, empty.detach()
 
 
-def _bce(logits: torch.Tensor, real: bool) -> torch.Tensor:
+def adversarial_term(logits: torch.Tensor, real: bool) -> torch.Tensor:
     """Mean over frames of the BCE-with-logits against all-ones (``real``) or all-zeros."""
     target = torch.ones_like(logits) if real else torch.zeros_like(logits)
     return F.binary_cross_entropy_with_logits(logits.float(), target)
@@ -250,7 +250,7 @@ def _bce(logits: torch.Tensor, real: bool) -> torch.Tensor:
 
 def discriminator_loss(d_real: torch.Tensor, d_fake_z: torch.Tensor) -> torch.Tensor:
     """``L_D = BCE(D(x), 1) + BCE(D(G(z)), 0)``."""
-    return _bce(d_real, True) + _bce(d_fake_z, False)
+    return adversarial_term(d_real, True) + adversarial_term(d_fake_z, False)
 
 
 def l1_loss(recon: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -264,6 +264,20 @@ def l1_loss(recon: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
     return (recon.float() - target.float()).abs().mean()
 
 
+def clip_term(term: torch.Tensor, cap: float | None) -> torch.Tensor:
+    """Cap a non-reconstruction term at *cap* without switching its gradient off.
+
+    Above the cap the term counts as ``cap`` and its gradient is scaled by ``cap / term``
+    (detached): it still pulls downwards until it comes under the cap. A plain ``clamp`` would
+    freeze it above the cap for good - fatal for the cycle loss, which nothing else brings
+    down. ``None`` (or 0) leaves the term alone.
+    """
+    if cap is None or float(cap) <= 0.0:
+        return term
+    scale = (float(cap) / term.detach().clamp_min(1e-12)).clamp(max=1.0)
+    return term * scale
+
+
 def encoder_loss(
     rec: torch.Tensor,
     d_fake_h: torch.Tensor,
@@ -271,9 +285,18 @@ def encoder_loss(
     lambda_cycle: float,
     l1: torch.Tensor | None = None,
     lambda_l1: float = 0.0,
+    clip: float | None = None,
 ) -> torch.Tensor:
-    """``L_E = rec + BCE(D(G(h)), 1) + lambda_cycle * cycle`` (+ ``lambda_l1 * l1`` if weighted)."""
-    total = rec + _bce(d_fake_h, True) + float(lambda_cycle) * cycle
+    """``L_E = rec + BCE(D(G(h)), 1) + lambda_cycle * cycle`` (+ ``lambda_l1 * l1`` if weighted).
+
+    With *clip* the two non-reconstruction terms (adversarial, cycle) go through
+    :func:`clip_term`: the reconstruction terms dominate until they are under the cap.
+    """
+    total = (
+        rec
+        + clip_term(adversarial_term(d_fake_h, True), clip)
+        + clip_term(float(lambda_cycle) * cycle, clip)
+    )
     if l1 is not None and float(lambda_l1) > 0.0:
         total = total + float(lambda_l1) * l1
     return total
@@ -285,9 +308,17 @@ def generator_loss(
     d_fake_h: torch.Tensor,
     l1: torch.Tensor | None = None,
     lambda_l1: float = 0.0,
+    clip: float | None = None,
 ) -> torch.Tensor:
-    """``L_G = BCE(D(G(z)), 1) + rec + BCE(D(G(h)), 1)`` (+ ``lambda_l1 * l1`` when weighted)."""
-    total = _bce(d_fake_z, True) + rec + _bce(d_fake_h, True)
+    """``L_G = BCE(D(G(z)), 1) + rec + BCE(D(G(h)), 1) (+ ``lambda_l1 * l1`` when weighted).
+
+    With *clip* the two adversarial terms go through :func:`clip_term`.
+    """
+    total = (
+        clip_term(adversarial_term(d_fake_z, True), clip)
+        + rec
+        + clip_term(adversarial_term(d_fake_h, True), clip)
+    )
     if l1 is not None and float(lambda_l1) > 0.0:
         total = total + float(lambda_l1) * l1
     return total
@@ -511,8 +542,10 @@ __all__ = [
     "Generator",
     "Segment",
     "alpha_at",
+    "adversarial_term",
     "angle_penalty",
     "build_segments",
+    "clip_term",
     "cycle_diagnostics",
     "cycle_loss",
     "cycle_terms",

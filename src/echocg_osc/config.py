@@ -162,6 +162,9 @@ class GanConfig(BaseModel):
     lambda_l1: float = Field(
         0.0, ge=0.0
     )  # auxiliary L1 (encoder input against generator output); 0 = off
+    clip_non_mse: float | None = Field(
+        None, ge=0.0
+    )  # cap on the adversarial and cycle terms; None = off
     enc_gen_rounds: int = Field(2, ge=1)  # encoder + generator rounds per discriminator step
     lr_generator: float = Field(2.0e-4, gt=0.0)
     lr_discriminator: float = Field(2.0e-4, gt=0.0)

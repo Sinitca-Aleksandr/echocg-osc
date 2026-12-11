@@ -52,7 +52,10 @@ A GAN run (`echocg train-gan`, base file `configs/gan.yaml`) contains `config.ya
 (one per schedule segment), `samples/` (generated and reconstructed frames per segment) and
 `COMPLETE`; there is no `best.pt`. `--resume` continues an interrupted run from `last.pt`.
 Every training run checks its clips against the frozen pool `gan-pool.{train,val}.txt` written
-by `echocg gan-pool` and stops when a frozen list does not match.
+by `echocg gan-pool` and stops when a frozen list does not match. Two optional terms for a run
+that does not get off the ground are off by default: `gan.lambda_l1` (an auxiliary L1 between
+the encoder input and the generator output) and `gan.clip_non_mse` (a cap on the adversarial and
+cycle terms, so that the reconstruction dominates first).
 
 ## Datasets (MONAI)
 
