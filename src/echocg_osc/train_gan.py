@@ -114,6 +114,8 @@ TRAIN_MEANS = (
     "cycle_close",
     "adv_e",
     "adv_g",
+    "scale_adv_e",
+    "scale_cycle",
     "grad_e",
     "grad_g",
     "grad_d",
@@ -135,6 +137,8 @@ ROUND_MEANS = (
     "cycle_close",
     "adv_e",
     "adv_g",
+    "scale_adv_e",
+    "scale_cycle",
 )
 
 #: Columns of ``metrics.jsonl`` that :func:`summarize_metrics` averages per segment.
@@ -771,7 +775,11 @@ class GanTrainer:
 
     def _train_means(self) -> dict[str, float]:
         n = max(1, self._n_steps)
-        means = {f"train_{key}": round(float(self._sums[key] / n), 6) for key in TRAIN_MEANS}
+        # the balance scales can be tiny (1e-7): ten digits keep them from reading as zero
+        means = {
+            f"train_{key}": round(float(self._sums[key] / n), 10 if key.startswith("scale_") else 6)
+            for key in TRAIN_MEANS
+        }
         step_s = float(self._sums["step_s"])
         means["train_step_s"] = round(step_s / n, 4)
         means["train_data_wait_frac"] = round(float(self._sums["data_s"]) / max(step_s, 1e-9), 4)
@@ -807,6 +815,7 @@ class GanTrainer:
         acc_fake = (d_fake_z < 0).float().mean().detach()
         # 2./3. encoder and generator rounds
         totals = {key: torch.zeros((), device=self.device) for key in ROUND_MEANS}
+        one = torch.ones((), device=self.device)
         grad_e = grad_g = mask_empty = None
         for _ in range(cfg.gan.enc_gen_rounds):
             with T.autocast_context(self.device, cfg):
@@ -817,15 +826,28 @@ class GanTrainer:
             l1 = G.l1_loss(fake_h, prepared.target)
             breakdown, cycle = G.cycle_loss(h, prepared.targets)
             d_fake_h = discriminator(fake_h, level, alpha)
-            l_e = G.encoder_loss(
-                rec,
-                d_fake_h,
-                cycle,
-                cfg.gan.lambda_cycle,
-                l1,
-                cfg.gan.lambda_l1,
-                cfg.gan.clip_non_mse,
-            )
+            if cfg.gan.balance_grads is None:
+                l_e = G.encoder_loss(
+                    rec,
+                    d_fake_h,
+                    cycle,
+                    cfg.gan.lambda_cycle,
+                    l1,
+                    cfg.gan.lambda_l1,
+                    cfg.gan.clip_non_mse,
+                )
+                scale_adv_e = scale_cycle = one
+            else:
+                l_e, scale_adv_e, scale_cycle = G.balanced_encoder_loss(
+                    rec,
+                    d_fake_h,
+                    cycle,
+                    cfg.gan.lambda_cycle,
+                    h,
+                    cfg.gan.balance_grads,
+                    l1,
+                    cfg.gan.lambda_l1,
+                )
             adv_e = G.adversarial_term(d_fake_h.detach(), True)
             self.opt_e.zero_grad(set_to_none=True)
             l_e.backward()
@@ -862,6 +884,8 @@ class GanTrainer:
                 ("cycle", cycle),
                 ("adv_e", adv_e),
                 ("adv_g", adv_g),
+                ("scale_adv_e", scale_adv_e),
+                ("scale_cycle", scale_cycle),
             ):
                 totals[key] += (
                     value.detach()

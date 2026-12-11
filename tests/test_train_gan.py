@@ -37,6 +37,8 @@ TERMS = (
     "cycle_close",
     "adv_e",
     "adv_g",
+    "scale_adv_e",
+    "scale_cycle",
     "grad_e",
     "grad_g",
     "grad_d",
@@ -482,6 +484,19 @@ def test_checkpoint_hash_comes_from_the_trainer_unless_given(gan_factory, tmp_pa
     assert T.load_checkpoint(path)["git_commit"] == "captured"
     save()
     assert T.load_checkpoint(path)["git_commit"] == T.git_commit()  # the hash of the moment
+
+
+def test_the_gradient_balance_bounds_the_encoder_terms(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-balance", **{"gan.balance_grads": 1.0})
+    trainer.fit()
+    records = _lines(trainer.paths.metrics)
+    for record in records:  # the scales are means over steps: 1 = the term was the smaller one
+        assert 0.0 <= record["train_scale_adv_e"] <= 1.0
+        assert 0.0 <= record["train_scale_cycle"] <= 1.0
+    assert any(
+        record["train_scale_cycle"] < 1.0 for record in records
+    )  # the cycle term was bounded
+    assert load_run_config(trainer.paths.root, "final.pt").gan.balance_grads == 1.0
 
 
 def test_given_datasets_are_used(gan_factory, tmp_path):

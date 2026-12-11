@@ -324,6 +324,54 @@ def generator_loss(
     return total
 
 
+def balance_scale(
+    grad_term: torch.Tensor, grad_reference: torch.Tensor, kappa: float
+) -> torch.Tensor:
+    """Factor that keeps *grad_term* at most ``kappa`` times ``grad_reference`` in norm.
+
+    ``min(1, kappa * ||grad_reference|| / ||grad_term||)``, detached: 1 when the term is already
+    the smaller one, has no gradient, or has no reference to measure against (a reference
+    gradient of norm below 1e-12 would otherwise switch every term - and with them the encoder -
+    off).
+    """
+    norm_term = torch.linalg.vector_norm(grad_term.detach())
+    norm_reference = torch.linalg.vector_norm(grad_reference.detach())
+    scale = (float(kappa) * norm_reference / norm_term.clamp_min(1e-12)).clamp(max=1.0)
+    return torch.where(norm_reference > 1e-12, scale, torch.ones_like(scale))
+
+
+def balanced_encoder_loss(
+    rec: torch.Tensor,
+    d_fake_h: torch.Tensor,
+    cycle: torch.Tensor,
+    lambda_cycle: float,
+    h: torch.Tensor,
+    kappa: float,
+    l1: torch.Tensor | None = None,
+    lambda_l1: float = 0.0,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``L_E`` with the non-reconstruction terms bounded at the embedding.
+
+    The same terms as :func:`encoder_loss`, but the adversarial and the cycle term are each
+    scaled so that their gradient towards the embeddings ``h [B, 9, D]`` is at most ``kappa``
+    times the gradient of the reconstruction terms (masked MSE, auxiliary L1) towards ``h``.
+    A cap on the loss *value* cannot do this: a term can be small in value and dominate the
+    gradient by orders of magnitude - what drives the encoder into a collapsed cycle.
+    Returns ``(loss, scale_adversarial, scale_cycle)``, the scales detached.
+    """
+    reconstruction = rec
+    if l1 is not None and float(lambda_l1) > 0.0:
+        reconstruction = reconstruction + float(lambda_l1) * l1
+    grad_reference = torch.autograd.grad(reconstruction, h, retain_graph=True)[0]
+    scaled, scales = [], []
+    for term in (adversarial_term(d_fake_h, True), float(lambda_cycle) * cycle):
+        grad_term = torch.autograd.grad(term, h, retain_graph=True)[0]
+        scale = balance_scale(grad_term, grad_reference, kappa)
+        scaled.append(term * scale)
+        scales.append(scale)
+    return reconstruction + scaled[0] + scaled[1], scales[0], scales[1]
+
+
 # ----- the cardiac-cycle loss ------------------------------------------------------------------
 def top_plane_basis(u: torch.Tensor, *, method: Literal["svd", "eigh"] = "svd") -> torch.Tensor:
     """Orthonormal basis ``[B, D, 2]`` of the best plane through the rows of *u* (no gradient).
@@ -543,6 +591,8 @@ __all__ = [
     "Segment",
     "alpha_at",
     "adversarial_term",
+    "balance_scale",
+    "balanced_encoder_loss",
     "angle_penalty",
     "build_segments",
     "clip_term",

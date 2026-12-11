@@ -165,6 +165,9 @@ class GanConfig(BaseModel):
     clip_non_mse: float | None = Field(
         None, ge=0.0
     )  # cap on the adversarial and cycle terms; None = off
+    balance_grads: float | None = Field(
+        None, gt=0.0
+    )  # their gradient towards the embedding at most kappa x the reconstruction's; None = off
     enc_gen_rounds: int = Field(2, ge=1)  # encoder + generator rounds per discriminator step
     lr_generator: float = Field(2.0e-4, gt=0.0)
     lr_discriminator: float = Field(2.0e-4, gt=0.0)

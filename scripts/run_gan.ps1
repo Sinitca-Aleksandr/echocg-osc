@@ -16,6 +16,9 @@ coverage gate of the task): a value that differs from its default adds the match
 (gan.lambda_l1) in the Pilot and Full stages; 0, the default, leaves the objective of the task.
 -ClipNonMse caps the adversarial and cycle terms at a loss value (gan.clip_non_mse), so that the
 reconstruction terms dominate first; 0, the default, leaves them alone.
+-BalanceGrads bounds the gradient of the adversarial and cycle terms towards the embedding at
+kappa times the reconstruction gradient (gan.balance_grads), the gradient form of "reconstruction
+dominant"; 0, the default, leaves them alone.
 -Tag names a variant of the objective: its runs are gan-pilot-<tag>-mnv4-lam<lambda> and
 gan-full-<tag>-mnv4-lam<lambda> (e.g. -Tag l1), so a variant never overwrites the runs of the task.
 -Lambdas lists the lambda_cyc values of the Pilot stage, comma-separated in the invariant form
@@ -38,6 +41,7 @@ param(
     [double]$LambdaCyc = 1,
     [double]$LambdaL1 = 0,
     [double]$ClipNonMse = 0,
+    [double]$BalanceGrads = 0,
     [string]$Tag = '',
     [string]$Lambdas = '0,0.1,1,10',
     [int]$CacheNum = 10240,
@@ -101,6 +105,7 @@ try {
     $fullPrefix = if ($Tag) { "gan-full-$Tag" } else { "gan-full" }
     if ($LambdaL1 -ne 0) { $objective += "gan.lambda_l1=$(Format-Number $LambdaL1)" }
     if ($ClipNonMse -ne 0) { $objective += "gan.clip_non_mse=$(Format-Number $ClipNonMse)" }
+    if ($BalanceGrads -ne 0) { $objective += "gan.balance_grads=$(Format-Number $BalanceGrads)" }
     $schedule = @()
     if ($CacheNum -ne 10240) { $schedule += "cache_num=$CacheNum" }
     if ($ReplaceRate -ne 0.025) { $schedule += "replace_rate=$(Format-Number $ReplaceRate)" }

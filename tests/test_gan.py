@@ -287,6 +287,43 @@ def test_clip_term_caps_a_term_but_keeps_its_gradient_alive():
     assert float(graded.grad[0]) == pytest.approx(1.0 / 30.0)  # the cycle loss stays trainable
 
 
+def test_balanced_encoder_loss_bounds_the_gradients_at_the_embedding():
+    def run(kappa):
+        # three terms whose gradients towards h are +0.01, -1 and +100 per element
+        h = torch.zeros(4, 9, 3, requires_grad=True)
+        flat = h.flatten(0, 1)
+        rec = 0.01 * flat.sum()
+        logits = 2.0 * flat.sum()  # softplus(-logits): gradient -2 sigmoid(-logits) = -1 at zero
+        cycle = 100.0 * flat.sum()
+        loss, scale_adv, scale_cycle = G.balanced_encoder_loss(rec, logits, cycle, 1.0, h, kappa)
+        (gradient,) = torch.autograd.grad(loss, h)
+        return gradient, float(scale_adv), float(scale_cycle)
+
+    gradient, scale_adv, scale_cycle = run(1.0)  # each term at most the reconstruction gradient
+    assert scale_adv == pytest.approx(0.01) and scale_cycle == pytest.approx(1e-4)
+    torch.testing.assert_close(gradient, torch.full_like(gradient, 0.01))  # +0.01 - 0.01 + 0.01
+    gradient, scale_adv, scale_cycle = run(0.5)
+    assert scale_adv == pytest.approx(0.005) and scale_cycle == pytest.approx(5e-5)
+    torch.testing.assert_close(gradient, torch.full_like(gradient, 0.01))  # +0.01 - 0.005 + 0.005
+    gradient, scale_adv, scale_cycle = run(
+        20000.0
+    )  # a bound wider than the worst ratio: nothing scaled
+    assert scale_adv == pytest.approx(1.0) and scale_cycle == pytest.approx(1.0)
+    torch.testing.assert_close(gradient, torch.full_like(gradient, 99.01))
+    zero = torch.zeros(4, 9, 3, requires_grad=True)
+    _, _, scale_cycle = G.balanced_encoder_loss(
+        0.01 * zero.sum(), 0.001 * zero.sum(), 0.0 * zero.sum(), 0.0, zero, 1.0
+    )
+    assert scale_cycle == 1.0  # a term without gradient (lambda_cycle = 0) is left alone
+    assert float(G.balance_scale(torch.tensor([3.0, 4.0]), torch.tensor([3.0, 4.0]), 2.0)) == 1.0
+    assert float(
+        G.balance_scale(torch.tensor([30.0, 40.0]), torch.tensor([3.0, 4.0]), 0.5)
+    ) == pytest.approx(0.05)
+    assert (
+        float(G.balance_scale(torch.tensor([30.0, 40.0]), torch.zeros(2), 1.0)) == 1.0
+    )  # no reference
+
+
 # ----- the cardiac-cycle loss ------------------------------------------------------------------
 def test_ideal_cycles_have_zero_penalty():
     rng = np.random.default_rng(0)

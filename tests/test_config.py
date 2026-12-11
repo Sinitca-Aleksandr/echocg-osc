@@ -130,6 +130,13 @@ def test_default_gan_section_is_valid_and_checks_its_resolutions():
     assert cfg.gan.lambda_cycle == 1.0 and cfg.gan.sampling == "chain"
     assert cfg.gan.lambda_l1 == 0.0  # the auxiliary L1 term is off by default
     assert cfg.gan.clip_non_mse is None  # and the adversarial / cycle terms are not capped
+    assert cfg.gan.balance_grads is None
+    assert (
+        Config.model_validate({"gan": {"balance_grads": 1.0}, "_env_file": None}).gan.balance_grads
+        == 1.0
+    )
+    with pytest.raises(pydantic.ValidationError, match="greater than 0"):
+        Config.model_validate({"gan": {"balance_grads": 0.0}, "_env_file": None})
     assert (
         Config.model_validate({"gan": {"clip_non_mse": 0.3}, "_env_file": None}).gan.clip_non_mse
         == 0.3
@@ -185,6 +192,7 @@ def test_shipped_gan_yaml_loads():
     assert cfg.gan.steps_fade == 4000 and cfg.gan.steps_stab == 7000
     assert cfg.gan.lambda_cycle == 1.0 and cfg.gan.adam_betas == (0.5, 0.999)
     assert cfg.gan.lambda_l1 == 0.0 and cfg.gan.clip_non_mse is None
+    assert cfg.gan.balance_grads is None
     assert cfg.gan.lr_generator == cfg.gan.lr_discriminator == 2.0e-4
     assert cfg.gan.default_heart_rate == 65.0 and cfg.gan.default_fps == 30.0
     assert cfg.gan.timing_workers == 16 and cfg.gan.sampling == "chain"
