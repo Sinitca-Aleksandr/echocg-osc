@@ -16,6 +16,8 @@ coverage gate of the task): a value that differs from its default adds the match
 (gan.lambda_l1) in the Pilot and Full stages; 0, the default, leaves the objective of the task.
 -ClipNonMse caps the adversarial and cycle terms at a loss value (gan.clip_non_mse), so that the
 reconstruction terms dominate first; 0, the default, leaves them alone.
+-NameSuffix is appended to every run name of the Pilot and Full stages (e.g. "-l1" gives
+gan-pilot-mnv4-lam0-l1): a variant of the objective never overwrites the runs of the task.
 
 .EXAMPLE
 .\scripts\run_gan.ps1 -Stage Pool
@@ -33,6 +35,7 @@ param(
     [double]$LambdaCyc = 1,
     [double]$LambdaL1 = 0,
     [double]$ClipNonMse = 0,
+    [string]$NameSuffix = '',
     [int]$CacheNum = 10240,
     [double]$ReplaceRate = 0.025,
     [int]$StepsFade = 4000,
@@ -110,7 +113,7 @@ try {
         $pilot = @('max_train_clips=2048', 'gan.steps_fade=300', 'gan.steps_stab=500', "gan.sampling=$Sampling") + $objective
         foreach ($lambda in @(0, 0.1, 1, 10)) {
             $value = Format-Number $lambda
-            Invoke-Gan "gan-pilot-mnv4-lam$value" ($pilot + @("gan.lambda_cycle=$value"))
+            Invoke-Gan "gan-pilot-mnv4-lam$value$NameSuffix" ($pilot + @("gan.lambda_cycle=$value"))
         }
     }
 
@@ -118,10 +121,10 @@ try {
     if ($Stage -eq 'Full') {
         $common = @("gan.sampling=$Sampling") + $schedule + $objective
         $value = Format-Number $LambdaCyc
-        Invoke-Gan "gan-full-mnv4-lam$value" (@('backbone=mobilenetv4_conv_s', "gan.lambda_cycle=$value") + $common)
-        Invoke-Gan 'gan-full-mnv4-lam0' (@('backbone=mobilenetv4_conv_s', 'gan.lambda_cycle=0') + $common)
-        Invoke-Gan "gan-full-mvit-lam$value" (@('backbone=mobilevit_s', "gan.lambda_cycle=$value") + $common)
-        Invoke-Gan 'gan-full-mvit-lam0' (@('backbone=mobilevit_s', 'gan.lambda_cycle=0') + $common)
+        Invoke-Gan "gan-full-mnv4-lam$value$NameSuffix" (@('backbone=mobilenetv4_conv_s', "gan.lambda_cycle=$value") + $common)
+        Invoke-Gan "gan-full-mnv4-lam0$NameSuffix" (@('backbone=mobilenetv4_conv_s', 'gan.lambda_cycle=0') + $common)
+        Invoke-Gan "gan-full-mvit-lam$value$NameSuffix" (@('backbone=mobilevit_s', "gan.lambda_cycle=$value") + $common)
+        Invoke-Gan "gan-full-mvit-lam0$NameSuffix" (@('backbone=mobilevit_s', 'gan.lambda_cycle=0') + $common)
     }
 }
 finally {

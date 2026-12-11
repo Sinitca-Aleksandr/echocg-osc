@@ -313,6 +313,7 @@ def save_gan_checkpoint(
     val_metrics: dict[str, Any] | None = None,
     segment: G.Segment | None = None,
     training: dict[str, Any] | None = None,
+    git_commit: str | None = None,
 ) -> None:
     """Write a GAN checkpoint atomically.
 
@@ -320,6 +321,8 @@ def save_gan_checkpoint(
     and :func:`echocg_osc.export.load_run_config` read), ``generator, discriminator, step,
     resolution, level, alpha, segment`` (1-based), ``phase, val_metrics, git_commit, seed``.
     *training* (the three optimizers and the random generators) goes into ``last.pt`` only.
+    *git_commit* is the hash the trainer captured when the run started; without it the hash
+    of the moment is written, which misnames a run that outlived a commit.
     """
     payload: dict[str, Any] = {
         "backbone": cfg.backbone,
@@ -335,7 +338,7 @@ def save_gan_checkpoint(
         "segment": None if segment is None else segment.index + 1,
         "phase": None if segment is None else segment.phase,
         "val_metrics": val_metrics or {},
-        "git_commit": T.git_commit(),
+        "git_commit": git_commit if git_commit is not None else T.git_commit(),
         "seed": cfg.seed,
     }
     if training is not None:
@@ -464,6 +467,7 @@ class GanTrainer:
         self._last_cache_record: dict[str, Any] = {}
         self._final_fewshot_acc: float | None = None
         self._last_metrics: dict[str, Any] = {}
+        self.git_commit: str | None = None
 
     @property
     def cache_base(self):
@@ -489,9 +493,10 @@ class GanTrainer:
         cfg = self.cfg
         seed_everything(cfg.seed)
         self._configure_logging()
+        self.git_commit = T.git_commit()  # the code that runs: fixed here, not at the end
         self.paths.config.write_text(cfg.to_yaml(), encoding="utf-8")
         env = T.environment_info(self.device)
-        env["git_commit"] = T.git_commit()
+        env["git_commit"] = self.git_commit
         self.logger.info("run %s -> %s", self.run_name, self.paths.root)
         self.logger.info("environment %s", env)
         assert_manifest_disjoint(self.manifest)
@@ -1092,6 +1097,7 @@ class GanTrainer:
             alpha=G.alpha_at(segment, t),
             val_metrics=self._last_metrics,
             segment=segment,
+            git_commit=self.git_commit,
             training={
                 "opt_e": self.opt_e.state_dict(),
                 "opt_g": self.opt_g.state_dict(),
@@ -1321,6 +1327,7 @@ class GanTrainer:
                 alpha=1.0,
                 val_metrics=self._last_metrics,
                 segment=segments[-1],
+                git_commit=self.git_commit,
             )
             complete = {
                 "run": self.run_name,
@@ -1329,7 +1336,7 @@ class GanTrainer:
                 "sampling": cfg.gan.sampling,
                 "steps": self.step,
                 "resolution": segments[-1].resolution,
-                "git_commit": T.git_commit(),
+                "git_commit": self.git_commit,
                 "final_val_fewshot_acc": self._final_fewshot_acc,
             }
             self.paths.complete.write_text(json.dumps(complete, indent=2) + "\n", encoding="utf-8")
@@ -1368,6 +1375,7 @@ class GanTrainer:
             alpha=1.0 if segment.phase == "stab" else G.alpha_at(segment, segment.length - 1),
             val_metrics=last if closed else {},
             segment=segment,
+            git_commit=self.git_commit,
         )
         self.render_samples(self._segment_tag(segment), segment.level)
         self.logger.info(

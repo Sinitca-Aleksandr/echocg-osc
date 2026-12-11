@@ -443,6 +443,47 @@ def test_the_clip_of_the_non_mse_terms_enters_the_step(gan_factory, tmp_path):
     assert all(torch.isfinite(value).all() for value in capped.values())
 
 
+def test_the_run_records_the_commit_it_started_with(gan_factory, tmp_path, monkeypatch):
+    monkeypatch.setattr(T, "git_commit", lambda: "0" * 40)  # HEAD when the run starts
+    trainer = gan_factory(tmp_path, "gan-commit")
+    trainer.fit()
+    monkeypatch.setattr(T, "git_commit", lambda: "f" * 40)  # a commit the run outlived
+    assert json.loads(trainer.paths.complete.read_text(encoding="utf-8"))["git_commit"] == "0" * 40
+    for path in (
+        trainer.paths.final,
+        trainer.paths.checkpoints / "seg01-8-stab.pt",
+        trainer.paths.last,
+    ):
+        assert T.load_checkpoint(path)["git_commit"] == "0" * 40
+    env = json.loads(trainer.paths.env.read_text(encoding="utf-8"))
+    assert env["git_commit"] == "0" * 40
+
+
+def test_checkpoint_hash_comes_from_the_trainer_unless_given(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-commit-default")
+    trainer.setup()
+    path = tmp_path / "hand-made.pt"
+    encoder, generator, discriminator = trainer.encoder, trainer.generator, trainer.discriminator
+
+    def save(**kwargs):
+        Q.save_gan_checkpoint(
+            path,
+            encoder,
+            generator,
+            discriminator,
+            trainer.cfg,
+            step=1,
+            level=0,
+            alpha=1.0,
+            **kwargs,
+        )
+
+    save(git_commit="captured")
+    assert T.load_checkpoint(path)["git_commit"] == "captured"
+    save()
+    assert T.load_checkpoint(path)["git_commit"] == T.git_commit()  # the hash of the moment
+
+
 def test_given_datasets_are_used(gan_factory, tmp_path):
     first = gan_factory(tmp_path, "gan-one")
     first.setup()
