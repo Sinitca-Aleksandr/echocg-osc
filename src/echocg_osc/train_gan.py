@@ -106,6 +106,7 @@ TRAIN_MEANS = (
     "l_g",
     "l_e",
     "l_rec",
+    "l1",
     "cycle",
     "cycle_plane",
     "cycle_radius",
@@ -124,6 +125,7 @@ ROUND_MEANS = (
     "l_g",
     "l_e",
     "l_rec",
+    "l1",
     "cycle",
     "cycle_plane",
     "cycle_radius",
@@ -139,6 +141,7 @@ SUMMARY_COLUMNS = (
     "train_l_g",
     "train_l_e",
     "train_l_rec",
+    "train_l1",
     "train_cycle",
     "train_grad_e",
     "train_grad_g",
@@ -146,6 +149,7 @@ SUMMARY_COLUMNS = (
     "train_d_acc_real",
     "train_d_acc_fake",
     "val_rec",
+    "val_l1",
 )
 
 VAL_CYCLE_KEYS = (
@@ -801,9 +805,15 @@ class GanTrainer:
             h = mu.float().view(prepared.n_clips, cine.CYCLE_FRAMES, -1)
             fake_h = generator(h.flatten(0, 1), level, alpha)
             rec, empty = G.masked_mse(fake_h, prepared.target, prepared.mask)
+            l1 = G.l1_loss(fake_h, prepared.target)
             breakdown, cycle = G.cycle_loss(h, prepared.targets)
             l_e = G.encoder_loss(
-                rec, discriminator(fake_h, level, alpha), cycle, cfg.gan.lambda_cycle
+                rec,
+                discriminator(fake_h, level, alpha),
+                cycle,
+                cfg.gan.lambda_cycle,
+                l1,
+                cfg.gan.lambda_l1,
             )
             self.opt_e.zero_grad(set_to_none=True)
             l_e.backward()
@@ -813,14 +823,23 @@ class GanTrainer:
             h_const = h.detach().flatten(0, 1)
             fake_const = generator(h_const, level, alpha)
             rec_g, _ = G.masked_mse(fake_const, prepared.target, prepared.mask)
+            l1_g = G.l1_loss(fake_const, prepared.target)
             d_fake_z = discriminator(generator(z, level, alpha), level, alpha)
-            l_g = G.generator_loss(d_fake_z, rec_g, discriminator(fake_const, level, alpha))
+            l_g = G.generator_loss(
+                d_fake_z, rec_g, discriminator(fake_const, level, alpha), l1_g, cfg.gan.lambda_l1
+            )
             self.opt_g.zero_grad(set_to_none=True)
             l_g.backward()
             grad_g = _grad_norm(generator)
             self.opt_g.step()
             mask_empty = empty.float() if mask_empty is None else mask_empty + empty.float()
-            for key, value in (("l_g", l_g), ("l_e", l_e), ("l_rec", rec), ("cycle", cycle)):
+            for key, value in (
+                ("l_g", l_g),
+                ("l_e", l_e),
+                ("l_rec", rec),
+                ("l1", l1),
+                ("cycle", cycle),
+            ):
                 totals[key] += value.detach()
             for key in ("plane", "radius", "angle", "close"):
                 totals[f"cycle_{key}"] += getattr(breakdown, key)
@@ -907,6 +926,7 @@ class GanTrainer:
         resolution = cfg.gan.resolutions[level]
         err_sum = torch.zeros((), device=self.device)
         mask_sum = torch.zeros((), device=self.device)
+        abs_sum = torch.zeros((), device=self.device)
         embeddings, targets = [], []
         for batch in self.val_loader:
             prepared = prepare_cycle_batch(batch, self.mean, self.std, self.device, resolution)
@@ -917,13 +937,17 @@ class GanTrainer:
             weights = prepared.mask.float()
             err_sum += ((recon.float() - prepared.target) ** 2 * weights).sum()
             mask_sum += weights.sum()
+            abs_sum += (recon.float() - prepared.target).abs().sum()
             embeddings.append(h.cpu())
             targets.append(prepared.targets.cpu())
         if not bool(mask_sum > 0):
             self.logger.warning("empty sector masks in the validation subset: val_rec is 0")
         h_all = torch.cat(embeddings).numpy()
         diagnostics = G.cycle_diagnostics(h_all, torch.cat(targets).numpy())
-        out: dict[str, Any] = {"val_rec": float(err_sum / mask_sum.clamp_min(1.0))}
+        out: dict[str, Any] = {
+            "val_rec": float(err_sum / mask_sum.clamp_min(1.0)),
+            "val_l1": float(abs_sum / max(h_all.shape[0] * cine.CYCLE_FRAMES * resolution**2, 1)),
+        }
         out.update({f"val_cycle_{key}": diagnostics[key] for key in VAL_CYCLE_KEYS})
         out.update(self._prototype_accuracy(h_all))
         return out
@@ -1090,9 +1114,10 @@ class GanTrainer:
             else ""
         )
         self.logger.info(
-            "step %6d/%d r=%3d %s %d/%d alpha %.3f | L_D %.4f L_G %.4f L_E %.4f rec %.4f cycle %.4f"
-            " | D acc real %.3f fake %.3f | grad E %.3f G %.3f D %.3f | wait %.0f%% %.3f s/step"
-            " | val rec %.4f proto %s | cycle flat %.3f rad %.3f ang %.1f clo %.3f rel %s%s",
+            "step %6d/%d r=%3d %s %d/%d alpha %.3f | L_D %.4f L_G %.4f L_E %.4f rec %.4f "
+            "l1 %.4f cycle %.4f | D acc real %.3f fake %.3f | grad E %.3f G %.3f D %.3f | "
+            "wait %.0f%% %.3f s/step | val rec %.4f l1 %.4f proto %s | cycle flat %.3f rad %.3f "
+            "ang %.1f clo %.3f rel %s%s",
             self.step,
             self.total_steps,
             segment.resolution,
@@ -1104,6 +1129,7 @@ class GanTrainer:
             record["train_l_g"],
             record["train_l_e"],
             record["train_l_rec"],
+            record["train_l1"],
             record["train_cycle"],
             record["train_d_acc_real"],
             record["train_d_acc_fake"],
@@ -1113,6 +1139,7 @@ class GanTrainer:
             100.0 * record["train_data_wait_frac"],
             record["train_step_s"],
             record["val_rec"],
+            record["val_l1"],
             _fmt(record.get("val_proto_acc")),
             record["val_cycle_flatness"],
             record["val_cycle_radius_spread"],

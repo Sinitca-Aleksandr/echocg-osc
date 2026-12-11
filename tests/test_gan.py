@@ -233,6 +233,30 @@ def test_adversarial_losses_match_their_formulas():
     assert float(G.discriminator_loss(d_real, d_fake_z)) == pytest.approx(2.731427, rel=1e-5)
 
 
+def test_l1_loss_and_the_weighted_losses():
+    recon = torch.tensor([0.0, 2.0, 3.0, 7.0]).reshape(1, 1, 2, 2)
+    target = torch.tensor([1.0, 0.0, 3.0, 4.0]).reshape(1, 1, 2, 2)
+    assert float(G.l1_loss(recon, target)) == pytest.approx(
+        (1.0 + 2.0 + 0.0 + 3.0) / 4.0
+    )  # every pixel
+    assert float(G.l1_loss(recon, recon)) == 0.0
+    logits, rec, cycle, l1 = (
+        torch.tensor([0.5, -0.5]),
+        torch.tensor(0.25),
+        torch.tensor(2.0),
+        torch.tensor(1.5),
+    )
+    base_e = float(G.encoder_loss(rec, logits, cycle, 0.5))
+    assert float(G.encoder_loss(rec, logits, cycle, 0.5, l1, 0.0)) == pytest.approx(base_e)  # off
+    assert float(G.encoder_loss(rec, logits, cycle, 0.5, l1, 2.0)) == pytest.approx(base_e + 3.0)
+    base_g = float(G.generator_loss(logits, rec, logits))
+    assert float(G.generator_loss(logits, rec, logits, l1, 2.0)) == pytest.approx(base_g + 3.0)
+    graded = recon.clone().requires_grad_()
+    G.l1_loss(graded, target).backward()  # one size per pixel, whatever the error; 0 where exact
+    assert graded.grad.abs()[recon != target].eq(0.25).all()
+    assert graded.grad.abs()[recon == target].eq(0.0).all()
+
+
 # ----- the cardiac-cycle loss ------------------------------------------------------------------
 def test_ideal_cycles_have_zero_penalty():
     rng = np.random.default_rng(0)

@@ -253,18 +253,44 @@ def discriminator_loss(d_real: torch.Tensor, d_fake_z: torch.Tensor) -> torch.Te
     return _bce(d_real, True) + _bce(d_fake_z, False)
 
 
+def l1_loss(recon: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
+    """``mean |recon - target|`` over every pixel of the batch.
+
+    The auxiliary reconstruction term between the encoder input (the real frame at the
+    generator's resolution) and the generator output. Unlike the masked squared error, every
+    pixel contributes a gradient of one size whatever its error, and nothing fades when the
+    errors get small.
+    """
+    return (recon.float() - target.float()).abs().mean()
+
+
 def encoder_loss(
-    rec: torch.Tensor, d_fake_h: torch.Tensor, cycle: torch.Tensor, lambda_cycle: float
+    rec: torch.Tensor,
+    d_fake_h: torch.Tensor,
+    cycle: torch.Tensor,
+    lambda_cycle: float,
+    l1: torch.Tensor | None = None,
+    lambda_l1: float = 0.0,
 ) -> torch.Tensor:
-    """``L_E = rec + BCE(D(G(h)), 1) + lambda_cycle * cycle``."""
-    return rec + _bce(d_fake_h, True) + float(lambda_cycle) * cycle
+    """``L_E = rec + BCE(D(G(h)), 1) + lambda_cycle * cycle`` (+ ``lambda_l1 * l1`` if weighted)."""
+    total = rec + _bce(d_fake_h, True) + float(lambda_cycle) * cycle
+    if l1 is not None and float(lambda_l1) > 0.0:
+        total = total + float(lambda_l1) * l1
+    return total
 
 
 def generator_loss(
-    d_fake_z: torch.Tensor, rec: torch.Tensor, d_fake_h: torch.Tensor
+    d_fake_z: torch.Tensor,
+    rec: torch.Tensor,
+    d_fake_h: torch.Tensor,
+    l1: torch.Tensor | None = None,
+    lambda_l1: float = 0.0,
 ) -> torch.Tensor:
-    """``L_G = BCE(D(G(z)), 1) + rec + BCE(D(G(h)), 1)``."""
-    return _bce(d_fake_z, True) + rec + _bce(d_fake_h, True)
+    """``L_G = BCE(D(G(z)), 1) + rec + BCE(D(G(h)), 1)`` (+ ``lambda_l1 * l1`` when weighted)."""
+    total = _bce(d_fake_z, True) + rec + _bce(d_fake_h, True)
+    if l1 is not None and float(lambda_l1) > 0.0:
+        total = total + float(lambda_l1) * l1
+    return total
 
 
 # ----- the cardiac-cycle loss ------------------------------------------------------------------
@@ -496,6 +522,7 @@ __all__ = [
     "encoder_loss",
     "generator_loss",
     "init_gan",
+    "l1_loss",
     "masked_mse",
     "top_plane_basis",
 ]

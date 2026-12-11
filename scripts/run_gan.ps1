@@ -12,12 +12,15 @@ A run with a COMPLETE marker is skipped ([skip]); the runs of one invocation go 
 and the script stops at the first non-zero exit code (continue with -Resume). -CacheNum,
 -ReplaceRate, -StepsFade and -StepsStab override the schedule of the Pilot and Full stages (the
 coverage gate of the task): a value that differs from its default adds the matching --set.
+-LambdaL1 weights the auxiliary L1 term between the encoder input and the generator output
+(gan.lambda_l1) in the Pilot and Full stages; 0, the default, leaves the objective of the task.
 
 .EXAMPLE
 .\scripts\run_gan.ps1 -Stage Pool
 .\scripts\run_gan.ps1 -Stage Fast
 .\scripts\run_gan.ps1 -Stage Pilot -Sampling buffer
 .\scripts\run_gan.ps1 -Stage Full -LambdaCyc 1 -Sampling buffer -CacheNum 14336 -ReplaceRate 0.05
+.\scripts\run_gan.ps1 -Stage Pilot -LambdaL1 1
 #>
 [CmdletBinding()]
 param(
@@ -26,6 +29,7 @@ param(
     [string]$Device = 'cuda',
     [ValidateSet('chain', 'buffer')] [string]$Sampling = 'chain',
     [double]$LambdaCyc = 1,
+    [double]$LambdaL1 = 0,
     [int]$CacheNum = 10240,
     [double]$ReplaceRate = 0.025,
     [int]$StepsFade = 4000,
@@ -82,6 +86,8 @@ try {
         return
     }
 
+    $objective = @()
+    if ($LambdaL1 -ne 0) { $objective += "gan.lambda_l1=$(Format-Number $LambdaL1)" }
     $schedule = @()
     if ($CacheNum -ne 10240) { $schedule += "cache_num=$CacheNum" }
     if ($ReplaceRate -ne 0.025) { $schedule += "replace_rate=$(Format-Number $ReplaceRate)" }
@@ -97,7 +103,7 @@ try {
 
     # ---- Stage Pilot: lambda_cyc on 2 048 clips --------------------------------------------
     if ($Stage -eq 'Pilot') {
-        $pilot = @('max_train_clips=2048', 'gan.steps_fade=300', 'gan.steps_stab=500', "gan.sampling=$Sampling")
+        $pilot = @('max_train_clips=2048', 'gan.steps_fade=300', 'gan.steps_stab=500', "gan.sampling=$Sampling") + $objective
         foreach ($lambda in @(0, 0.1, 1, 10)) {
             $value = Format-Number $lambda
             Invoke-Gan "gan-pilot-mnv4-lam$value" ($pilot + @("gan.lambda_cycle=$value"))
@@ -106,7 +112,7 @@ try {
 
     # ---- Stage Full: the four full runs ----------------------------------------------------
     if ($Stage -eq 'Full') {
-        $common = @("gan.sampling=$Sampling") + $schedule
+        $common = @("gan.sampling=$Sampling") + $schedule + $objective
         $value = Format-Number $LambdaCyc
         Invoke-Gan "gan-full-mnv4-lam$value" (@('backbone=mobilenetv4_conv_s', "gan.lambda_cycle=$value") + $common)
         Invoke-Gan 'gan-full-mnv4-lam0' (@('backbone=mobilenetv4_conv_s', 'gan.lambda_cycle=0') + $common)

@@ -128,6 +128,7 @@ def test_default_gan_section_is_valid_and_checks_its_resolutions():
     assert cfg.gan.resolutions == (14, 28, 56, 112, 224) and cfg.gan.widths[-1] == 16
     assert cfg.gan.steps_fade == 4000 and cfg.gan.steps_stab == 7000
     assert cfg.gan.lambda_cycle == 1.0 and cfg.gan.sampling == "chain"
+    assert cfg.gan.lambda_l1 == 0.0  # the auxiliary L1 term is off by default
     assert cfg.gan.val_fewshot is True and cfg.gan.val_every == 500
     small = Config.model_validate(
         {
@@ -149,6 +150,11 @@ def test_default_gan_section_is_valid_and_checks_its_resolutions():
         Config.model_validate({"gan": {"sampling": "lazy"}, "_env_file": None})
     with pytest.raises(pydantic.ValidationError, match="250"):
         Config.model_validate({"gan": {"default_heart_rate": 300.0}, "_env_file": None})
+    with pytest.raises(pydantic.ValidationError, match="greater than or equal to 0"):
+        Config.model_validate({"gan": {"lambda_l1": -1.0}, "_env_file": None})
+    assert (
+        Config.model_validate({"gan": {"lambda_l1": 1.5}, "_env_file": None}).gan.lambda_l1 == 1.5
+    )
 
 
 def test_shipped_gan_yaml_loads():
@@ -171,6 +177,7 @@ def test_shipped_gan_yaml_loads():
     assert cfg.gan.batch_clips == 16 and cfg.gan.enc_gen_rounds == 2
     assert cfg.gan.steps_fade == 4000 and cfg.gan.steps_stab == 7000
     assert cfg.gan.lambda_cycle == 1.0 and cfg.gan.adam_betas == (0.5, 0.999)
+    assert cfg.gan.lambda_l1 == 0.0
     assert cfg.gan.lr_generator == cfg.gan.lr_discriminator == 2.0e-4
     assert cfg.gan.default_heart_rate == 65.0 and cfg.gan.default_fps == 30.0
     assert cfg.gan.timing_workers == 16 and cfg.gan.sampling == "chain"

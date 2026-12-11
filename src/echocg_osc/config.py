@@ -159,6 +159,9 @@ class GanConfig(BaseModel):
     steps_fade: int = Field(4000, ge=1)  # optimizer steps of a fade-in segment
     steps_stab: int = Field(7000, ge=1)  # optimizer steps of a stabilisation segment
     lambda_cycle: float = Field(1.0, ge=0.0)  # weight of the cycle loss in the encoder loss
+    lambda_l1: float = Field(
+        0.0, ge=0.0
+    )  # auxiliary L1 (encoder input against generator output); 0 = off
     enc_gen_rounds: int = Field(2, ge=1)  # encoder + generator rounds per discriminator step
     lr_generator: float = Field(2.0e-4, gt=0.0)
     lr_discriminator: float = Field(2.0e-4, gt=0.0)

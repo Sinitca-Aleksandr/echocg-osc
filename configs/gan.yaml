@@ -38,6 +38,7 @@ gan:
   steps_fade: 4000
   steps_stab: 7000
   lambda_cycle: 1.0
+  lambda_l1: 0.0  # auxiliary L1 between the encoder input and the generator output; 0 = off
   enc_gen_rounds: 2
   lr_generator: 2.0e-4
   lr_discriminator: 2.0e-4

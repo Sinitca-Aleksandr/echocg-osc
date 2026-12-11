@@ -29,6 +29,7 @@ TERMS = (
     "l_g",
     "l_e",
     "l_rec",
+    "l1",
     "cycle",
     "cycle_plane",
     "cycle_radius",
@@ -147,6 +148,7 @@ def test_metrics_follow_val_every_and_segment_ends(gan_factory, tmp_path):
         "train_l_g",
         "train_l_e",
         "train_l_rec",
+        "train_l1",
         "train_cycle",
         "train_cycle_plane",
         "train_cycle_radius",
@@ -160,6 +162,7 @@ def test_metrics_follow_val_every_and_segment_ends(gan_factory, tmp_path):
         "train_data_wait_frac",
         "train_step_s",
         "val_rec",
+        "val_l1",
         "val_cycle_relative_radius",
         "val_cycle_flatness",
         "val_cycle_radius_spread",
@@ -360,6 +363,43 @@ def test_inactive_parameters_are_untouched_and_logvar_stays_put(gan_factory, tmp
     parameter.grad = torch.zeros(3)
     optimizer.step()
     assert not torch.equal(parameter.detach(), torch.ones(3))  # a zero gradient is decayed
+
+
+def test_the_auxiliary_l1_weight_enters_the_step(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-l1")
+    trainer.setup()
+    batches = [batch for _, batch in zip(range(3), trainer.train_loader, strict=True)]
+    state = copy.deepcopy(
+        [m.state_dict() for m in (trainer.encoder, trainer.generator, trainer.discriminator)]
+        + [o.state_dict() for o in (trainer.opt_e, trainer.opt_g, trainer.opt_d)]
+    )
+    rng = copy.deepcopy(trainer._rng_snapshot())
+
+    def run(weight):
+        for module, saved in zip(
+            (
+                trainer.encoder,
+                trainer.generator,
+                trainer.discriminator,
+                trainer.opt_e,
+                trainer.opt_g,
+                trainer.opt_d,
+            ),
+            state,
+            strict=True,
+        ):
+            module.load_state_dict(saved)
+        trainer._rng_restore(rng)
+        trainer.cfg = trainer.cfg.model_copy(
+            update={"gan": trainer.cfg.gan.model_copy(update={"lambda_l1": weight})}
+        )
+        for batch in batches:
+            trainer.train_step(batch, 0, 1.0)
+        return copy.deepcopy(trainer.generator.state_dict())
+
+    plain, weighted = run(0.0), run(2.0)
+    assert any(not torch.equal(plain[key], weighted[key]) for key in plain)  # another generator
+    assert all(torch.isfinite(value).all() for value in weighted.values())
 
 
 def test_given_datasets_are_used(gan_factory, tmp_path):
