@@ -251,6 +251,10 @@ def test_summarize_metrics_averages_per_segment(gan_factory, tmp_path):
         13,
     ]
     assert table["resolution"].tolist() == [8, 16, 16, 32, 32]
+    # the adversarial terms and D's accuracy on the reconstructions are part of the summary:
+    # the diagnostics notebook selects them per segment
+    for column in ("train_adv_e", "train_adv_g", "train_d_acc_fake_h"):
+        assert table[column].notna().all(), column
     assert table["segment"].tolist() == ["stab", "fade", "stab", "fade", "stab"]
     assert table["records"].tolist() == [1, 2, 1, 1, 2]
     assert (table["train_step_s"] > 0).all() and table["train_data_wait_frac"].between(
