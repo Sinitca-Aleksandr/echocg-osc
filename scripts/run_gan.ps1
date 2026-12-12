@@ -4,6 +4,7 @@ Stages 0, 2, 4 and 5 of the GAN cycle task (echocg gan-pool / echocg train-gan).
 
 .DESCRIPTION
 Pool    stage 0: audit the cine timing and freeze the pool (-RefreshIndex rebuilds the DICOM index first: a full SHA-256 pass; -Force replaces a frozen pool, the previous lists are kept under gan-pool-history/)
+Fill    the clip store: the decoded clips of the frozen pool in path order under data/clip-store (about 4 MB per clip)
 Fast    stage 2: gan-fast-512 (chain sampling, few-shot on) and gan-fast-512-buffer (buffer, no few-shot)
 Pilot   stage 4: gan-pilot-mnv4-lam<lambda> for every -Lambdas value (2 048 clips, 3 700 steps)
 Full    stage 5: gan-full-mnv4-lam<lambda>, gan-full-mnv4-lam0, gan-full-mvit-lam<lambda>, gan-full-mvit-lam0
@@ -40,10 +41,10 @@ over its stabilisation (-LrDecay none|cosine|linear); the discriminator runs at 
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet('Pool', 'Fast', 'Pilot', 'Full')] [string]$Stage = 'Fast',
+    [ValidateSet('Pool', 'Fill', 'Fast', 'Pilot', 'Full')] [string]$Stage = 'Fast',
     [string]$Config = 'configs/gan.yaml',
     [string]$Device = 'cuda',
-    [ValidateSet('chain', 'buffer')] [string]$Sampling = 'chain',
+    [ValidateSet('chain', 'buffer')] [string]$Sampling = 'buffer',
     [double]$LambdaCyc = 1,
     [double]$LambdaL1 = 0,
     [double]$ClipNonMse = 0,
@@ -60,6 +61,7 @@ param(
     [switch]$Resume,
     [switch]$Force,
     [switch]$RefreshIndex,
+    [switch]$Store,
     [switch]$DryRun
 )
 
@@ -114,6 +116,15 @@ try {
         return
     }
 
+    # ---- Stage Fill: the clip store ahead of the runs ----------------------------------------
+    if ($Stage -eq 'Fill') {
+        # the clips of the frozen pool, in path order, one process per core: the caches of the
+        # runs to come (-Store) read the store instead of the dataset disk
+        $cores = [Environment]::ProcessorCount
+        Invoke-Echocg 'clip-store' @('run', 'echocg', 'clip-store', '--config', $Config, '--processes', $cores, '--set', 'clip_store_dir=data/clip-store')
+        return
+    }
+
     $objective = @()
     $stagePrefix = if ($Tag) { "gan-pilot-$Tag" } else { "gan-pilot" }
     $fullPrefix = if ($Tag) { "gan-full-$Tag" } else { "gan-full" }
@@ -125,6 +136,8 @@ try {
     if ($ReplaceRate -ne 0.025) { $schedule += "replace_rate=$(Format-Number $ReplaceRate)" }
     if ($StepsFade -ne 4000) { $schedule += "gan.steps_fade=$StepsFade" }
     if ($StepsStab -ne 7000) { $schedule += "gan.steps_stab=$StepsStab" }
+    # -Store: the Pilot and Full runs read their clips from data/clip-store (Stage Fill fills it)
+    if ($Store) { $schedule += 'clip_store_dir=data/clip-store' }
     # the learning-rate schedule of the generator: every level starts at -LrPeak and settles to
     # gan.lr_generator over its stabilisation (-LrDecay); -LrD is the discriminator's rate
     $optimiser = @()

@@ -128,8 +128,17 @@ test = cameo.build_dataset(data_root, "configs/cameo/split.csv", split="test", f
   20-250 bpm, else `gan.default_heart_rate`) in a table next to the DICOM index
   (`data/splits/index/cine-timing-<digest>.parquet`, one header read per file, cached by the
   index's file list); clips that hold no cycle are dropped. The cache still holds the whole uint8
-  clip and the cycle is drawn per access (`gan.sampling=chain`) or gathered in the collate from
-  the cached clip (`buffer`).
+  clip and the cycle is gathered in the collate from the cached clip (`gan.sampling=buffer`, the
+  default: 1 ms per batch against 79 ms for `chain`, which draws it per clip on the training
+  thread).
+* **Clip store** (`clip_store_dir`, off unless set; `run_gan.ps1 -Store`). Every run used to decode
+  its clips again from the dataset disk: 51 minutes for the train cache of a full GAN run and
+  about 230 s for every cache swap. With a store the first run that meets a clip stores what the
+  chain computes before its random part (uint8 clip, mask, metadata) under `data/clip-store`,
+  keyed by the clip and by a fingerprint of the chain, and every later run reads it:
+  `run_gan.ps1 -Stage Fill` fills it ahead of the runs, one process per core and in path order
+  (about 4 MB per clip, 300 GB for the frozen pool). A run with a store trains on the clips a run
+  without one trains on.
 
 ## Notes
 

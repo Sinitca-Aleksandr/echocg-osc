@@ -36,7 +36,9 @@ from __future__ import annotations
 
 import warnings
 from collections.abc import Callable, Sequence
+from contextlib import AbstractContextManager
 from io import BytesIO
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -74,10 +76,16 @@ from echocg_osc.cine import (
     cycle_length_frames,
     cycle_positions,
 )
+from echocg_osc.clipstore import ClipStore, ClipStores, serve_from_store
 from echocg_osc.config import SectorConfig
 
 _DCM_SUFFIXES = (".dcm", ".dicom")
 _JPEG_BASELINE = "1.2.840.10008.1.2.4.50"
+
+#: Optional lock held while a DICOM is opened. A clip-store fill sets one shared by its
+#: processes, so that a rotational disk is read one file at a time, in order, instead of
+#: being sought by sixteen readers at once (35 MB/s against 250).
+DISK_LOCK: AbstractContextManager | None = None
 
 
 #: BT.601 luma weights for RGB -> grayscale.
@@ -276,7 +284,14 @@ class DicomCineReader(ImageReader):
 
     def read(self, data: PathLike | list[PathLike]):
         names = ensure_tuple(data)
-        imgs = [pydicom.dcmread(str(name)) for name in names]
+        if DISK_LOCK is None:
+            imgs = [pydicom.dcmread(str(name)) for name in names]
+        else:
+            # one rotational disk, read by many processes: the lock is held for the bytes alone
+            # (a few milliseconds), never for parsing them (a tenth of a second per clip)
+            with DISK_LOCK:
+                blobs = [Path(name).read_bytes() for name in names]
+            imgs = [pydicom.dcmread(BytesIO(blob)) for blob in blobs]
         return imgs if len(imgs) > 1 else imgs[0]
 
     @staticmethod
@@ -1038,6 +1053,8 @@ def make_cached_dataset(
     num_replace_workers: int = 1,
     seed: int = 42,
     runtime_cache: bool = False,
+    clip_store: ClipStore | None = None,
+    cached: int = 0,
 ) -> Dataset:
     """Wrap the raw dataset and its chain in MONAI's ``CacheDataset`` (``replace_rate == 0``)
     or ``SmartCacheDataset`` (``replace_rate > 0``).
@@ -1057,10 +1074,16 @@ def make_cached_dataset(
     access (demo / debug runs: instant start, no memory for cached clips, at the cost of
     re-decoding every clip on every access).
 
+    ``clip_store`` with ``cached > 0`` puts the first ``cached`` transforms -- the part the
+    cache holds -- behind a :class:`~echocg_osc.clipstore.FromClipStore`: a clip the store
+    has is not decoded again, one it lacks is decoded and stored for the next run.
+
     ``chain`` may be a list of transforms or an already composed ``Compose``; it is never
     wrapped in a second ``Compose`` -- a nested one counts as ``Randomizable`` itself, which
     would move the cache boundary in front of everything and re-run the whole chain per access.
     """
+    if clip_store is not None and cached > 0:
+        chain = serve_from_store(list(chain), clip_store, int(cached))
     transform = chain if isinstance(chain, Compose) else Compose(chain)
     if cache_rate <= 0:
         dataset = MonaiDataset(data=raw, transform=transform)
@@ -1259,12 +1282,14 @@ def compose_cycle_dataset(
     seed: int = 42,
     runtime_cache: bool = False,
     sector: SectorConfig | None = None,
+    stores: ClipStores | None = None,
 ) -> Dataset:
     """One split's cached cycle dataset: :func:`build_cycle_chain` and :func:`make_cached_dataset`.
 
     *raw* must already carry cine timing (``echocg_osc.cine.with_cine_timing``): every entry
     holds one cycle. ``replace_rate > 0`` selects the smart cache (``cache_num`` clips in a
-    seeded random order, a share of them swapped per cache epoch).
+    seeded random order, a share of them swapped per cache epoch). *stores* (optional) keeps
+    the clips of the chain's cached part on disk (:mod:`echocg_osc.clipstore`).
     """
     chain = build_cycle_chain(
         split,
@@ -1285,4 +1310,16 @@ def compose_cycle_dataset(
         num_replace_workers=num_replace_workers,
         seed=seed,
         runtime_cache=runtime_cache,
+        clip_store=(
+            stores.for_chain(
+                "cycle", chain[:CYCLE_CACHED_TRANSFORMS], image_size=int(image_size), sector=sector
+            )
+            if stores is not None
+            else None
+        ),
+        cached=CYCLE_CACHED_TRANSFORMS,
     )
+
+
+#: Transforms of the cycle chain before its first random one: what a cache (and a clip store) holds.
+CYCLE_CACHED_TRANSFORMS = 7

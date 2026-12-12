@@ -1,4 +1,4 @@
-"""Command line interface: split, inspect-masks, index, train, train-gan, gan-pool, export."""
+"""Command line interface: split, inspect-masks, index, train, train-gan, gan-pool, clip-store."""
 
 import functools
 import json
@@ -8,8 +8,10 @@ from typing import Annotated, NoReturn
 
 import typer
 import yaml
+from monai.transforms import Compose
 
 from echocg_osc.cine import freeze_pool
+from echocg_osc.clipstore import ClipStores, fill
 from echocg_osc.config import (
     Config,
     describe_environment,
@@ -37,6 +39,7 @@ from echocg_osc.splits import (
 )
 from echocg_osc.train import Trainer, completed_run
 from echocg_osc.train_gan import GanTrainer, default_run_name
+from echocg_osc.transforms import CYCLE_CACHED_TRANSFORMS, build_cycle_chain
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
 LOGGER = logging.getLogger("echocg_osc")
@@ -359,6 +362,69 @@ def _gan_overrides(backbone: str | None, seed: int | None, set: list[str] | None
         {k: v for k, v in (("backbone", backbone), ("seed", seed)) if v is not None},
         parse_set(set or []),
     )
+
+
+@app.command("clip-store")
+@_refusals_only
+def clip_store_cmd(
+    config: ConfigOption = None,
+    list: Annotated[
+        Path | None,
+        typer.Option(
+            "--list", help="Pool list, one DICOM relpath per line (default: both frozen lists)."
+        ),
+    ] = None,
+    workers: Annotated[
+        int,
+        typer.Option(
+            "--processes",
+            min=1,
+            help="Fill processes (decoding is Python-bound: one per core is the fastest).",
+        ),
+    ] = 1,
+    set: Annotated[
+        list[str] | None, typer.Option("--set", help="Extra override key=value (repeatable).")
+    ] = None,
+    verbose: VerboseOption = False,
+) -> None:
+    """Fill the clip store of the cardiac-cycle chain ahead of a run.
+
+    Reads the clips in path order -- one direction over the dataset disk, where the cache of a
+    run reads a random order -- so that the train cache and the swaps of the runs to come are
+    reads from the store. Needs ``clip_store_dir`` in the configuration.
+    """
+    _configure_logging(verbose)
+    cfg = load_config(_base_config(config, "gan.yaml"), parse_set(set or []))
+    stores = ClipStores.from_config(cfg)
+    if stores is None:
+        raise ValueError(
+            "clip_store_dir is not set, so no run would read the store "
+            "(--set clip_store_dir=data/clip-store)"
+        )
+    root = Path(load_settings().require("dataset_mimic_iv_echo_path"))
+    lists = (
+        [list]
+        if list is not None
+        else [cfg.split_dir / f"gan-pool.{split}.txt" for split in ("train", "val")]
+    )
+    relpaths = [
+        line.strip()
+        for path in lists
+        for line in path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    chain = build_cycle_chain(
+        "train",
+        int(cfg.size),
+        sector=cfg.sector,
+        default_heart_rate=cfg.gan.default_heart_rate,
+        default_fps=cfg.gan.default_fps,
+        buffer=True,
+    )[:CYCLE_CACHED_TRANSFORMS]
+    store = stores.for_chain("cycle", chain, image_size=int(cfg.size), sector=cfg.sector)
+    entries = [{"image": root / rel, "dicom_relpath": rel} for rel in relpaths]
+    counters = fill(store, Compose(chain), entries, processes=workers)
+    typer.echo(f"{counters['clips']} clips, {counters['writes']} stored -> {stores.root}")
 
 
 @app.command("gan-pool")

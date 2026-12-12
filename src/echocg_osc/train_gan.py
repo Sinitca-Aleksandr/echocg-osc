@@ -290,20 +290,35 @@ def build_window_cache(
     windows_per_clip: int,
     seed: int = 0,
     num_workers: int = 0,
+    stores: X.ClipStores | None = None,
 ) -> Dataset:
     """Evaluation windows of a raw dataset as uint8: ``m`` evenly spaced windows of ``k``
     consecutive frames per clip (the val chain up to its frame selection), cached whole.
 
     ``m = windows_per_clip``; the fixed ``0..255 -> [0, 1]`` scaling moves to the batch
     preparation, so the cache costs one byte per pixel (about 15 GB for both sets at 224).
+    *stores* keeps the windows on disk for the next run.
     """
     chain = X.build_transform_chain(
         "val", int(image_size), int(k), windows_per_clip=int(windows_per_clip)
     )
     cut = next(i for i, t in enumerate(chain) if isinstance(t, ScaleIntensityRanged))
+    cached = chain[:cut]
+    if stores is not None:
+        cached = X.serve_from_store(
+            cached,
+            stores.for_chain(
+                "window",
+                cached,
+                image_size=int(image_size),
+                k=int(k),
+                windows_per_clip=int(windows_per_clip),
+            ),
+            len(cached),
+        )
     dataset = CacheDataset(
         data=raw_subset,
-        transform=Compose(chain[:cut]),
+        transform=Compose(cached),
         cache_rate=1.0,
         num_workers=int(num_workers),
         progress=False,
@@ -453,6 +468,7 @@ class GanTrainer:
         self._lock = self.paths.lock()
         self._resume_payload: dict[str, Any] | None = None
         self._resume_optimiser_changes: list[str] = []
+        self.stores = X.ClipStores.from_config(cfg)  # None: every clip is decoded again
         self.logger = logging.getLogger(f"echocg_osc.train_gan.{run_name}")
         self.data_root = Path(data_root)
         self.split_dir = Path(split_dir) if split_dir is not None else cfg.split_dir
@@ -627,6 +643,7 @@ class GanTrainer:
             num_workers=cfg.num_init_workers,
             sector=cfg.sector,
             runtime_cache=bool(cfg.runtime_cache) and cfg.cache_rate > 0,
+            stores=self.stores,
         )
         if self.train_dataset is None:
             self.train_dataset = build_cycle_dataset(
@@ -723,6 +740,9 @@ class GanTrainer:
                 "queries": len(self._fewshot_sources[1]),
             },
         )
+        if self.stores is not None:
+            env["clip_store"] = str(self.stores)
+            self.logger.info("clip store: %s", self.stores)
         if not self.resume:
             write_text_atomic(
                 self.paths.env, json.dumps(env, indent=2, default=T._json_default) + "\n"
@@ -1138,6 +1158,7 @@ class GanTrainer:
             k=cfg.k,
             windows_per_clip=cfg.eval_windows_per_clip,
             num_workers=cfg.num_init_workers,
+            stores=self.stores,
         )
         self.fewshot_support = build_window_cache(
             _subset_of(self.raw_train, support),

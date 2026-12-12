@@ -51,5 +51,5 @@ gan:
   default_heart_rate: 65.0
   default_fps: 30.0
   timing_workers: 16
-  sampling: chain
+  sampling: buffer  # nine frames gathered from the cached clip in the collate (chain: per clip, on the training thread)
   val_fewshot: true

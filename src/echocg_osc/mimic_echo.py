@@ -51,6 +51,7 @@ import pandas as pd
 import pyarrow as pa
 from torch.utils.data import Dataset
 
+from echocg_osc.clipstore import ClipStores
 from echocg_osc.config import SectorConfig
 from echocg_osc.splits import SPLITS, load_split_manifests, write_parquet
 from echocg_osc.taxonomy import (
@@ -625,6 +626,7 @@ def build_cycle_dataset(
     seed: int = 42,
     runtime_cache: bool = False,
     sector: SectorConfig | None = None,
+    stores: ClipStores | None = None,
 ) -> Dataset:
     """Build one split's cardiac-cycle dataset of the GAN (``echocg train-gan``).
 
@@ -634,7 +636,8 @@ def build_cycle_dataset(
     clip; the chain selects nine frames of one cardiac cycle per access (``chain``) or leaves
     the whole clip to ``collate_cycle_clips`` (``buffer``, train only). ``replace_rate > 0``
     selects the ``SmartCacheDataset`` of ``cache_num`` clips; the val chain is deterministic and
-    is cached whole (nine scaled frames per clip).
+    is cached whole (nine scaled frames per clip). *stores* keeps the decoded clips on disk for
+    the next run (:mod:`echocg_osc.clipstore`).
     """
     if not hasattr(raw, "cycle_stats"):
         raise ValueError(
@@ -655,6 +658,7 @@ def build_cycle_dataset(
         seed=seed,
         runtime_cache=runtime_cache,
         sector=sector,
+        stores=stores,
     )
 
 

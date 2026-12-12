@@ -202,7 +202,10 @@ class GanConfig(BaseModel):
     default_heart_rate: float = Field(65.0, ge=20.0, le=250.0)  # bpm, when the header is unusable
     default_fps: float = Field(30.0, gt=0.0)  # when neither FrameTime nor CineRate is usable
     timing_workers: int = Field(16, ge=1)  # threads of the header audit
-    sampling: Literal["chain", "buffer"] = "chain"  # how nine frames are gathered per clip
+    # how nine frames are gathered per clip. buffer: the cycle is gathered from the cached clip
+    # in the collate and scaled on the device (1 ms per batch against 79 ms for chain, which does
+    # it per clip on the training thread: a full run waited 36-66 % of its steps with chain)
+    sampling: Literal["chain", "buffer"] = "buffer"
     val_fewshot: bool = True  # few-shot accuracy at the end of every segment
 
     @model_validator(mode="after")
@@ -274,6 +277,10 @@ class Config(DatasetPaths, BaseSettings):
     replace_rate: float = Field(0.0, ge=0.0, le=1.0)  # > 0 selects SmartCacheDataset
     num_init_workers: int = Field(16, ge=1)  # threads filling the cache
     num_replace_workers: int = Field(16, ge=1)
+
+    # clip store (echocg_osc.clipstore): decoded clips kept on disk for the next run
+    clip_store_dir: Path | None = None  # directory of the stores; None = decode again every run
+    clip_store_max_gb: float | None = Field(None, gt=0.0)  # stop writing past this size
 
     # sector / artefacts
     sector: SectorConfig = SectorConfig()
