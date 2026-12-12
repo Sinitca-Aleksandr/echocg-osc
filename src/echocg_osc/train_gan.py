@@ -163,6 +163,9 @@ SUMMARY_COLUMNS = (
     "train_d_acc_real",
     "train_d_acc_fake",
     "train_d_acc_fake_h",
+    "lr_g",
+    "lr_d",
+    "lr_e",
     "val_rec",
     "val_l1",
 )
@@ -1237,6 +1240,9 @@ class GanTrainer:
                 "alpha": round(alpha, 5),
                 "segment_end": end,
                 "cache": self._last_cache_record,
+                "lr_g": self.opt_g.param_groups[0]["lr"],
+                "lr_d": self.opt_d.param_groups[0]["lr"],
+                "lr_e": self.opt_e.param_groups[0]["lr"],
                 **self._train_means(),
                 **val,
                 **fewshot,
@@ -1474,6 +1480,7 @@ class GanTrainer:
                     t_fetch = time.perf_counter()
                     batch = next(batches)
                     fetch_s = time.perf_counter() - t_fetch
+                    self.opt_g.param_groups[0]["lr"] = G.generator_lr(segment, t, cfg)
                     out = self.train_step(batch, segment.level, G.alpha_at(segment, t), fetch_s)
                     self.step += 1
                     self._accumulate(out)

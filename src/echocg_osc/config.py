@@ -189,8 +189,14 @@ class GanConfig(BaseModel):
         None, gt=0.0
     )  # their gradient towards the embedding at most kappa x the reconstruction's; None = off
     enc_gen_rounds: int = Field(2, ge=1)  # encoder + generator rounds per discriminator step
-    lr_generator: float = Field(2.0e-4, gt=0.0)
+    lr_generator: float = Field(2.0e-4, gt=0.0)  # generator: the rate a level settles to
     lr_discriminator: float = Field(2.0e-4, gt=0.0)
+    lr_generator_peak: float | None = Field(
+        None, gt=0.0
+    )  # generator: the rate every level starts with; None = one constant rate
+    lr_decay: Literal["none", "cosine", "linear"] = (
+        "none"  # from the peak to lr_generator over a stabilisation
+    )
     adam_betas: tuple[float, float] = (0.5, 0.999)  # Adam betas of G and D
     val_every: int = Field(500, ge=1)  # steps between two monitoring records
     default_heart_rate: float = Field(65.0, ge=20.0, le=250.0)  # bpm, when the header is unusable

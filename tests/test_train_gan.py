@@ -238,6 +238,57 @@ def test_env_and_log_report_the_data(gan_factory, tmp_path):
     assert "run complete: 13 steps" in log
 
 
+def test_generator_lr_schedule():
+    from types import SimpleNamespace
+
+    def config(peak, decay):
+        return SimpleNamespace(
+            gan=SimpleNamespace(lr_generator=2.0e-4, lr_generator_peak=peak, lr_decay=decay)
+        )
+
+    segments = G.build_segments((14, 28, 56), steps_fade=10, steps_stab=21)
+    first, fade, stab, *_ = segments
+    constant = config(None, "none")
+    assert all(G.generator_lr(s, t, constant) == 2.0e-4 for s in segments for t in range(s.length))
+    flat = config(1.0e-3, "none")
+    assert all(G.generator_lr(s, t, flat) == 1.0e-3 for s in segments for t in range(s.length))
+    cosine = config(1.0e-3, "cosine")
+    # every level starts at the peak: the first level over its whole segment
+    assert G.generator_lr(first, 0, cosine) == pytest.approx(1.0e-3)
+    assert G.generator_lr(first, 10, cosine) == pytest.approx(6.0e-4)
+    assert G.generator_lr(first, first.length - 1, cosine) == pytest.approx(2.0e-4)
+    # held through the fade-in, then settled again over the stabilisation
+    assert (
+        G.generator_lr(fade, 0, cosine) == G.generator_lr(fade, 9, cosine) == pytest.approx(1.0e-3)
+    )
+    assert G.generator_lr(stab, 10, cosine) == pytest.approx(6.0e-4)
+    assert G.generator_lr(stab, stab.length - 1, cosine) == pytest.approx(2.0e-4)
+    assert G.generator_lr(stab, 10, config(1.0e-3, "linear")) == pytest.approx(6.0e-4)
+    assert G.generator_lr(stab, 5, config(1.0e-3, "linear")) == pytest.approx(8.0e-4)
+
+
+def test_the_generator_lr_follows_the_schedule_in_a_run(gan_factory, tmp_path):
+    trainer = gan_factory(
+        tmp_path,
+        "gan-lr",
+        **{
+            "gan.steps_fade": 2,
+            "gan.steps_stab": 3,
+            "gan.val_every": 1,
+            "gan.lr_generator_peak": 1.0e-3,
+            "gan.lr_decay": "cosine",
+        },
+    )
+    trainer.fit()
+    records = _lines(trainer.paths.metrics)
+    settled, middle, peak = 2.0e-4, 6.0e-4, 1.0e-3
+    assert [r["lr_g"] for r in records] == pytest.approx(
+        [peak, middle, settled] + [peak, peak, peak, middle, settled] * 2
+    )
+    assert all(r["lr_d"] == trainer.cfg.gan.lr_discriminator for r in records)
+    assert all(r["lr_e"] == trainer.cfg.lr for r in records)
+
+
 def test_summarize_metrics_averages_per_segment(gan_factory, tmp_path):
     trainer = gan_factory(tmp_path, "gan-summary")
     trainer.fit()

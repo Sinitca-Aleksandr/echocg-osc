@@ -67,7 +67,11 @@ Every training run checks its clips against the frozen pool `gan-pool.{train,val
 by `echocg gan-pool` and stops when a frozen list does not match. Two optional terms for a run
 that does not get off the ground are off by default: `gan.lambda_l1` (an auxiliary L1 between
 the encoder input and the generator output) and `gan.clip_non_mse` (a cap on the adversarial and
-cycle terms, so that the reconstruction dominates first).
+cycle terms, so that the reconstruction dominates first). The generator may follow a per-level
+learning-rate schedule: it starts every level at `gan.lr_generator_peak` and settles to
+`gan.lr_generator` over the stabilisation (`gan.lr_decay`: cosine or linear); the rates of every
+record are in `metrics.jsonl` (`lr_g`, `lr_d`, `lr_e`), and `run_gan.ps1` takes `-LrPeak`,
+`-LrDecay` and `-LrD`.
 
 ## Datasets (MONAI)
 

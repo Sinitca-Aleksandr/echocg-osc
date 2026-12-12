@@ -27,6 +27,9 @@ dominant"; 0, the default, leaves them alone.
 gan-full-<tag>-mnv4-lam<lambda> (e.g. -Tag l1), so a variant never overwrites the runs of the task.
 -Lambdas lists the lambda_cyc values of the Pilot stage, comma-separated in the invariant form
 (default "0,0.1,1,10"); finished runs are skipped, interrupted ones are continued with -Resume.
+-LrPeak, -LrDecay and -LrD set the learning-rate schedule of the Pilot and Full stages: the
+generator starts every level at -LrPeak (0 = one constant rate) and settles to gan.lr_generator
+over its stabilisation (-LrDecay none|cosine|linear); the discriminator runs at -LrD.
 
 .EXAMPLE
 .\scripts\run_gan.ps1 -Stage Pool
@@ -51,6 +54,9 @@ param(
     [double]$ReplaceRate = 0.025,
     [int]$StepsFade = 4000,
     [int]$StepsStab = 7000,
+    [double]$LrPeak = 0,
+    [ValidateSet('none', 'cosine', 'linear')] [string]$LrDecay = 'none',
+    [double]$LrD = 2.0e-4,
     [switch]$Resume,
     [switch]$Force,
     [switch]$RefreshIndex,
@@ -119,6 +125,12 @@ try {
     if ($ReplaceRate -ne 0.025) { $schedule += "replace_rate=$(Format-Number $ReplaceRate)" }
     if ($StepsFade -ne 4000) { $schedule += "gan.steps_fade=$StepsFade" }
     if ($StepsStab -ne 7000) { $schedule += "gan.steps_stab=$StepsStab" }
+    # the learning-rate schedule of the generator: every level starts at -LrPeak and settles to
+    # gan.lr_generator over its stabilisation (-LrDecay); -LrD is the discriminator's rate
+    $optimiser = @()
+    if ($LrPeak -gt 0) { $optimiser += "gan.lr_generator_peak=$(Format-Number $LrPeak)" }
+    if ($LrDecay -ne 'none') { $optimiser += "gan.lr_decay=$LrDecay" }
+    if ($LrD -ne 2.0e-4) { $optimiser += "gan.lr_discriminator=$(Format-Number $LrD)" }
 
     # ---- Stage Fast: the two sampling profiles ---------------------------------------------
     if ($Stage -eq 'Fast') {
@@ -131,7 +143,7 @@ try {
     if ($Stage -eq 'Pilot') {
         # the schedule switches of the Full stage apply here too; unspoken, the pilot keeps its own
         $pilot = @('max_train_clips=2048', 'gan.steps_fade=300', 'gan.steps_stab=500', "gan.sampling=$Sampling") +
-            $schedule + $objective
+            $schedule + $optimiser + $objective
         $lambdaList = $Lambdas.Split(',') | ForEach-Object {
             [double]::Parse($_.Trim(), [Globalization.CultureInfo]::InvariantCulture)
         }
@@ -143,7 +155,7 @@ try {
 
     # ---- Stage Full: the four full runs ----------------------------------------------------
     if ($Stage -eq 'Full') {
-        $common = @("gan.sampling=$Sampling") + $schedule + $objective
+        $common = @("gan.sampling=$Sampling") + $schedule + $optimiser + $objective
         $value = Format-Number $LambdaCyc
         Invoke-Gan "$fullPrefix-mnv4-lam$value" (@('backbone=mobilenetv4_conv_s', "gan.lambda_cycle=$value") + $common)
         Invoke-Gan "$fullPrefix-mnv4-lam0" (@('backbone=mobilenetv4_conv_s', 'gan.lambda_cycle=0') + $common)

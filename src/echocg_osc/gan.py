@@ -529,6 +529,29 @@ def alpha_at(segment: Segment, t: int) -> float:
     return t / segment.length
 
 
+def generator_lr(segment: Segment, t: int, cfg) -> float:
+    """Learning rate of the generator at step ``t`` of *segment*: the schedule of one level.
+
+    Each level starts at ``gan.lr_generator_peak`` -- a fresh block has to learn fast while
+    the fade-in blends it in, and its reach to the output is scaled by alpha -- and settles to
+    ``gan.lr_generator``: held through the fade-in, then decayed (``gan.lr_decay``, cosine or
+    linear) over the stabilisation that follows. The first level has no fade-in and decays
+    over its whole segment. Without a peak, or with ``none``, the rate is one constant. The
+    discriminator and the encoder keep their rates.
+    """
+    settled = float(cfg.gan.lr_generator)
+    peak = settled if cfg.gan.lr_generator_peak is None else float(cfg.gan.lr_generator_peak)
+    if segment.phase != "stab" or cfg.gan.lr_decay == "none":
+        return peak
+    t = min(max(int(t), 0), segment.length - 1)
+    shape = (
+        1.0 - t / (segment.length - 1)
+        if cfg.gan.lr_decay == "linear"
+        else 0.5 * (1.0 + math.cos(math.pi * t / (segment.length - 1)))
+    )
+    return settled + (peak - settled) * shape
+
+
 # ----- diagnostics (NumPy) ---------------------------------------------------------------------
 def cycle_diagnostics(h, targets) -> dict[str, float]:
     """Geometry of cycle embeddings ``h [N, 9, D]`` with targets ``[N, 8]``, means over clips.
