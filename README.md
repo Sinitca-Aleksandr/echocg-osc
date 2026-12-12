@@ -2,8 +2,9 @@
 
 Code for the article on reliability-aware open-set echocardiographic view classification.
 Block 1 implements training regime (a): a variational autoencoder (ImageNet backbone + latent
-head, shared convolutional decoder) over the locally available MIMIC-IV-ECHO clips, trained
-semi-unsupervised with a supervised clustering loss on the trusted ECHOVIEW labels.
+head, shared convolutional decoder) over the locally available MIMIC-IV-ECHO clips, trained on
+masked L1 + SSIM + KL. The trusted ECHOVIEW labels are not in that loss: they label the clips
+for the monitoring (prototype accuracy) and for the few-shot evaluation.
 The same frame encoder is also trained inside a progressive GAN with a cardiac-cycle
 constraint (`echocg train-gan`, configured by `configs/gan.yaml`).
 

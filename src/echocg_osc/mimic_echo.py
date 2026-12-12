@@ -29,9 +29,9 @@ Verification is incremental: verdicts are cached next to the index and only new 
 files are hashed again (re-scan with ``refresh_index=True`` after new downloads).
 
 The supervised label space is selectable (:data:`LabelSpace`): the nine designated
-views (``view9``, classification) or the 23 raw ECHOVIEW keys (``echoview``, the VAE's
-supervised clustering, where the reserved unknowns ``a5c`` / ``rvinf`` /
-``suprasternal`` / ``other`` never receive a supervised label -- a reserved unknown is
+views (``view9``, classification) or the 23 raw ECHOVIEW keys (``echoview``, read by the
+VAE's monitoring and few-shot evaluation, where the reserved unknowns ``a5c`` / ``rvinf`` /
+``suprasternal`` / ``other`` never receive a label -- a reserved unknown is
 not required to be compact). ``views`` filters the supervised classes only; unlabelled
 clips are always kept.
 """
