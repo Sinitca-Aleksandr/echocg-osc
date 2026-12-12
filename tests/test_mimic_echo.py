@@ -24,6 +24,7 @@ from echocg_osc.mimic_echo import (
     seeded_subset,
 )
 from echocg_osc.taxonomy import ECHOVIEW_KEYS, RESERVED_UNKNOWN, VIEW9, echoview_index, view_index
+from echocg_osc.train import prepare_batch_on_device
 from tests.helpers import dicom_relpath, write_checksums
 
 
@@ -406,6 +407,39 @@ def test_train_window_is_random_and_reproducible(corpus, split_dir):
     assert all(torch.equal(x, y) for x, y in zip(seq_a, windows(make(7)), strict=True))
     assert any(not torch.equal(x, y) for x, y in zip(seq_a, windows(make(8)), strict=True))
     assert len({tuple(x.flatten().tolist()) for x in seq_a}) > 1
+
+
+def test_scale_on_device_hands_out_what_the_chain_computes(corpus, split_dir):
+    """The train chain with ``scale_on_device``: uint8 windows that the batch preparation
+    scales to the floats the chain computes on the training thread."""
+    kwargs = dict(
+        split="train",
+        frames_per_clip=3,
+        image_size=32,
+        with_mask=True,
+        augment=False,
+        seed=0,
+        num_workers=2,
+        prob_threshold=None,
+    )
+    chain = build_dataset(corpus["mimic_root"], split_dir, **kwargs)
+    fast = build_dataset(corpus["mimic_root"], split_dir, scale_on_device=True, **kwargs)
+    args = (torch.zeros(3), torch.ones(3), torch.device("cpu"), 3)
+    for index in range(len(chain)):
+        want_item, item = chain[index], fast[index]  # one seed: the same frames
+        assert item["image"].dtype == torch.uint8 and want_item["image"].dtype == torch.float32
+        want = prepare_batch_on_device(T.collate_cine_batches([want_item]), *args, k=3)
+        got = prepare_batch_on_device(T.collate_cine_batches([item]), *args, k=3)
+        assert torch.equal(got.target, want.target) and torch.equal(got.x, want.x)
+        assert torch.equal(got.mask, want.mask) and got.labels == want.labels
+    with pytest.raises(ValueError, match="scale_on_device"):
+        build_dataset(
+            corpus["mimic_root"], split_dir, split="val", with_mask=True, scale_on_device=True
+        )
+    with pytest.raises(ValueError, match="scale_on_device"):
+        build_dataset(
+            corpus["mimic_root"], split_dir, split="train", with_mask=False, scale_on_device=True
+        )
 
 
 def test_no_cache_chain_matches_the_cached_chain(corpus, split_dir):

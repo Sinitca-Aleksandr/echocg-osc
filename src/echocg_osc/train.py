@@ -677,6 +677,7 @@ class Trainer:
             sector=cfg.sector,
             raw=self.raw_train,
             runtime_cache=bool(cfg.runtime_cache) and cfg.cache_rate > 0,
+            scale_on_device=True,  # uint8 windows, scaled in prepare_batch_on_device
         )
 
     def _build_val_dataset(self):
@@ -1395,8 +1396,13 @@ def prepare_batch_on_device(
     it becomes ``[B*m*k, 3, S, S]`` input (frames replicated to three channels and normalised
     with the backbone's ImageNet mean and standard deviation) and the ``[B*m*k, 1, S, S]``
     target. The per-clip mask is shared by the clip's windows.
+
+    A uint8 batch (the train chain built with ``scale_on_device``) is scaled here:
+    ``(x - 0) / 255 * 1 + 0``, the float32 value of ``ScaleIntensityRanged``.
     """
     frames = batch["image"].to(device, non_blocking=True)
+    if frames.dtype == torch.uint8:
+        frames = frames.to(torch.float32) / 255.0
     mask = batch["mask"].to(device, non_blocking=True).bool()
     b, t, size, _ = frames.shape
     if t % k:

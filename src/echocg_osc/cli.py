@@ -20,11 +20,10 @@ from echocg_osc.config import (
     load_settings,
     merge_overrides,
 )
-from echocg_osc.export import export_embeddings, load_encoder
+from echocg_osc.export import decode_windows, export_embeddings, load_encoder
 from echocg_osc.inspect import inspect_masks
 from echocg_osc.mimic_echo import (
     MimicEchoDataset,
-    build_dataset,
     default_checksums_path,
     default_index_path,
     scan_dicom_index,
@@ -278,7 +277,14 @@ def export_embeddings_cmd(
     checkpoint: Annotated[str, typer.Option()] = "best.pt",
     windows_per_clip: Annotated[int | None, typer.Option(min=1)] = None,
     batch_size: Annotated[int, typer.Option(min=1)] = 32,
-    workers: Annotated[int, typer.Option(min=0)] = 16,
+    processes: Annotated[
+        int,
+        typer.Option(
+            "--processes",
+            min=1,
+            help="Decoding processes (the pass is Python-bound: one per core is the fastest).",
+        ),
+    ] = 1,
     device: DeviceOption = "cuda",
     out: Annotated[Path | None, typer.Option()] = None,
     verbose: VerboseOption = False,
@@ -298,20 +304,17 @@ def export_embeddings_cmd(
         refresh_index=False,  # an export reads the index; it never rebuilds it
     )
     m = int(windows_per_clip or cfg.eval_windows_per_clip)
-    dataset = build_dataset(
-        root,
-        cfg.split_dir,
-        split=split,
+    # one pass over the split, nothing cached: the selected frames are decoded as uint8 and
+    # scaled on the device (caching the split would cost 9.6 MB per clip)
+    windows = decode_windows(
+        raw.datalist,
         frames_per_clip=cfg.k,
         image_size=cfg.size,
-        seed=cfg.seed,
         windows_per_clip=m,
-        num_workers=workers,
-        raw=raw,
-        cache_rate=0.0,  # one pass over the split: caching it would cost 9.6 MB per clip
+        processes=processes,
     )
     result = export_embeddings(
-        dataset,
+        None,
         encoder,
         out or run / "embeddings",
         split,
@@ -320,6 +323,8 @@ def export_embeddings_cmd(
         batch_size=batch_size,
         device=device,
         checkpoint=checkpoint,
+        entries=raw.datalist,
+        windows=windows,
     )
     typer.echo(
         f"{result.n_windows} windows x {result.k} frames x {result.latent_dim} dims "

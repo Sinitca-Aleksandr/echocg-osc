@@ -34,7 +34,7 @@ uv run echocg split                                   # patient-level 80/20 mani
 uv run echocg index                                   # DICOM index of the local mirror (a full SHA-256 pass the first time)
 uv run echocg inspect-masks --split val --n 50        # PNG overlays for visual QA of the sector masks
 uv run echocg train --backbone resnet18 --decoder D2 --beta 0.001 --name r18-D2-b1e-3
-uv run echocg export-embeddings runs/r18-D2-b1e-3 --split val
+uv run echocg export-embeddings runs/r18-D2-b1e-3 --split val --processes 8   # N decoding processes
 .\scripts\run_grid.ps1 -Stage All                     # beta / decoder / backbone grid (tables in artifacts/paper/tables)
 
 uv run echocg gan-pool                                # GAN stage 0: cine timing audit, frozen pool
@@ -79,7 +79,12 @@ Both corpora expose the same two layers: a raw `Dataset` of
 `{"image": <dicom path>, "label": int | None}` items and a `build_dataset()` that wraps it in a
 MONAI cache dataset with the full preprocessing chain. The cache holds the whole clip as uint8
 `(N, 224, 224)`; K-frame selection and augmentation run per access (train), while val/test chains
-are cached end to end.
+are cached end to end. The trainer's train windows are handed out as uint8 and scaled on the
+device (`prepare_batch_on_device`): the same floats as the chain's `ScaleIntensityRanged`
+(`x / 255`), without its per-item arithmetic on the training thread. An export decodes the
+selected frames of every clip once; `--processes N` (and `EXPORT_PROCESSES` in the few-shot
+notebooks) decodes them with N processes whose file reads are serialised, the frames being the
+chain's, as uint8.
 
 ```python
 from echocg_osc import cameo, mimic_echo

@@ -9,6 +9,7 @@ import numpy as np
 import pytest
 import torch
 from monai.data import SmartCacheDataset
+from monai.transforms import ScaleIntensityRanged
 from scipy.ndimage import binary_erosion
 
 from echocg_osc import train as L
@@ -593,3 +594,21 @@ def test_prepare_batch_keeps_none_labels():
         prepare_batch_on_device(
             _batch(), torch.zeros(3), torch.ones(3), torch.device("cpu"), 3, k=4
         )
+
+
+def test_prepare_batch_scales_a_uint8_batch_like_the_chain():
+    """A train batch of uint8 windows is scaled on the device: the value ScaleIntensityRanged
+    computes, for every byte."""
+    scale = ScaleIntensityRanged(
+        keys="image", a_min=0.0, a_max=255.0, b_min=0.0, b_max=1.0, clip=True
+    )
+    bytes_ = torch.arange(256, dtype=torch.uint8).reshape(1, 256, 1, 1)
+    assert torch.equal(scale({"image": bytes_})["image"].as_tensor(), bytes_.float() / 255.0)
+    batch = _batch()
+    batch["image"] = (batch["image"] * 255).to(torch.uint8)
+    scaled = {**batch, "image": batch["image"].float() / 255.0}
+    args = (torch.zeros(3), torch.ones(3), torch.device("cpu"), 3)
+    want = prepare_batch_on_device(scaled, *args, k=3)
+    got = prepare_batch_on_device(batch, *args, k=3)
+    assert torch.equal(got.target, want.target) and torch.equal(got.x, want.x)
+    assert torch.equal(got.mask, want.mask) and got.labels == want.labels

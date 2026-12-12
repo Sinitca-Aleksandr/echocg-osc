@@ -820,6 +820,25 @@ def clip_mask_label(d: dict) -> dict:
     return {"image": clip, "mask": torch.as_tensor(mask)[0].to(torch.float32) > 0.5, "label": label}
 
 
+def clip_mask_label_uint8(d: dict) -> dict:
+    """:func:`clip_mask_label` for a train item whose scaling moves to the device.
+
+    The clip stays uint8; ``prepare_batch_on_device`` divides it by 255 on the GPU, which is
+    the value ``ScaleIntensityRanged`` computes (``(x - 0) / 255 * 1 + 0``). On the training
+    thread that transform cost 2 ms per clip through ``MetaTensor`` -- 34 s of every epoch of
+    the full runs, against 20 s of GPU work.
+    """
+    clip = d["image"]
+    if isinstance(clip, MetaTensor):
+        clip = clip.as_tensor()
+    clip = torch.as_tensor(clip)
+    if clip.dtype != torch.uint8:
+        raise TypeError(f"a train item scaled on the device is uint8, got {clip.dtype}")
+    item = clip_mask_label(d)
+    item["image"] = clip
+    return item
+
+
 def _cycle_common(d: dict) -> dict:
     """Label, frame positions, angle targets and timing of a cycle item."""
     label = d["label"]
@@ -1151,6 +1170,7 @@ def compose_cached_dataset(
     num_replace_workers: int = 1,
     seed: int = 42,
     runtime_cache: bool = False,
+    scale_on_device: bool = False,
 ) -> Dataset:
     """Compose one split's cached dataset: the full chain, the output adapter and the cache.
 
@@ -1163,6 +1183,11 @@ def compose_cached_dataset(
     lazy-frames reader: every access decodes only the selected K frames instead of the whole
     cine. The outputs are identical to the cached chain (verified per-frame); only the decode
     cost differs.
+
+    ``scale_on_device`` (the train chain with masks) ends the chain at the frame selection and
+    hands the uint8 window to :func:`echocg_osc.train.prepare_batch_on_device`, which scales it
+    on the GPU: the same float32 values, without the per-item ``MetaTensor`` arithmetic on the
+    training thread.
     """
     chain = build_transform_chain(
         split=split,
@@ -1177,7 +1202,14 @@ def compose_cached_dataset(
         select_early=cache_rate <= 0,
         seed=int(seed),
     )
-    chain.append(Lambda(clip_mask_label if with_mask else clip_and_label))
+    if scale_on_device:
+        if split != "train" or not with_mask:
+            raise ValueError("scale_on_device is the train chain with masks")
+        # the selection stays where it is (a Compose child, or inside the lazy reader)
+        chain = [t for t in chain if not isinstance(t, (ScaleIntensityRanged, ToTensord))]
+        chain.append(Lambda(clip_mask_label_uint8))
+    else:
+        chain.append(Lambda(clip_mask_label if with_mask else clip_and_label))
     return make_cached_dataset(
         raw,
         chain,

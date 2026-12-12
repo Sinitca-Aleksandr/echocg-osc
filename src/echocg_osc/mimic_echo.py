@@ -552,6 +552,7 @@ def build_dataset(
     sector: SectorConfig | None = None,
     raw: MimicEchoDataset | None = None,
     runtime_cache: bool = False,
+    scale_on_device: bool = False,
 ) -> Dataset:
     """Build one split's MIMIC-IV-ECHO dataset (train/val subset).
 
@@ -574,6 +575,8 @@ def build_dataset(
     ``num_workers`` is the number of threads MONAI uses to fill the cache.
     ``runtime_cache`` fills the cache in background threads instead of blocking in the
     constructor (no long preflight; early batches run while the cache is still filling).
+    ``scale_on_device`` (train with masks) hands uint8 windows to the trainer, which scales
+    them on the GPU.
     Pass ``raw`` to reuse an already built :class:`MimicEchoDataset` (``views``,
     ``label_space``, ``prob_threshold`` and ``refresh_index`` are then ignored).
     """
@@ -605,6 +608,7 @@ def build_dataset(
         num_replace_workers=num_replace_workers,
         seed=seed,
         runtime_cache=runtime_cache,
+        scale_on_device=scale_on_device,
     )
 
 

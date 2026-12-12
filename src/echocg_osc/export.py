@@ -10,24 +10,29 @@ identical.
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import shutil
+from collections.abc import Iterable, Iterator
+from concurrent.futures import ProcessPoolExecutor
 from contextlib import nullcontext
 from dataclasses import dataclass
+from multiprocessing import get_context
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import torch
+from monai.transforms import Compose, ScaleIntensityRanged
 from torch.utils.data import DataLoader
 
 from echocg_osc.config import Config
 from echocg_osc.models import Encoder, backbone_stats, create_backbone, to_encoder_input
 from echocg_osc.splits import write_parquet, write_text_atomic
 from echocg_osc.train import load_checkpoint
-from echocg_osc.transforms import collate_cine_batches
+from echocg_osc.transforms import build_transform_chain, collate_cine_batches
 
 INDEX_SCHEMA = pa.schema(
     [
@@ -84,6 +89,8 @@ def export_embeddings(
     num_workers: int = 0,
     device: str | torch.device = "cpu",
     checkpoint: str | None = None,
+    entries: Iterable[dict] | None = None,
+    windows: Iterator[np.ndarray] | None = None,
 ) -> ExportResult:
     """Export ``[N, K, d]`` posteriors for *windows_per_clip* evenly spaced windows per clip.
 
@@ -91,20 +98,28 @@ def export_embeddings(
     whose ``data`` attribute is the raw dataset with the ``datalist``; the output order is the
     datalist order, each clip contributing its *m* windows in a row. ``export.json`` next to
     the files records, per split, the *checkpoint* the export came from and its shapes.
+
+    *windows* (from :func:`decode_windows`) replaces the loader: uint8 clips decoded apart
+    from this process, scaled on the device to the chain's floats; *dataset* may then be
+    ``None`` when *entries* is given.
     """
     device = torch.device(device)
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    entries = list(dataset.data.datalist)
+    entries = list(entries) if entries is not None else list(dataset.data.datalist)
     latent_dim = encoder.latent_dim
     mean, std = backbone_stats(encoder.backbone)
-    loader = DataLoader(
-        dataset,
-        batch_size=batch_size,
-        shuffle=False,
-        num_workers=num_workers,
-        collate_fn=collate_cine_batches,
-    )
+    if windows is None:
+        loader = DataLoader(
+            dataset,
+            batch_size=batch_size,
+            shuffle=False,
+            num_workers=num_workers,
+            collate_fn=collate_cine_batches,
+        )
+        batches = (clips for clips, _labels in loader)
+    else:
+        batches = _batched(windows, batch_size)
 
     mu_all = np.full((len(entries), windows_per_clip, k, latent_dim), np.nan, dtype=np.float32)
     logvar_all = np.full_like(mu_all, np.nan)
@@ -117,8 +132,12 @@ def export_embeddings(
     encoder.eval()
     position = 0
     with torch.inference_mode(), cudnn_flags:
-        for clips, _labels in loader:
+        for clips in batches:
+            if not torch.is_tensor(clips):
+                clips = torch.from_numpy(clips)
             clips = clips.to(device, non_blocking=True)
+            if clips.dtype == torch.uint8:
+                clips = clips.to(torch.float32) / 255.0  # the chain's ScaleIntensityRanged
             b, t, size, _ = clips.shape
             m = t // k
             x = to_encoder_input(clips.reshape(b * t, 1, size, size), mean, std)
@@ -201,6 +220,86 @@ def window_mean(mu: np.ndarray) -> np.ndarray:
     if mu.ndim != 3:
         raise ValueError(f"expected [N, K, d], got {mu.shape}")
     return mu.mean(axis=1)
+
+
+def _batched(items: Iterable[np.ndarray], size: int) -> Iterator[np.ndarray]:
+    """Stack *items* (``[m*k, S, S]`` uint8) into batches of *size* clips: ``[B, m*k, S, S]``."""
+    for group in itertools.batched(items, size):
+        yield np.stack(group)
+
+
+_DECODER: Compose | None = None
+
+
+def _start_decoder(
+    frames_per_clip: int,
+    image_size: int,
+    windows_per_clip: int,
+    threads: int,
+    disk_lock=None,
+) -> None:
+    """Initializer of a decoding process: the evaluation chain up to its scaling.
+
+    With *threads* set (a worker process) torch runs on one thread: the processes share the
+    cores. In the calling process (``threads=0``) nothing is changed. *disk_lock* serialises
+    the DICOM opens of all processes: one rotational disk is read one file at a time, in
+    order, instead of sought by eight readers at once.
+    """
+    global _DECODER
+    if threads:
+        torch.set_num_threads(1)
+    from echocg_osc import transforms
+
+    transforms.DISK_LOCK = disk_lock
+    chain = build_transform_chain(
+        "val",
+        int(image_size),
+        int(frames_per_clip),
+        windows_per_clip=int(windows_per_clip),
+        select_early=True,  # the lazy reader: only the m*k selected frames are decoded
+    )
+    cut = next(i for i, t in enumerate(chain) if isinstance(t, ScaleIntensityRanged))
+    _DECODER = Compose(chain[:cut])
+
+
+def _decode(entry: dict) -> np.ndarray:
+    clip = _DECODER(dict(entry))["image"]
+    return (clip.as_tensor() if hasattr(clip, "as_tensor") else torch.as_tensor(clip)).numpy()
+
+
+def decode_windows(
+    entries: Iterable[dict],
+    *,
+    frames_per_clip: int,
+    image_size: int,
+    windows_per_clip: int,
+    processes: int = 1,
+) -> Iterator[np.ndarray]:
+    """Evaluation windows of *entries* as uint8 ``[m*k, S, S]``, one array per clip, in order.
+
+    The frames of the val chain of ``build_dataset`` (either corpus: the entries carry the
+    DICOM paths) up to its scaling: ``frames.float() / 255`` is the float32 clip that chain
+    returns. Decoding is Python-bound (about 0.4 s per clip, which threads do not share):
+    ``processes`` > 1 decodes with that many processes whose file reads are serialised in list
+    order. The export pass of the few-shot notebooks -- 10 805 clips in 107 min on the calling
+    thread -- is a matter of minutes then.
+    """
+    params = (int(frames_per_clip), int(image_size), int(windows_per_clip))
+    if processes <= 1:
+        _start_decoder(*params, threads=0)
+        for entry in entries:
+            yield _decode(entry)
+        return
+    context = get_context(
+        "spawn"
+    )  # built from parameters in every process: no fork of a threaded parent
+    with ProcessPoolExecutor(
+        max_workers=int(processes),
+        mp_context=context,
+        initializer=_start_decoder,
+        initargs=(*params, 1, context.Lock()),
+    ) as pool:
+        yield from pool.map(_decode, list(entries), chunksize=2)
 
 
 def load_embeddings(out_dir: Path | str, split: str) -> tuple[np.ndarray, np.ndarray, pd.DataFrame]:
