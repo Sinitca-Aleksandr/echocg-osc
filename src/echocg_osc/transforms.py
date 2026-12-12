@@ -98,22 +98,43 @@ def to_grayscale(
     8 bits are rescaled by ``Smallest/LargestImagePixelValue`` when valid, else by the type
     maximum. ``MONOCHROME1`` is inverted so that bright means high echo amplitude.
     """
-    if frame.ndim == 3 and frame.shape[-1] == 1:
-        frame = frame[..., 0]  # single sample per pixel with a trailing axis
-    if frame.ndim == 3:
-        img = frame.astype(np.float32) @ np.asarray(LUMA, dtype=np.float32) / 255.0
-    else:
-        img = frame.astype(np.float32)
-        if bits_allocated > 8:
-            if smallest is not None and largest is not None and largest > smallest:
-                img = (img - float(smallest)) / float(largest - smallest)
-            else:
-                img /= float(np.iinfo(frame.dtype).max)
+    return to_grayscale_stack(
+        np.asarray(frame)[None], photometric, bits_allocated, smallest, largest
+    )[0]
+
+
+def to_grayscale_stack(
+    frames: np.ndarray,
+    photometric: str,
+    bits_allocated: int,
+    smallest: int | None = None,
+    largest: int | None = None,
+) -> np.ndarray:
+    """:func:`to_grayscale` for a whole ``(N, H, W[, C])`` clip: ``(N, H, W)`` float32 in [0, 1].
+
+    The same values as the frame-by-frame conversion, in one float32 array per clip that the
+    steps modify in place: a cine is hundreds of megabytes of float32 on the way to a uint8
+    cache, and every extra copy of it was paid for each decode.
+    """
+    if frames.ndim == 4 and frames.shape[-1] == 1:
+        frames = frames[..., 0]  # single sample per pixel with a trailing axis
+    if frames.ndim == 4:
+        luma = np.asarray(LUMA, dtype=np.float32)
+        img = frames.astype(np.float32) @ luma / 255.0
+        return np.clip(img, 0.0, 1.0, out=img)  # the weights may round above 1 on white
+    img = frames.astype(np.float32)
+    if bits_allocated > 8:
+        if smallest is not None and largest is not None and largest > smallest:
+            img -= float(smallest)
+            img /= float(largest - smallest)
         else:
-            img /= 255.0
+            img /= float(np.iinfo(frames.dtype).max)
+        np.clip(img, 0.0, 1.0, out=img)  # pixels outside the stated range
+    else:
+        img /= 255.0
     if str(photometric).upper() == "MONOCHROME1":
         img = 1.0 - img
-    return np.clip(img, 0.0, 1.0)
+    return img  # an 8-bit grayscale frame cannot leave [0, 1]
 
 
 def _spacing_holder(ds: pydicom.Dataset) -> pydicom.Dataset | None:
@@ -139,13 +160,21 @@ def physical_aspect(ds: pydicom.Dataset, tolerance: float = 0.02) -> float:
 
     Returns ``PhysicalDeltaX / PhysicalDeltaY`` when both are positive and differ by more than
     *tolerance* (anisotropic pixels), else ``1.0`` (square pixels, pad by pixel counts). The
-    deltas are read from the dataset or from its ultrasound region items.
+    deltas are those of the region the sector mask is built from
+    (:func:`echocg_osc.sector.largest_region`), so padding and mask describe the same region of
+    a clip that carries several; without such a region they come from the dataset or its first
+    region item carrying them. Deltas whose axes carry different units (an angular x axis next
+    to a linear y axis) are not a pixel aspect: ``1.0``.
     """
-    holder = _spacing_holder(ds)
+    found = sector_lib.largest_region(ds)
+    holder = found[0] if found is not None else _spacing_holder(ds)
     if holder is None:
         return 1.0
     dx, dy = holder.get("PhysicalDeltaX"), holder.get("PhysicalDeltaY")
     if dx is None or dy is None:
+        return 1.0
+    units = (holder.get("PhysicalUnitsXDirection"), holder.get("PhysicalUnitsYDirection"))
+    if units[0] is not None and units[1] is not None and int(units[0]) != int(units[1]):
         return 1.0
     dx, dy = float(dx), float(dy)
     if dx <= 0 or dy <= 0:
@@ -179,6 +208,28 @@ def evenly_spaced(n_positions: int, m: int) -> list[int]:
     if m > n_positions:
         return list(range(n_positions))
     return sorted({int(round(x)) for x in np.linspace(0, n_positions - 1, m)})
+
+
+def _native_frame_bytes(img) -> int:
+    """Bytes of one frame of uncompressed pixel data; ``0`` when it cannot be told.
+
+    Samples per pixel come from the header, except for the chroma-subsampled photometric
+    interpretations, whose native layout is fixed: ``YBR_FULL_422`` stores 2 bytes and
+    ``YBR_FULL_420`` 3 bytes for every two pixels.
+    """
+    rows, cols = int(img.get("Rows", 0)), int(img.get("Columns", 0))
+    bits = int(img.get("BitsAllocated", 8))
+    if rows <= 0 or cols <= 0 or bits <= 0 or bits % 8:
+        return 0
+    photometric = str(img.get("PhotometricInterpretation", "")).upper()
+    if photometric == "YBR_FULL_422":
+        per_pixel = 2.0
+    elif photometric == "YBR_FULL_420":
+        per_pixel = 1.5
+    else:
+        per_pixel = float(int(img.get("SamplesPerPixel", 1)))
+    frame = rows * cols * per_pixel * (bits // 8)
+    return int(frame) if frame.is_integer() else 0
 
 
 # ----- reader ------------------------------------------------------------------------------------
@@ -313,8 +364,35 @@ class DicomCineReader(ImageReader):
             meta["mask_source"] = source
         return arr, meta
 
+    @staticmethod
+    def stored_frame_count(img) -> int | None:
+        """The frames the pixel data holds, read from its layout and never decoded.
+
+        Encapsulated pixel data: the entries of the basic offset table (one per frame) or,
+        when the table is empty, its fragments (one per frame in the MIMIC-IV-ECHO writer).
+        Native pixel data: its byte length over the size of one frame. ``None`` when there is
+        no pixel data or no frame size.
+        """
+        pixel = img.get("PixelData")
+        if pixel is None:
+            return None
+        data = pixel.value if hasattr(pixel, "value") else pixel  # element or raw bytes
+        syntax = getattr(img.file_meta, "TransferSyntaxUID", None)
+        if syntax is not None and syntax.is_encapsulated:
+            offsets = pydicom.encaps.parse_basic_offsets(data)
+            if offsets:
+                return len(offsets)
+            return sum(1 for _ in pydicom.encaps.generate_fragments(data))
+        frame_bytes = _native_frame_bytes(img)
+        return len(data) // frame_bytes if frame_bytes else None
+
     def _get_data_lazy(self, img) -> tuple[np.ndarray, dict]:
-        n_frames = int(img.get("NumberOfFrames", 1))
+        declared = int(img.get("NumberOfFrames", 1))
+        stored = self.stored_frame_count(img)
+        # The chain selects from the frames the pixels hold, as the cached chain does: a cine
+        # whose header declares more frames than were written must not ask for frames that are
+        # not there, nor pick other windows than the no-cache paths' cached counterpart.
+        n_frames = declared if stored is None else min(declared, stored)
         if n_frames <= 1:  # single frame: nothing to skip, decode straight away
             arr, meta = self._get_data_lazy_eager(img)
             if self.frame_selector is not None:
@@ -348,10 +426,13 @@ class DicomCineReader(ImageReader):
             if self.frame_selector is not None
             else list(range(n_frames))
         )
-        arr = self._decode_jpeg_luma(img, indices)
-        if arr is None:
-            frames = [_decode_pixel_frame(img, index=i) for i in indices]
-            arr = np.stack(frames, axis=0)
+        try:
+            arr = self._decode_jpeg_luma(img, indices)
+            if arr is None:
+                frames = [_decode_pixel_frame(img, index=i) for i in indices]
+                arr = np.stack(frames, axis=0)
+        except Exception:  # noqa: BLE001 - the layout lied after all: decode everything instead
+            return self._get_data_lazy_eager(img)
         if arr.ndim == 2:  # single channel-less frame -> N=1
             arr = arr[None]
         meta["frame_indices"] = indices
@@ -371,33 +452,23 @@ class DicomCineReader(ImageReader):
         gray = DicomCineReader._decode_jpeg_luma(img, idx)
         if gray is not None:
             return gray
-        frames = [
-            to_grayscale(
-                _decode_pixel_frame(img, index=i),
-                meta["photometric"],
-                meta["bits_allocated"],
-                meta["smallest"],
-                meta["largest"],
-            )
-            for i in idx
-        ]
-        return np.rint(np.stack(frames) * 255.0).astype(np.uint8)
+        frames = [_decode_pixel_frame(img, index=i) for i in idx]
+        return DicomCineReader._samples_to_uint8(np.stack(frames), meta)
 
     @staticmethod
     def _grayscale_samples(arr: np.ndarray, meta: dict) -> np.ndarray:
         """Up to three frames as uint8 grayscale, the input of the threshold-based mask fallback."""
         idx = sorted({0, arr.shape[0] // 2, arr.shape[0] - 1})
-        frames = [
-            to_grayscale(
-                arr[i],
-                meta["photometric"],
-                meta["bits_allocated"],
-                meta["smallest"],
-                meta["largest"],
-            )
-            for i in idx
-        ]
-        return np.rint(np.stack(frames) * 255.0).astype(np.uint8)
+        return DicomCineReader._samples_to_uint8(arr[idx], meta)
+
+    @staticmethod
+    def _samples_to_uint8(frames: np.ndarray, meta: dict) -> np.ndarray:
+        """Grayscale of a few frames on the 0..255 scale, rounded to uint8."""
+        gray = to_grayscale_stack(
+            frames, meta["photometric"], meta["bits_allocated"], meta["smallest"], meta["largest"]
+        )
+        gray *= 255.0
+        return np.rint(gray).astype(np.uint8)
 
 
 # ----- transforms --------------------------------------------------------------------------------
@@ -417,19 +488,15 @@ class ToGrayscaled(MapTransform):
         d = dict(data)
         for key in self.key_iterator(d):
             meta = d[f"{key}_meta_dict"]
-            frames = [
-                to_grayscale(
-                    frame,
-                    meta["photometric"],
-                    meta["bits_allocated"],
-                    meta["smallest"],
-                    meta["largest"],
-                )
-                for frame in np.asarray(d[key])
-            ]
-            d[key] = torch.as_tensor(
-                np.clip(np.stack(frames) * 255.0, 0.0, 255.0), dtype=torch.float32
+            gray = to_grayscale_stack(
+                np.asarray(d[key]),
+                meta["photometric"],
+                meta["bits_allocated"],
+                meta["smallest"],
+                meta["largest"],
             )
+            gray *= 255.0  # in [0, 255]: the scale that keeps the full range through the cast
+            d[key] = torch.as_tensor(gray, dtype=torch.float32)
         return d
 
 

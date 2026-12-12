@@ -215,11 +215,16 @@ def _spacing_is_plausible(item: pydicom.Dataset) -> bool:
     return abs(dx / dy - 1.0) <= ISOTROPY_TOLERANCE
 
 
-def region_geometry(ds: pydicom.Dataset, frame_shape: tuple[int, int]) -> RegionSpec | None:
-    """Geometry of the largest plausible B-mode region, or ``None`` when none passes the checks.
+def largest_region(
+    ds: pydicom.Dataset,
+) -> tuple[pydicom.Dataset, tuple[float, float, float, float]] | None:
+    """The largest B-mode region item of the sequence and its box ``(x0, y0, x1, y1)``.
 
-    Sanity checks: positive, isotropic (±10 %) physical pixel spacing where comparable; sector
-    angle within 10--120 degrees; the resulting mask covers 5--100 % of the frame.
+    Every reader of the region goes through here -- the sector mask
+    (:func:`region_geometry`) and the pixel aspect of the padding
+    (:func:`echocg_osc.transforms.physical_aspect`) -- so that they describe the same region
+    of a clip that carries several. ``None`` when the sequence is missing or no item is a
+    B-mode region with a non-empty box.
     """
     seq = find_region_sequence(ds)
     if seq is None:
@@ -249,7 +254,20 @@ def region_geometry(ds: pydicom.Dataset, frame_shape: tuple[int, int]) -> Region
             candidates.append((area, item, (x0, y0, x1, y1)))
     if not candidates:
         return None
-    _, item, (x0, y0, x1, y1) = max(candidates, key=lambda c: c[0])
+    _, item, box = max(candidates, key=lambda c: c[0])
+    return item, box
+
+
+def region_geometry(ds: pydicom.Dataset, frame_shape: tuple[int, int]) -> RegionSpec | None:
+    """Geometry of the largest plausible B-mode region, or ``None`` when none passes the checks.
+
+    Sanity checks: positive, isotropic (±10 %) physical pixel spacing where comparable; sector
+    angle within 10--120 degrees; the resulting mask covers 5--100 % of the frame.
+    """
+    found = largest_region(ds)
+    if found is None:
+        return None
+    item, (x0, y0, x1, y1) = found
     if not _spacing_is_plausible(item):
         return None
     spec = _make_spec(

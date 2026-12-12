@@ -269,6 +269,51 @@ def test_physical_aspect_rule(tmp_path):
     assert T.physical_aspect(ds) == 1.0
 
 
+def test_physical_aspect_follows_the_region_the_mask_is_built_from(tmp_path):
+    # About 1 % of the real headers (Doppler clips): a colour region with anisotropic,
+    # mixed-unit deltas next to a B-mode region with square pixels.
+    ds = _write(
+        tmp_path,
+        np.zeros((1, 8, 8), np.uint8),
+        [
+            region_item(
+                (0, 2, 7, 7), spatial_format=2, physical_delta=(0.01852, 0.0612), units=(4, 3)
+            ),
+            region_item((2, 0, 5, 1), physical_delta=(0.138, 0.138)),
+        ],
+        name="e.dcm",
+    )
+    assert S.largest_region(ds)[0].RegionLocationMaxX1 == 5  # the B-mode region, not the larger one
+    assert T.physical_aspect(ds) == 1.0  # was 0.3 from the colour region
+    # a B-mode region whose axes carry different units has no pixel aspect
+    spectral = _write(
+        tmp_path,
+        np.zeros((1, 8, 8), np.uint8),
+        [region_item((0, 0, 7, 7), physical_delta=(0.0035, 1.7), units=(4, 7))],
+        name="f.dcm",
+    )
+    assert T.physical_aspect(spectral) == 1.0  # was 0.002: the frame padded to a strip
+    # two B-mode regions: the larger one decides
+    two = _write(
+        tmp_path,
+        np.zeros((1, 8, 8), np.uint8),
+        [
+            region_item((0, 0, 3, 3), physical_delta=(0.6, 0.3)),
+            region_item((0, 0, 7, 7), physical_delta=(0.3, 0.3)),
+        ],
+        name="g.dcm",
+    )
+    assert T.physical_aspect(two) == 1.0
+    # without any B-mode region the first holder of the deltas is used, as before
+    other = _write(
+        tmp_path,
+        np.zeros((1, 8, 8), np.uint8),
+        [region_item((0, 0, 7, 7), spatial_format=3, physical_delta=(0.6, 0.3))],
+        name="h.dcm",
+    )
+    assert T.physical_aspect(other) == pytest.approx(2.0)
+
+
 def test_evenly_spaced_positions():
     assert T.evenly_spaced(10, 1) == [0]
     assert T.evenly_spaced(10, 3) == [0, 4, 9]

@@ -1,4 +1,5 @@
 import warnings
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -177,6 +178,49 @@ def test_jpeg_lazy_reader_decodes_only_selected_frames(tmp_path, monkeypatch):
     arr_fb, meta_fb = reader.get_data(reader.read(str(p)))
     assert meta_fb["frame_indices"] == [1, 5]
     assert np.abs(arr.astype(np.int16) - arr_fb.astype(np.int16)).max() <= 4
+
+
+def test_lazy_reader_selects_from_the_frames_the_pixels_hold(tmp_path, paths):
+    """A header declaring more frames than were written: the lazy path picks like the cached one."""
+    import pydicom
+
+    from tests.helpers import write_jpeg_cine
+
+    frames = np.stack([np.full((16, 24), 10 * i, dtype=np.uint8) for i in range(6)])
+    ds = pydicom.dcmread(write_jpeg_cine(tmp_path / "cine.dcm", frames))
+    lying = tmp_path / "cine-lying.dcm"
+    ds.NumberOfFrames = 10
+    ds.save_as(lying, enforce_file_format=True)
+    select = T.SelectKFramesd("image", k=3, stride=2).select
+    reader = T.DicomCineReader(lazy_frames=True, frame_selector=select)
+    img = reader.read(str(lying))
+    assert T.DicomCineReader.stored_frame_count(img) == 6  # the offsets, not the header
+    arr, meta = reader.get_data(img)
+    assert arr.shape == (3, 16, 24) and meta["frame_indices"] == select(6)
+    # native pixel data is counted from its byte length, layout included
+    native = pydicom.dcmread(paths[0])
+    assert T.DicomCineReader.stored_frame_count(native) == int(native.NumberOfFrames)
+    root = Path(paths[0]).parents[3]
+    subsampled = pydicom.dcmread(next(root.rglob("10000003_0001.dcm")))  # YBR_FULL_422
+    assert subsampled.PhotometricInterpretation == "YBR_FULL_422"
+    assert T.DicomCineReader.stored_frame_count(subsampled) == int(subsampled.NumberOfFrames)
+
+
+def test_to_grayscale_stack_is_the_frame_by_frame_conversion():
+    rng = np.random.default_rng(0)
+    colour = rng.integers(0, 256, size=(7, 12, 15, 3), dtype=np.uint8)
+    stack = T.to_grayscale_stack(colour, "RGB", 8)
+    for i in range(colour.shape[0]):
+        assert np.array_equal(stack[i], T.to_grayscale(colour[i], "RGB", 8))
+        reference = colour[i].astype(np.float32) @ np.asarray(T.LUMA, dtype=np.float32) / 255.0
+        assert np.array_equal(stack[i], np.clip(reference, 0.0, 1.0))
+    deep = rng.integers(0, 2**16, size=(5, 10, 10), dtype=np.uint16)
+    stack = T.to_grayscale_stack(deep, "MONOCHROME1", 16, 100, 60000)
+    reference = np.clip((deep.astype(np.float32) - 100.0) / 59900.0, 0.0, 1.0)
+    assert np.array_equal(stack, np.clip(1.0 - reference, 0.0, 1.0))
+    shallow = rng.integers(0, 256, size=(5, 10, 10), dtype=np.uint8)
+    stack = T.to_grayscale_stack(shallow, "MONOCHROME2", 8)
+    assert np.array_equal(stack, shallow.astype(np.float32) / 255.0) and stack.dtype == np.float32
 
 
 def test_load_image_keeps_the_meta_dict(paths):

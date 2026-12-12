@@ -13,6 +13,19 @@ from echocg_osc.transforms import DicomCineReader, ToGrayscaled
 logger = logging.getLogger(__name__)
 
 
+def threshold_fallback(images, sector: SectorConfig) -> np.ndarray:
+    """The chain's threshold fallback for a loaded clip ``(N, H, W)`` on the 0..255 scale.
+
+    ``image_mask`` on the uint8 of its first, middle and last frame -- the samples
+    ``DicomCineReader`` feeds it -- so an overlay drawn from this is the mask the chain would
+    fall back to, not a threshold of one frame.
+    """
+    frames = np.asarray(images)
+    idx = sorted({0, frames.shape[0] // 2, frames.shape[0] - 1})
+    samples = np.rint(frames[idx]).astype(np.uint8)
+    return sector_lib.image_mask(samples, sector.threshold, sector.closing_radius)
+
+
 def inspect_masks(
     entries: list[dict],
     out_dir: Path | str,
@@ -49,9 +62,7 @@ def inspect_masks(
         meta = d["image_meta_dict"]
         frame = d["image"][d["image"].shape[0] // 2].numpy() / 255.0
         geometry = np.asarray(meta["sector_mask"])
-        threshold = sector_lib.image_mask(
-            np.rint(frame[None] * 255.0).astype(np.uint8), sector.threshold, sector.closing_radius
-        )
+        threshold = threshold_fallback(d["image"], sector)
         source = meta["mask_source"]
         fig, ax = plt.subplots(figsize=(6, 5))
         ax.imshow(frame, cmap="gray", vmin=0.0, vmax=1.0)
