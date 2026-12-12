@@ -113,6 +113,22 @@ def default_index_path(split_dir: str | Path, data_root: str | Path) -> Path:
     return Path(split_dir).parent / "index" / f"dicom-index-{digest}.parquet"
 
 
+def _missing_index_message(cache: Path) -> str:
+    """Why there is no index at *cache*, and where the ones that exist live."""
+    message = (
+        f"no cached DICOM index at {cache}: the scan hashes every file of the corpus, so it "
+        "is never started on one's own. Build it once (`uv run echocg index`, or "
+        "`--set refresh_index=true`), or check that paths.splits and the data root are the "
+        "ones it was built with"
+    )
+    base = cache.parent.parent
+    found = sorted(base.rglob("dicom-index-*.parquet")) if base.is_dir() else []
+    if found:
+        shown = ", ".join(str(path) for path in found[:5])
+        message += f"; index caches that exist: {shown}"
+    return message
+
+
 def parse_sha256sums(text: str) -> dict[str, str]:
     """``{path: digest}`` from ``sha256sum`` output; malformed lines are skipped.
 
@@ -161,6 +177,8 @@ def scan_dicom_index(
     cache_path: str | Path | None = None,
     refresh: bool = False,
     checksum_cache_path: str | Path | None = None,
+    *,
+    build: bool = False,
 ) -> tuple[pd.DataFrame, dict[str, int]]:
     """Index of the locally available MIMIC-IV-ECHO DICOMs under ``data_root/files``.
 
@@ -179,15 +197,21 @@ def scan_dicom_index(
     I/O failures heal without manual intervention. Verdicts are cached per
     ``(size, mtime_ns)`` in *checksum_cache_path* (when given), so only new or changed
     files are hashed again. The frame is sorted by
-    ``(study_id, instance_seq)``. When *cache_path* exists and *refresh* is false, the
-    cached parquet is returned (empty counters, no verification -- re-scan with
-    ``refresh=True`` after new downloads); otherwise the scan runs and the cache is
-    rewritten.
+    ``(study_id, instance_seq)``.
+
+    When *cache_path* exists and *refresh* is false, the cached parquet is returned (empty
+    counters, no verification). The scan itself -- a SHA-256 pass over every file, about an
+    hour for the full mirror -- runs only when asked for: with ``refresh=True``, or with
+    ``build=True`` when there is no cache yet. A missing cache without either is an error,
+    never a silent scan: it usually means that ``paths.splits`` or the data root is not
+    the one the index was built with.
     """
     root = Path(data_root)
     cache = Path(cache_path) if cache_path is not None else None
     if cache is not None and cache.is_file() and not refresh:
         return pd.read_parquet(cache), {}
+    if cache is not None and not (build or refresh):
+        raise FileNotFoundError(_missing_index_message(cache))
     files_dir = root / "files"
     if not files_dir.is_dir():
         raise FileNotFoundError(f"no files/ directory under {root}")

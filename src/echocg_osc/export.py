@@ -10,6 +10,9 @@ identical.
 
 from __future__ import annotations
 
+import json
+import os
+import shutil
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +25,7 @@ from torch.utils.data import DataLoader
 
 from echocg_osc.config import Config
 from echocg_osc.models import Encoder, backbone_stats, create_backbone, to_encoder_input
-from echocg_osc.splits import write_parquet
+from echocg_osc.splits import write_parquet, write_text_atomic
 from echocg_osc.train import load_checkpoint
 from echocg_osc.transforms import collate_cine_batches
 
@@ -80,12 +83,14 @@ def export_embeddings(
     batch_size: int = 32,
     num_workers: int = 0,
     device: str | torch.device = "cpu",
+    checkpoint: str | None = None,
 ) -> ExportResult:
     """Export ``[N, K, d]`` posteriors for *windows_per_clip* evenly spaced windows per clip.
 
     *dataset* is a val/test-style dataset (one cached item per clip, ``(m*k, S, S)`` frames)
     whose ``data`` attribute is the raw dataset with the ``datalist``; the output order is the
-    datalist order, each clip contributing its *m* windows in a row.
+    datalist order, each clip contributing its *m* windows in a row. ``export.json`` next to
+    the files records, per split, the *checkpoint* the export came from and its shapes.
     """
     device = torch.device(device)
     out_dir = Path(out_dir)
@@ -153,11 +158,33 @@ def export_embeddings(
     mu_path = out_dir / f"{split}_mu.npy"
     logvar_path = out_dir / f"{split}_logvar.npy"
     index_path = out_dir / f"{split}_index.parquet"
-    np.save(mu_path, mu_all.reshape(len(entries) * windows_per_clip, k, latent_dim))
-    np.save(logvar_path, logvar_all.reshape(len(entries) * windows_per_clip, k, latent_dim))
-    write_parquet(
-        pa.Table.from_pandas(index, schema=INDEX_SCHEMA, preserve_index=False), index_path
+    flat_mu = mu_all.reshape(len(entries) * windows_per_clip, k, latent_dim)
+    flat_logvar = logvar_all.reshape(flat_mu.shape)
+    table = pa.Table.from_pandas(index, schema=INDEX_SCHEMA, preserve_index=False)
+    # the three files are written whole next to the target, then swapped in within milliseconds:
+    # an interrupted export never leaves a half-written file behind
+    staging = out_dir / ".staging"
+    staging.mkdir(exist_ok=True)
+    try:
+        np.save(staging / mu_path.name, flat_mu)
+        np.save(staging / logvar_path.name, flat_logvar)
+        write_parquet(table, staging / index_path.name)
+        for name in (mu_path.name, logvar_path.name, index_path.name):
+            os.replace(staging / name, out_dir / name)
+    finally:
+        shutil.rmtree(staging, ignore_errors=True)
+    manifest_path = out_dir / "export.json"
+    manifest = (
+        json.loads(manifest_path.read_text(encoding="utf-8")) if manifest_path.is_file() else {}
     )
+    manifest[split] = {
+        "checkpoint": checkpoint,
+        "n_windows": int(flat_mu.shape[0]),
+        "k": int(k),
+        "latent_dim": int(latent_dim),
+        "windows_per_clip": int(windows_per_clip),
+    }
+    write_text_atomic(manifest_path, json.dumps(manifest, indent=2) + "\n")
     return ExportResult(
         mu_path,
         logvar_path,
@@ -177,8 +204,14 @@ def window_mean(mu: np.ndarray) -> np.ndarray:
 
 
 def load_embeddings(out_dir: Path | str, split: str) -> tuple[np.ndarray, np.ndarray, pd.DataFrame]:
-    return (
-        np.load(Path(out_dir) / f"{split}_mu.npy"),
-        np.load(Path(out_dir) / f"{split}_logvar.npy"),
-        pd.read_parquet(Path(out_dir) / f"{split}_index.parquet"),
-    )
+    """The export of one split; three files that do not belong together are an error."""
+    out_dir = Path(out_dir)
+    mu = np.load(out_dir / f"{split}_mu.npy")
+    logvar = np.load(out_dir / f"{split}_logvar.npy")
+    index = pd.read_parquet(out_dir / f"{split}_index.parquet")
+    if mu.ndim != 3 or logvar.shape != mu.shape or len(index) != mu.shape[0]:
+        raise ValueError(
+            f"the export of {split} in {out_dir} is mixed: mu {mu.shape}, logvar "
+            f"{logvar.shape}, {len(index)} index rows; export the split again"
+        )
+    return mu, logvar, index

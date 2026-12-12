@@ -1,6 +1,7 @@
 import json
 import logging
 import math
+import subprocess
 import sys
 from pathlib import Path
 
@@ -58,6 +59,20 @@ def test_lr_scale_warms_up_then_decays():
     assert all(a >= b for a, b in zip(values, values[1:], strict=False))
 
 
+def test_lr_scale_shapes_and_make_scheduler(make_cfg):
+    assert lr_scale(55, 10, 100, "linear") == pytest.approx(0.5)
+    assert lr_scale(55, 10, 100, "constant") == pytest.approx(1.0)
+    assert lr_scale(55, 10, 100, "cosine") == pytest.approx(0.5) == lr_scale(55, 10, 100)
+    assert lr_scale(200, 10, 100, "linear") == 0.0  # clamped past the end
+    assert lr_scale(5, 10, 100, "constant") == pytest.approx(0.6)  # the warm-up still applies
+    for shape, middle in (("cosine", 0.5), ("linear", 0.5), ("constant", 1.0)):
+        cfg = make_cfg(scheduler=shape, warmup_epochs=0)
+        parameter = torch.nn.Parameter(torch.zeros(1))
+        scheduler = L.make_scheduler(torch.optim.SGD([parameter], lr=1.0), cfg, total_steps=100)
+        scale = scheduler.lr_lambdas[0]
+        assert scale(0) == 1.0 and scale(50) == pytest.approx(middle)
+
+
 def test_select_recon_clips_picks_the_most_confident_clip_per_view():
     entries = [
         {"view": "a4c", "confidence": 0.5, "image": "a.dcm"},
@@ -113,7 +128,7 @@ def test_save_payload_is_atomic_and_loads(tmp_path):
     assert not list(path.parent.glob("*.tmp"))
 
 
-def test_run_paths_wipe_an_interrupted_run_or_keep_it_for_a_resume(make_cfg):
+def test_run_paths_refuse_an_interrupted_run_unless_forced(make_cfg):
     cfg = make_cfg()
     root = cfg.output_root / "run-x"
     for name in (
@@ -125,7 +140,11 @@ def test_run_paths_wipe_an_interrupted_run_or_keep_it_for_a_resume(make_cfg):
     ):
         (root / name).parent.mkdir(parents=True, exist_ok=True)
         (root / name).write_text("stale", encoding="utf-8")
-    paths = L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "samples"))
+    # an interrupted run is never discarded on one's own
+    with pytest.raises(ValueError, match="interrupted run"):
+        L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "samples"))
+    assert (root / "metrics.jsonl").read_text(encoding="utf-8") == "stale"
+    paths = L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "samples"), force=True)
     assert (
         paths.checkpoints.is_dir()
         and paths.samples.is_dir()
@@ -133,7 +152,7 @@ def test_run_paths_wipe_an_interrupted_run_or_keep_it_for_a_resume(make_cfg):
     )
     assert not paths.last.exists() and not (paths.samples / "a.png").exists()
     assert not paths.metrics.exists() and not paths.final_eval.exists()
-    assert paths.log.exists()  # the log of the previous attempt stays
+    assert not paths.log.exists()  # the log of the discarded attempt goes with the rest
     paths.last.write_text("resume me", encoding="utf-8")
     paths.metrics.write_text("{}\n", encoding="utf-8")
     again = L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "samples"), resume=True)
@@ -141,6 +160,61 @@ def test_run_paths_wipe_an_interrupted_run_or_keep_it_for_a_resume(make_cfg):
     paths.complete.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="completed run"):
         L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "samples"), resume=True)
+
+
+def test_run_paths_clean_a_failed_setup_without_a_question(make_cfg):
+    cfg = make_cfg()
+    root = cfg.output_root / "failed-setup"
+    root.mkdir(parents=True)
+    (root / "config.yaml").write_text("seed: 0\n", encoding="utf-8")
+    (root / "train.log").write_text("the pool check stopped the run\n", encoding="utf-8")
+    paths = L.RunPaths.create(cfg, "failed-setup", dirs=("checkpoints", "recon"))
+    assert not paths.log.exists()  # no record, nothing to keep
+
+
+def test_run_names_stay_inside_the_run_root(make_cfg):
+    cfg = make_cfg()
+    for name in ("../escape", "nested/run", "C:\\elsewhere", "/elsewhere", "..", ""):
+        with pytest.raises(ValueError, match="plain directory name|points outside"):
+            L.RunPaths.create(cfg, name)
+    assert not (cfg.runs_root.parent / "escape").exists()
+
+
+def test_a_run_is_locked_while_a_trainer_holds_it(make_cfg):
+    lock = L.RunPaths.create(make_cfg(), "locked").lock()
+    other = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import sys; from echocg_osc.train import RunLock; RunLock(sys.argv[1]).acquire()",
+            str(lock.path),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert other.returncode != 0 and "in use by another process" in other.stderr
+    lock.release()
+    L.RunPaths.create(make_cfg(), "locked").lock().release()  # free again in this process
+
+
+def test_config_differences_and_completed_run(make_cfg):
+    cfg = make_cfg()
+    dumped = cfg.model_dump(mode="json")
+    assert L.config_differences(dumped, dumped) == []
+    changed = {**dumped, "lr": cfg.lr * 2, "gan": {**dumped["gan"], "steps_fade": 99}}
+    assert L.config_differences(dumped, changed) == [
+        f"gan.steps_fade: {dumped['gan']['steps_fade']} -> 99",
+        f"lr: {cfg.lr} -> {cfg.lr * 2}",
+    ]
+    assert L.config_differences(dumped, {**dumped, "num_workers": 3}, L.EXECUTION_FIELDS) == []
+    assert L.completed_run(cfg, "never-trained") is None
+    paths = L.RunPaths.create(cfg, "finished")
+    paths.config.write_text(cfg.to_yaml(), encoding="utf-8")  # what setup() writes
+    paths.complete.write_text('{"run": "finished"}', encoding="utf-8")
+    assert L.completed_run(cfg, "finished") == {"run": "finished"}
+    assert L.completed_run(make_cfg(num_workers=3), "finished") == {"run": "finished"}
+    with pytest.raises(ValueError, match="another configuration.*lr"):
+        L.completed_run(make_cfg(lr=cfg.lr * 2), "finished")
 
 
 def test_logging_handlers_release_the_log_file(tmp_path):
@@ -165,11 +239,15 @@ def test_fit_runs_two_epochs_and_writes_the_run_directory(trainer_factory):
         "metrics.jsonl",
         "cache_hash.jsonl",
         "checkpoints/best.pt",
-        "checkpoints/last.pt",
         "env.txt",
         "train.log",
     ):
         assert (root / name).is_file(), name
+    # best.pt is the VAE run's checkpoint; nothing reads a per-epoch last.pt, so none is written
+    assert not (root / "checkpoints/last.pt").exists()
+    assert json.loads((root / "COMPLETE").read_text(encoding="utf-8"))["git_commit"] == (
+        L.git_commit()
+    )
     assert (root / "recon").is_dir() and any((root / "recon").glob("*.png"))
     metrics = _lines(root / "metrics.jsonl")
     assert [m["epoch"] for m in metrics] == [1, 2]

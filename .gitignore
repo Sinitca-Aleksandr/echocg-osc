@@ -27,5 +27,8 @@ coverage.xml
 /data/
 /runs/
 
+# echocg-osc: scratch of long tasks (helper scripts, smoke outputs, console logs)
+/scratch/
+
 # Kilo Code
 .kilo/*

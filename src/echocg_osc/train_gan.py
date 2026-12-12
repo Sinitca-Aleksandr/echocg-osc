@@ -81,6 +81,7 @@ from echocg_osc.splits import (
     assert_datasets_disjoint,
     assert_manifest_disjoint,
     load_split_manifests,
+    write_text_atomic,
 )
 from echocg_osc.taxonomy import ECHOVIEW_KEYS
 
@@ -95,8 +96,10 @@ RUN_TAGS = {
     "efficientnet_b0": "efb0",
 }
 
-D_SATURATED = 0.9  # D is saturated when both accuracies stay above this ...
-D_STREAK_STEPS = 2000  # ... for this many consecutive steps (or both below 1 - D_SATURATED)
+D_SATURATED = 0.9  # D is saturated when both accuracies are above this ...
+D_BROKEN = 0.1  # ... or broken when both are below this
+D_WINDOW_STEPS = 2000  # such steps are counted over a window of this many steps ...
+D_WINDOW_SHARE = 0.9  # ... and this share of a full window is a warning
 STREAK_CHECK_EVERY = 50
 FEWSHOT_BATCH = 16
 
@@ -121,6 +124,7 @@ TRAIN_MEANS = (
     "grad_d",
     "d_acc_real",
     "d_acc_fake",
+    "d_acc_fake_h",
     "mask_empty",
 )
 
@@ -399,6 +403,13 @@ def default_run_name(cfg: Config) -> str:
     return f"gan-full-{tag}-lam{cfg.gan.lambda_cycle:g}"
 
 
+def _record_step(record: Any) -> float:
+    """Step of a log record; one without a step lies beyond every resumed step."""
+    if not isinstance(record, dict) or "step" not in record:
+        return math.inf
+    return float(record["step"])
+
+
 # ----- trainer ---------------------------------------------------------------------------------
 class GanTrainer:
     """Train the encoder inside the progressive GAN; ``setup`` then ``fit``."""
@@ -412,6 +423,7 @@ class GanTrainer:
         split_dir: Path | str | None = None,
         device: torch.device | str | None = None,
         resume: bool = False,
+        force: bool = False,
         train_dataset=None,
         val_dataset=None,
         fewshot_support=None,
@@ -430,8 +442,11 @@ class GanTrainer:
         self.resume = bool(resume)
         self.device = T.resolve_device() if device is None else torch.device(device)
         self.paths = T.RunPaths.create(
-            cfg, run_name, dirs=("checkpoints", "samples"), resume=self.resume
+            cfg, run_name, dirs=("checkpoints", "samples"), resume=self.resume, force=force
         )
+        self._lock = self.paths.lock()
+        self._resume_payload: dict[str, Any] | None = None
+        self._resume_optimiser_changes: list[str] = []
         self.logger = logging.getLogger(f"echocg_osc.train_gan.{run_name}")
         self.data_root = Path(data_root)
         self.split_dir = Path(split_dir) if split_dir is not None else cfg.split_dir
@@ -467,11 +482,37 @@ class GanTrainer:
         self._setup_done = False
         self._sums: dict[str, torch.Tensor] = {}
         self._n_steps = 0
-        self._streak = self._streak_hit = None
+        self._reset_monitor()
         self._last_cache_record: dict[str, Any] = {}
         self._final_fewshot_acc: float | None = None
         self._last_metrics: dict[str, Any] = {}
         self.git_commit: str | None = None
+
+    def _reset_monitor(self) -> None:
+        """Empty windows for the discriminator monitor of :func:`_check_discriminator_streak`."""
+        zeros = {"dtype": torch.float32, "device": self.device}
+        self._saturated_window = torch.zeros(D_WINDOW_STEPS, **zeros)
+        self._broken_window = torch.zeros(D_WINDOW_STEPS, **zeros)
+        self._window_position = 0
+        self._window_warned = False
+        self._last_accuracies: tuple = (0.0, 0.0, 0.0)
+
+    def _monitor_state(self) -> dict[str, Any]:
+        """The monitor's windows for ``last.pt``, on the CPU."""
+        return {
+            "saturated": self._saturated_window.detach().cpu().clone(),
+            "broken": self._broken_window.detach().cpu().clone(),
+            "position": int(self._window_position),
+            "warned": bool(self._window_warned),
+        }
+
+    def _restore_monitor(self, state: dict[str, Any] | None) -> None:
+        if not state:
+            return
+        self._saturated_window = state["saturated"].to(self.device)
+        self._broken_window = state["broken"].to(self.device)
+        self._window_position = int(state["position"])
+        self._window_warned = bool(state["warned"])
 
     @property
     def cache_base(self):
@@ -491,6 +532,7 @@ class GanTrainer:
     def close(self) -> None:
         T.release_handlers(self.logger, self._handlers)
         self._handlers = []
+        self._lock.release()
 
     def setup(self) -> None:
         """Seed everything, open the run directory, build datasets, models and loaders."""
@@ -498,7 +540,9 @@ class GanTrainer:
         seed_everything(cfg.seed)
         self._configure_logging()
         self.git_commit = T.git_commit()  # the code that runs: fixed here, not at the end
-        self.paths.config.write_text(cfg.to_yaml(), encoding="utf-8")
+        if not self.resume:
+            # a resumed run keeps the ``config.yaml`` of its first start
+            self.paths.config.write_text(cfg.to_yaml(), encoding="utf-8")
         env = T.environment_info(self.device)
         env["git_commit"] = self.git_commit
         self.logger.info("run %s -> %s", self.run_name, self.paths.root)
@@ -573,7 +617,10 @@ class GanTrainer:
 
         buffer = cfg.gan.sampling == "buffer"
         cache_kwargs = dict(
-            cache_rate=cfg.cache_rate, num_workers=cfg.num_init_workers, sector=cfg.sector
+            cache_rate=cfg.cache_rate,
+            num_workers=cfg.num_init_workers,
+            sector=cfg.sector,
+            runtime_cache=bool(cfg.runtime_cache) and cfg.cache_rate > 0,
         )
         if self.train_dataset is None:
             self.train_dataset = build_cycle_dataset(
@@ -670,9 +717,10 @@ class GanTrainer:
                 "queries": len(self._fewshot_sources[1]),
             },
         )
-        self.paths.env.write_text(
-            json.dumps(env, indent=2, default=T._json_default) + "\n", encoding="utf-8"
-        )
+        if not self.resume:
+            write_text_atomic(
+                self.paths.env, json.dumps(env, indent=2, default=T._json_default) + "\n"
+            )
         self._setup_done = True
 
     @staticmethod
@@ -816,6 +864,7 @@ class GanTrainer:
         # 2./3. encoder and generator rounds
         totals = {key: torch.zeros((), device=self.device) for key in ROUND_MEANS}
         one = torch.ones((), device=self.device)
+        acc_fake_h = torch.zeros((), device=self.device)
         grad_e = grad_g = mask_empty = None
         for _ in range(cfg.gan.enc_gen_rounds):
             with T.autocast_context(self.device, cfg):
@@ -826,6 +875,7 @@ class GanTrainer:
             l1 = G.l1_loss(fake_h, prepared.target)
             breakdown, cycle = G.cycle_loss(h, prepared.targets)
             d_fake_h = discriminator(fake_h, level, alpha)
+            acc_fake_h += (d_fake_h > 0).float().mean().detach()
             if cfg.gan.balance_grads is None:
                 l_e = G.encoder_loss(
                     rec,
@@ -904,6 +954,7 @@ class GanTrainer:
             "grad_d": grad_d,
             "d_acc_real": acc_real,
             "d_acc_fake": acc_fake,
+            "d_acc_fake_h": acc_fake_h / rounds,
             "mask_empty": mask_empty,
             "step_s": torch.tensor(step_s, device=self.device),
             "data_s": torch.tensor(data_s, device=self.device),
@@ -911,24 +962,60 @@ class GanTrainer:
         }
 
     def _watch_discriminator(self, out: dict[str, torch.Tensor]) -> None:
+        """Note whether this step found D saturated (both accuracies high) or broken (both low).
+
+        The flags go into two ring buffers of the last ``D_WINDOW_STEPS`` steps; a step counter
+        in between is what a strict streak could not survive.
+        """
         real, fake = out["d_acc_real"], out["d_acc_fake"]
-        saturated = ((real > D_SATURATED) & (fake > D_SATURATED)) | (
-            (real < 1.0 - D_SATURATED) & (fake < 1.0 - D_SATURATED)
-        )
-        self._streak = torch.where(saturated, self._streak + 1, torch.zeros_like(self._streak))
-        self._streak_hit = self._streak_hit | (self._streak >= D_STREAK_STEPS)
+        position = self._window_position % D_WINDOW_STEPS
+        self._saturated_window[position] = ((real > D_SATURATED) & (fake > D_SATURATED)).float()
+        self._broken_window[position] = ((real < D_BROKEN) & (fake < D_BROKEN)).float()
+        self._window_position += 1
+        self._last_accuracies = (real, fake, out["d_acc_fake_h"])
 
     def _check_discriminator_streak(self) -> None:
-        if bool(self._streak_hit):
-            self.logger.warning(
-                "discriminator saturated or broken for %d consecutive steps up to step %d "
-                "(accuracy on real > 0.9 and on generated > 0.9, or both < 0.1); "
-                "no intervention: watch train_l_rec and val_fewshot_acc",
-                int(self._streak),
+        """Warn once an episode: D saturated or broken in ``D_WINDOW_SHARE`` of a full window.
+
+        A discriminator that is right 95 % of the time dips below the threshold every few
+        hundred steps, so no run of consecutive steps ever reaches 2,000; the share of a
+        window does. A fade-in transient (up to about a thousand steps) cannot fill the
+        window. The warning re-arms when the share falls below half the threshold.
+        """
+        if self._window_position < D_WINDOW_STEPS:
+            return
+        saturated = float(self._saturated_window.mean())
+        broken = float(self._broken_window.mean())
+        worst = max(saturated, broken)
+        on_real, on_fake, on_recon = (float(value) for value in self._last_accuracies)
+        if worst >= D_WINDOW_SHARE:
+            if not self._window_warned:
+                self._window_warned = True
+                state = f"saturated (both accuracies above {D_SATURATED:.1f})"
+                if broken > saturated:
+                    state = f"broken (both accuracies below {D_BROKEN:.1f})"
+                self.logger.warning(
+                    "discriminator %s in %.0f%% of the last %d steps, up to step %d "
+                    "(accuracy on real %.2f, on generated %.2f, on reconstructions %.2f); "
+                    "no intervention: watch train_l_rec and val_fewshot_acc",
+                    state,
+                    100 * worst,
+                    D_WINDOW_STEPS,
+                    self.step,
+                    on_real,
+                    on_fake,
+                    on_recon,
+                )
+            return
+        if worst < 0.5 * D_WINDOW_SHARE and self._window_warned:
+            self._window_warned = False
+            self.logger.info(
+                "discriminator back in balance up to step %d (accuracy on real %.2f, on "
+                "generated %.2f)",
                 self.step,
+                on_real,
+                on_fake,
             )
-            self._streak.zero_()
-            self._streak_hit.zero_()
 
     def _batches(self) -> Iterator[dict]:
         """Training batches without end: one loader pass over the cache is one cache epoch."""
@@ -958,6 +1045,7 @@ class GanTrainer:
         current = set(ids)
         self._last_cache_record = {
             "epoch": epoch,
+            "step": self.step,
             "n_items": len(ids),
             "hash": T.cache_hash(ids),
             "n_new": None if previous is None else len(current - previous),
@@ -1127,6 +1215,7 @@ class GanTrainer:
                 "opt_g": self.opt_g.state_dict(),
                 "opt_d": self.opt_d.state_dict(),
                 "rng": self._rng_snapshot(),
+                "monitor": self._monitor_state(),
             },
         )
 
@@ -1252,14 +1341,53 @@ class GanTrainer:
         plt.close(fig)
 
     # ----- the schedule --------------------------------------------------------------------
-    def _restore(self, segments: list[G.Segment]) -> int:
-        """Load ``last.pt`` of an interrupted run; returns the segment to continue with."""
+    def _resume_preflight(self) -> dict[str, Any] | None:
+        """Check ``--resume`` before anything is built; returns the payload of ``last.pt``.
+
+        The checkpoint must exist, carry a training state and come from this configuration:
+        the saved step is mapped on the schedule and the objective of the current config, so
+        a difference in either would continue the run in the wrong place. Execution fields and
+        optimiser settings may differ; the latter are a warm restart and are logged.
+        """
+        if not self.resume:
+            return None
         if not self.paths.last.is_file():
             raise ValueError(f"--resume needs {self.paths.last}: nothing to resume from")
         payload = T.load_checkpoint(self.paths.last, map_location="cpu")
-        training = payload.get("training")
-        if training is None:
+        if payload.get("training") is None:
             raise ValueError(f"{self.paths.last} carries no training state: start a new run")
+        stored = payload.get("config")
+        if not isinstance(stored, dict):
+            raise ValueError(f"{self.paths.last} records no configuration: start a new run")
+        differences = T.config_differences(
+            stored, self.cfg.model_dump(mode="json"), T.EXECUTION_FIELDS
+        )
+        changed = [line.split(":", 1)[0] for line in differences]
+        blocking = [
+            line
+            for line, key in zip(differences, changed, strict=True)
+            if key not in T.OPTIMISER_FIELDS
+        ]
+        if blocking:
+            shown = "; ".join(blocking[:6])
+            raise ValueError(
+                f"--resume would continue {self.paths.root} with another configuration "
+                f"({shown}): step {payload['step']} was reached with the stored one. Repeat "
+                "the original overrides, or start a new run under another name"
+            )
+        self._resume_optimiser_changes = [
+            line
+            for line, key in zip(differences, changed, strict=True)
+            if key in T.OPTIMISER_FIELDS
+        ]
+        self._resume_payload = payload
+        return payload
+
+    def _restore(self, segments: list[G.Segment]) -> int:
+        """Load the checked ``last.pt``; returns the segment to continue with."""
+        payload = self._resume_payload or self._resume_preflight()
+        assert payload is not None
+        training = payload["training"]
         self.encoder.load_state_dict(payload["encoder"])
         self.generator.load_state_dict(payload["generator"])
         self.discriminator.load_state_dict(payload["discriminator"])
@@ -1267,39 +1395,54 @@ class GanTrainer:
         self.opt_g.load_state_dict(training["opt_g"])
         self.opt_d.load_state_dict(training["opt_d"])
         self._rng_restore(training["rng"])
+        self._restore_monitor(training.get("monitor"))
         self.step = int(payload["step"])
         self._keep_metrics_up_to(self.step)
+        # what the next segment checkpoint and the summary would record had the run not stopped
+        last = dict(payload.get("val_metrics") or {})
+        self._last_metrics = last
+        if last.get("segment_end") and "val_fewshot_acc" in last:
+            self._final_fewshot_acc = last["val_fewshot_acc"]
         self.logger.info(
             "resumed after step %d (segment %s, %s)",
             self.step,
             payload.get("segment"),
             payload.get("phase"),
         )
+        for change in self._resume_optimiser_changes:
+            self.logger.warning("resumed with another optimiser setting: %s", change)
         return next((s.index for s in segments if s.end > self.step), len(segments))
 
     def _keep_metrics_up_to(self, step: int) -> None:
-        """Drop the records of an interrupted attempt that lie beyond the resumed step."""
-        path = self.paths.metrics
-        if not path.is_file():
-            return
-        kept = [
-            line
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip() and json.loads(line)["step"] <= step
-        ]
-        path.write_text("".join(line + "\n" for line in kept), encoding="utf-8")
+        """Drop the records of the interrupted attempt that lie beyond the resumed step.
+
+        ``metrics.jsonl`` and ``cache_hash.jsonl`` alike: the cache epochs of a resumed run
+        start at 1 again, so the epochs of the abandoned attempt would describe another
+        history. A record without a step, or a torn last line, is dropped as well.
+        """
+        for path in (self.paths.metrics, self.paths.cache_hash):
+            if not path.is_file():
+                continue
+            kept = []
+            for line in path.read_text(encoding="utf-8").splitlines():
+                try:
+                    beyond = not line.strip() or _record_step(json.loads(line)) > step
+                except (ValueError, KeyError, TypeError):
+                    beyond = True
+                kept.extend([] if beyond else [line])
+            write_text_atomic(path, "".join(line + "\n" for line in kept))
 
     def fit(self) -> dict[str, Any]:
         """Run the whole schedule; returns the run summary (run, root, steps, few-shot accuracy)."""
+        self._resume_preflight()  # before anything is built: a missing checkpoint fails at once
         if not self._setup_done:
             self.setup()
         cfg = self.cfg
         segments = self.segments
         self.total_steps = sum(s.length for s in segments)
         smart = isinstance(self.cache_base, SmartCacheDataset)
-        self._streak = torch.zeros((), device=self.device, dtype=torch.long)
-        self._streak_hit = torch.zeros((), device=self.device, dtype=torch.bool)
         self._reset_sums()
+        self._reset_monitor()
         t0 = time.perf_counter()
         try:
             start = self._restore(segments) if self.resume else 0
@@ -1363,7 +1506,7 @@ class GanTrainer:
                 "git_commit": self.git_commit,
                 "final_val_fewshot_acc": self._final_fewshot_acc,
             }
-            self.paths.complete.write_text(json.dumps(complete, indent=2) + "\n", encoding="utf-8")
+            write_text_atomic(self.paths.complete, json.dumps(complete, indent=2) + "\n")
             self.logger.info(
                 "run complete: %d steps in %.0f s -> %s",
                 self.step,

@@ -40,12 +40,8 @@ try {
 
     function Invoke-Train([string]$Backbone, [string]$Decoder, [double]$Beta) {
         $name = "$Backbone-$Decoder-beta$Beta-seed$Seed"
-        # COMPLETE is written after the final epoch; last.pt exists after every epoch, so it
-        # cannot tell a finished run from an interrupted one.
-        if (Test-Path -LiteralPath "runs/$name/COMPLETE") {
-            Write-Host "[skip] $name already trained"
-            return $name
-        }
+        # A finished run is skipped by echocg itself, and only when its stored configuration
+        # equals the request: the name alone does not tell a 2-epoch smoke from a full run.
         Write-Host "[train] $name"
         uv run echocg train --config $Config --backbone $Backbone --decoder $Decoder --beta $Beta `
             --max-epochs $Epochs --seed $Seed --device $Device --name $name
@@ -89,14 +85,18 @@ try {
         }
         $table = $rows | Sort-Object val_elbo
         $table | Format-Table -AutoSize
-        New-Item -ItemType Directory -Force -Path 'artifacts/paper/tables', 'artifacts/paper/figures/decoder_selection' | Out-Null
+        New-Item -ItemType Directory -Force -Path 'artifacts/paper/tables' | Out-Null
         $table | Export-Csv -NoTypeInformation -Encoding UTF8 'artifacts/paper/tables/decoder_selection.csv'
+        # the trainer's grids show real frames under study ids: they stay under the ignored
+        # runs/, never in the tracked tree
+        $grids = 'runs/decoder_selection'
+        New-Item -ItemType Directory -Force -Path $grids | Out-Null
         foreach ($decoder in $Decoders.Split(',')) {
             $name = "resnet18-$decoder-beta$BetaFinal-seed$Seed"
             $best = (Get-BestMetrics $name).epoch
-            Copy-Item -Force "runs/$name/recon/best_epoch$('{0:D3}' -f $best).png" `
-                "artifacts/paper/figures/decoder_selection/$decoder.png"
+            Copy-Item -Force "runs/$name/recon/best_epoch$('{0:D3}' -f $best).png" "$grids/$decoder.png"
         }
+        Write-Host "reconstruction grids (real frames, local only): $grids"
         if ($Stage -eq 'All') { $DecoderFinal = ($table | Select-Object -First 1).decoder }
     }
 

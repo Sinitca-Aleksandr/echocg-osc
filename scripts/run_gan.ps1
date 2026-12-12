@@ -3,15 +3,19 @@
 Stages 0, 2, 4 and 5 of the GAN cycle task (echocg gan-pool / echocg train-gan).
 
 .DESCRIPTION
-Pool    stage 0: rebuild the DICOM index (a full SHA-256 pass), audit the cine timing, freeze the pool
+Pool    stage 0: audit the cine timing and freeze the pool (-RefreshIndex rebuilds the DICOM index first: a full SHA-256 pass; -Force replaces a frozen pool, the previous lists are kept under gan-pool-history/)
 Fast    stage 2: gan-fast-512 (chain sampling, few-shot on) and gan-fast-512-buffer (buffer, no few-shot)
 Pilot   stage 4: gan-pilot-mnv4-lam<lambda> for every -Lambdas value (2 048 clips, 3 700 steps)
 Full    stage 5: gan-full-mnv4-lam<lambda>, gan-full-mnv4-lam0, gan-full-mvit-lam<lambda>, gan-full-mvit-lam0
 
-A run with a COMPLETE marker is skipped ([skip]); the runs of one invocation go one after another
-and the script stops at the first non-zero exit code (continue with -Resume). -CacheNum,
--ReplaceRate, -StepsFade and -StepsStab override the schedule of the Pilot and Full stages (the
-coverage gate of the task): a value that differs from its default adds the matching --set.
+A run that finished with the requested configuration is skipped ([skip]); echocg compares the
+stored config.yaml of the run with the request, so a run of the same name trained with another
+sampling, schedule or objective is an error, not a skip. An interrupted run is never discarded
+on one's own: continue it with -Resume (--resume goes to a run whose checkpoints/last.pt
+exists), or discard it with -Force. The runs of one invocation go one after another and the
+script stops at the first non-zero exit code. -CacheNum, -ReplaceRate, -StepsFade and
+-StepsStab override the schedule of the Pilot and Full stages (the coverage gate of the task):
+a value that differs from its default adds the matching --set.
 -LambdaL1 weights the auxiliary L1 term between the encoder input and the generator output
 (gan.lambda_l1) in the Pilot and Full stages; 0, the default, leaves the objective of the task.
 -ClipNonMse caps the adversarial and cycle terms at a loss value (gan.clip_non_mse), so that the
@@ -22,8 +26,7 @@ dominant"; 0, the default, leaves them alone.
 -Tag names a variant of the objective: its runs are gan-pilot-<tag>-mnv4-lam<lambda> and
 gan-full-<tag>-mnv4-lam<lambda> (e.g. -Tag l1), so a variant never overwrites the runs of the task.
 -Lambdas lists the lambda_cyc values of the Pilot stage, comma-separated in the invariant form
-(default "0,0.1,1,10"); completed runs are skipped, so an interrupted pilot is completed by
-running the same command again.
+(default "0,0.1,1,10"); finished runs are skipped, interrupted ones are continued with -Resume.
 
 .EXAMPLE
 .\scripts\run_gan.ps1 -Stage Pool
@@ -49,6 +52,8 @@ param(
     [int]$StepsFade = 4000,
     [int]$StepsStab = 7000,
     [switch]$Resume,
+    [switch]$Force,
+    [switch]$RefreshIndex,
     [switch]$DryRun
 )
 
@@ -71,14 +76,12 @@ try {
     }
 
     function Invoke-Gan([string]$Name, [string[]]$Sets) {
-        # COMPLETE is written after the last segment; last.pt exists after every record, so it
-        # cannot tell a finished run from an interrupted one.
-        if (Test-Path -LiteralPath "runs/$Name/COMPLETE") {
-            Write-Host "[skip] $Name already trained"
-            return
-        }
+        # A finished run is skipped by echocg itself, and only when its stored configuration
+        # equals the request: the name alone does not tell a chain run from a buffer run.
+        # --resume goes only to a run that has something to resume from.
         $arguments = @('run', 'echocg', 'train-gan', '--config', $Config, '--name', $Name, '--device', $Device)
-        if ($Resume) { $arguments += '--resume' }
+        if ($Resume -and (Test-Path -LiteralPath "runs/$Name/checkpoints/last.pt")) { $arguments += '--resume' }
+        if ($Force) { $arguments += '--force' }
         foreach ($set in $Sets) { $arguments += @('--set', $set) }
         Invoke-Echocg "gan $Name" $arguments
     }
@@ -96,7 +99,12 @@ try {
             throw "a mirror is still writing into $(Split-Path -Parent $root) (sync.ffs_lock): wait for it to finish before the index is rebuilt"
         }
         Write-Host "[pool] data root: $root"
-        Invoke-Echocg 'pool' @('run', 'echocg', 'gan-pool', '--config', $Config, '--set', 'refresh_index=true')
+        # the index is rebuilt only on request: a refresh overwrites the cached index and the
+        # checksum verdicts, the record of the pool a finished run trained on
+        $pool = @('run', 'echocg', 'gan-pool', '--config', $Config)
+        if ($RefreshIndex) { $pool += @('--set', 'refresh_index=true') }
+        if ($Force) { $pool += '--force' }
+        Invoke-Echocg 'pool' $pool
         return
     }
 
@@ -121,7 +129,9 @@ try {
 
     # ---- Stage Pilot: lambda_cyc on 2 048 clips --------------------------------------------
     if ($Stage -eq 'Pilot') {
-        $pilot = @('max_train_clips=2048', 'gan.steps_fade=300', 'gan.steps_stab=500', "gan.sampling=$Sampling") + $objective
+        # the schedule switches of the Full stage apply here too; unspoken, the pilot keeps its own
+        $pilot = @('max_train_clips=2048', 'gan.steps_fade=300', 'gan.steps_stab=500', "gan.sampling=$Sampling") +
+            $schedule + $objective
         $lambdaList = $Lambdas.Split(',') | ForEach-Object {
             [double]::Parse($_.Trim(), [Globalization.CultureInfo]::InvariantCulture)
         }

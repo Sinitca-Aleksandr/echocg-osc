@@ -1,9 +1,10 @@
-"""Command line interface: split, inspect-masks, train, train-gan, gan-pool, export-embeddings."""
+"""Command line interface: split, inspect-masks, index, train, train-gan, gan-pool, export."""
 
+import functools
 import json
 import logging
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, NoReturn
 
 import typer
 import yaml
@@ -19,7 +20,13 @@ from echocg_osc.config import (
 )
 from echocg_osc.export import export_embeddings, load_encoder
 from echocg_osc.inspect import inspect_masks
-from echocg_osc.mimic_echo import MimicEchoDataset, build_dataset
+from echocg_osc.mimic_echo import (
+    MimicEchoDataset,
+    build_dataset,
+    default_checksums_path,
+    default_index_path,
+    scan_dicom_index,
+)
 from echocg_osc.seeds import derive_seed
 from echocg_osc.splits import (
     assert_manifest_disjoint,
@@ -28,7 +35,7 @@ from echocg_osc.splits import (
     load_split_manifests,
     role_counts,
 )
-from echocg_osc.train import Trainer
+from echocg_osc.train import Trainer, completed_run
 from echocg_osc.train_gan import GanTrainer, default_run_name
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
@@ -38,6 +45,10 @@ ConfigOption = Annotated[Path | None, typer.Option("--config", help="YAML base c
 SplitArg = Annotated[str, typer.Argument(help="Dataset split: train or val.")]
 DeviceOption = Annotated[str, typer.Option(help="cuda or cpu.")]
 VerboseOption = Annotated[bool, typer.Option("--verbose")]
+ForceOption = Annotated[
+    bool,
+    typer.Option("--force", help="Discard an interrupted run of that name and start over."),
+]
 
 
 def _configure_logging(verbose: bool) -> None:
@@ -46,6 +57,41 @@ def _configure_logging(verbose: bool) -> None:
         level=level, format="%(asctime)s %(levelname)s %(name)s: %(message)s", datefmt="%H:%M:%S"
     )
     logging.getLogger("monai").setLevel(logging.WARNING)
+
+
+def _base_config(config: Path | None, name: str) -> Path | None:
+    """The YAML base of a command: the one given, or the default file of the repository."""
+    return config if config is not None else find_repo_root() / "configs" / name
+
+
+def _fail(error: Exception) -> NoReturn:
+    """A refused request is one line on stderr and exit code 2, not a traceback."""
+    typer.secho(f"error: {error}", fg=typer.colors.RED, err=True)
+    raise typer.Exit(code=2)
+
+
+def _skip_if_trained(cfg: Config, run_name: str) -> bool:
+    """Report a finished run of *run_name* and this configuration as skipped."""
+    done = completed_run(cfg, run_name)
+    if done is None:
+        return False
+    typer.echo(f"[skip] {run_name} already trained: {json.dumps(done)}")
+    return True
+
+
+def _refusals_only(command):
+    """Turn the errors by which the commands refuse a request into :func:`_fail`."""
+
+    @functools.wraps(command)
+    def wrapper(*args, **kwargs):
+        try:
+            command(*args, **kwargs)
+        except typer.Exit:
+            raise
+        except (ValueError, RuntimeError, OSError) as error:
+            _fail(error)
+
+    return wrapper
 
 
 def _set_nested(overrides: dict, key: str, value: object) -> None:
@@ -80,6 +126,7 @@ def parse_set(items: list[str]) -> dict:
 
 
 @app.command()
+@_refusals_only
 def split(
     config: ConfigOption = None,
     val_fraction: Annotated[float | None, typer.Option(min=0.01, max=0.99)] = None,
@@ -94,7 +141,7 @@ def split(
         for k, v in (("val_fraction", val_fraction), ("split_seed", split_seed))
         if v is not None
     }
-    cfg = load_config(config, overrides)
+    cfg = load_config(_base_config(config, "base.yaml"), overrides)
     LOGGER.info("settings %s", describe_environment(settings))
     clips = load_echoview(
         settings.require("dataset_echo_view_path") / "MIMIC_ECHO_View_Classifications.csv",
@@ -112,6 +159,7 @@ def split(
 
 
 @app.command("inspect-masks")
+@_refusals_only
 def inspect_masks_cmd(
     split: SplitArg = "val",
     config: ConfigOption = None,
@@ -122,7 +170,7 @@ def inspect_masks_cmd(
     """Save PNG overlays (DICOM geometry vs threshold mask) for visual QA of the sector masks."""
     _configure_logging(verbose)
     settings = load_settings()
-    cfg = load_config(config)
+    cfg = load_config(_base_config(config, "base.yaml"))
     raw = MimicEchoDataset(
         settings.require("dataset_mimic_iv_echo_path"),
         cfg.split_dir,
@@ -131,12 +179,42 @@ def inspect_masks_cmd(
         label_space=cfg.label_space,
         refresh_index=cfg.refresh_index,
     )
-    out_dir = out or cfg.output_root / "inspect-masks"
+    out_dir = out or cfg.runs_root / "inspect-masks"
     written = inspect_masks(raw.datalist, out_dir, n=n, seed=cfg.seed, sector=cfg.sector)
     LOGGER.info("wrote %d overlays to %s", len(written), out_dir)
 
 
+@app.command("index")
+@_refusals_only
+def index_cmd(
+    config: ConfigOption = None,
+    set: Annotated[
+        list[str] | None, typer.Option("--set", help="Extra override key=value (repeatable).")
+    ] = None,
+    verbose: VerboseOption = False,
+) -> None:
+    """Build the DICOM index of the local MIMIC-IV-ECHO mirror, or rebuild it after new downloads.
+
+    The first build verifies every file against ``SHA256SUMS.txt``: a full SHA-256 pass over
+    the corpus. Every other command only reads the cached index.
+    """
+    _configure_logging(verbose)
+    cfg = load_config(_base_config(config, "base.yaml"), parse_set(set or []))
+    root = load_settings().require("dataset_mimic_iv_echo_path")
+    index, counters = scan_dicom_index(
+        root,
+        default_index_path(cfg.split_dir, root),
+        refresh=True,
+        checksum_cache_path=default_checksums_path(cfg.split_dir, root),
+    )
+    typer.echo(
+        f"{len(index)} DICOM files indexed, {index['subject_id'].nunique()} subjects "
+        f"({counters}) -> {default_index_path(cfg.split_dir, root)}"
+    )
+
+
 @app.command()
+@_refusals_only
 def train(
     name: Annotated[
         str,
@@ -155,6 +233,7 @@ def train(
     lr: Annotated[float | None, typer.Option(min=1e-9)] = None,
     batch_size: Annotated[int | None, typer.Option(min=1)] = None,
     device: DeviceOption = "cuda",
+    force: ForceOption = False,
     set: Annotated[
         list[str] | None, typer.Option("--set", help="Extra override key=value (repeatable).")
     ] = None,
@@ -177,14 +256,19 @@ def train(
         )
         if v is not None
     }
-    cfg = load_config(config, merge_overrides(overrides, parse_set(set or [])))
+    cfg = load_config(
+        _base_config(config, "base.yaml"), merge_overrides(overrides, parse_set(set or []))
+    )
     run_name = name or f"{cfg.backbone}-{cfg.decoder}-beta{cfg.beta:g}-seed{cfg.seed}"
+    if _skip_if_trained(cfg, run_name):
+        return
     root = load_settings().require("dataset_mimic_iv_echo_path")
-    summary = Trainer(cfg, run_name, data_root=root, device=device).fit()
+    summary = Trainer(cfg, run_name, data_root=root, device=device, force=force).fit()
     typer.echo(summary)
 
 
 @app.command("export-embeddings")
+@_refusals_only
 def export_embeddings_cmd(
     run: Annotated[Path, typer.Argument(help="Run directory (runs/<name>).")],
     split: SplitArg = "val",
@@ -208,7 +292,7 @@ def export_embeddings_cmd(
         split=split,
         prob_threshold=cfg.prob_threshold,
         label_space=cfg.label_space,
-        refresh_index=cfg.refresh_index,
+        refresh_index=False,  # an export reads the index; it never rebuilds it
     )
     m = int(windows_per_clip or cfg.eval_windows_per_clip)
     dataset = build_dataset(
@@ -221,6 +305,7 @@ def export_embeddings_cmd(
         windows_per_clip=m,
         num_workers=workers,
         raw=raw,
+        cache_rate=0.0,  # one pass over the split: caching it would cost 9.6 MB per clip
     )
     result = export_embeddings(
         dataset,
@@ -231,6 +316,7 @@ def export_embeddings_cmd(
         windows_per_clip=m,
         batch_size=batch_size,
         device=device,
+        checkpoint=checkpoint,
     )
     typer.echo(
         f"{result.n_windows} windows x {result.k} frames x {result.latent_dim} dims "
@@ -239,10 +325,10 @@ def export_embeddings_cmd(
 
 
 @app.command("train-gan")
+@_refusals_only
 def train_gan_cmd(
     name: Annotated[
-        str,
-        typer.Option("--name", help="Run name; defaults to gan-full-<tag>-lam<lambda_cycle>."),
+        str, typer.Option("--name", help="Run name; defaults to gan-full-<tag>-lam<lambda_cycle>.")
     ] = "",
     config: ConfigOption = None,
     backbone: Annotated[str | None, typer.Option()] = None,
@@ -251,6 +337,7 @@ def train_gan_cmd(
     resume: Annotated[
         bool, typer.Option("--resume", help="Continue an interrupted run from checkpoints/last.pt.")
     ] = False,
+    force: ForceOption = False,
     set: Annotated[
         list[str] | None, typer.Option("--set", help="Extra override key=value (repeatable).")
     ] = None,
@@ -258,32 +345,40 @@ def train_gan_cmd(
 ) -> None:
     """Train the encoder inside the progressive GAN with the cardiac-cycle constraint."""
     _configure_logging(verbose)
-    base = config if config is not None else find_repo_root() / "configs" / "gan.yaml"
-    overrides = {k: v for k, v in (("backbone", backbone), ("seed", seed)) if v is not None}
-    cfg = load_config(base, merge_overrides(overrides, parse_set(set or [])))
+    cfg = load_config(_base_config(config, "gan.yaml"), _gan_overrides(backbone, seed, set))
     run_name = name or default_run_name(cfg)
+    if not resume and _skip_if_trained(cfg, run_name):
+        return
     root = load_settings().require("dataset_mimic_iv_echo_path")
-    summary = GanTrainer(cfg, run_name, data_root=root, device=device, resume=resume).fit()
-    typer.echo(summary)
+    trainer = GanTrainer(cfg, run_name, data_root=root, device=device, resume=resume, force=force)
+    typer.echo(trainer.fit())
+
+
+def _gan_overrides(backbone: str | None, seed: int | None, set: list[str] | None) -> dict:
+    return merge_overrides(
+        {k: v for k, v in (("backbone", backbone), ("seed", seed)) if v is not None},
+        parse_set(set or []),
+    )
 
 
 @app.command("gan-pool")
+@_refusals_only
 def gan_pool_cmd(
     config: ConfigOption = None,
+    force: ForceOption = False,
     set: Annotated[
         list[str] | None, typer.Option("--set", help="Extra override key=value (repeatable).")
     ] = None,
     verbose: VerboseOption = False,
 ) -> None:
-    """Stage 0 of the GAN cycle task: rescan the DICOM index, audit the cine timing, freeze
-    the pool.
+    """Stage 0 of the GAN cycle task: audit the cine timing and freeze the pool.
 
-    ``--set refresh_index=true`` rebuilds the DICOM index (a full SHA-256 pass); without it the
-    cached index is used.
+    ``--set refresh_index=true`` rebuilds the DICOM index first (a full SHA-256 pass); a
+    frozen pool is replaced only with ``--force`` (the previous lists are kept under
+    ``gan-pool-history/``).
     """
     _configure_logging(verbose)
-    base = config if config is not None else find_repo_root() / "configs" / "gan.yaml"
-    cfg = load_config(base, parse_set(set or []))
+    cfg = load_config(_base_config(config, "gan.yaml"), parse_set(set or []))
     root = load_settings().require("dataset_mimic_iv_echo_path")
     summary = freeze_pool(
         root,
@@ -296,6 +391,7 @@ def gan_pool_cmd(
         timing_workers=cfg.gan.timing_workers,
         max_val_clips=cfg.max_val_clips,
         limit_seed=derive_seed(cfg.seed, "limit-val"),
+        force=force,
     )
     typer.echo(json.dumps(summary, indent=2))
 

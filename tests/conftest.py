@@ -7,9 +7,23 @@ import torch
 from torch import nn
 
 from echocg_osc.config import Config
+from echocg_osc.mimic_echo import default_checksums_path, default_index_path, scan_dicom_index
 from echocg_osc.models import register_backbones
 from echocg_osc.splits import SPLIT_NAME, build_split_manifests, load_echoview
 from tests.helpers import build_corpus, build_cycle_corpus
+
+
+def build_index(root: Path, split_dir: Path) -> Path:
+    """The DICOM index of a test corpus: the explicit build a fresh machine needs as well.
+
+    Nothing scans the corpus on one's own any more (``scan_dicom_index`` refuses a missing
+    cache), so a corpus that did not get its index here needs ``build=True`` in the test.
+    """
+    path = default_index_path(split_dir, root)
+    scan_dicom_index(
+        root, path, build=True, checksum_cache_path=default_checksums_path(split_dir, root)
+    )
+    return path
 
 
 class TinyCNN(nn.Module):
@@ -43,6 +57,7 @@ def split_dir(corpus, tmp_path_factory: pytest.TempPathFactory) -> Path:
     directory = tmp_path_factory.mktemp("splits") / "splits" / SPLIT_NAME
     clips = load_echoview(corpus["csv"], corpus["study_list"])
     build_split_manifests(clips, directory, split_seed=0, val_fraction=0.2)
+    build_index(corpus["mimic_root"], directory)
     return directory
 
 
@@ -58,6 +73,7 @@ def cycle_split_dir(cycle_corpus, tmp_path_factory: pytest.TempPathFactory) -> P
     directory = tmp_path_factory.mktemp("cycle-splits") / "splits" / SPLIT_NAME
     clips = load_echoview(cycle_corpus["csv"], cycle_corpus["study_list"])
     build_split_manifests(clips, directory, split_seed=0, val_fraction=0.2)
+    build_index(cycle_corpus["mimic_root"], directory)
     return directory
 
 

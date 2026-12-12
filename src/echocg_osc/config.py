@@ -13,6 +13,7 @@ Two layers, merged here because both are plain pydantic models over the environm
 
 import os
 from enum import StrEnum
+from functools import lru_cache
 from pathlib import Path
 from typing import Literal, Self
 
@@ -74,6 +75,21 @@ def find_env_file(start: Path | None = None) -> Path | None:
     return None
 
 
+@lru_cache(maxsize=1)
+def _repo_root() -> Path:
+    return find_repo_root()
+
+
+def anchor(path: Path | str) -> Path:
+    """Resolve a relative *path* against the repository root, never the working directory.
+
+    ``.gitignore`` excludes ``data/`` and ``runs/`` at the repository root only; a command
+    started elsewhere must not write next to itself.
+    """
+    path = Path(path)
+    return path if path.is_absolute() else _repo_root() / path
+
+
 class Settings(DatasetPaths, BaseSettings):
     """Runtime settings bound to ``DATASET_*`` / ``OVERLEAF_REPO_PATH`` variables."""
 
@@ -118,7 +134,11 @@ def describe_environment(settings: Settings) -> dict[str, str | None]:
 
 
 class Scheduler(StrEnum):
+    """Shape of the learning rate of regime (a) after the warm-up (``make_scheduler``)."""
+
     COSINE = "cosine"
+    LINEAR = "linear"
+    CONSTANT = "constant"
 
 
 class AmpDtype(StrEnum):
@@ -281,7 +301,13 @@ class Config(DatasetPaths, BaseSettings):
 
     @property
     def split_dir(self) -> Path:
-        return self.paths.splits / "mimic-echoview"
+        return anchor(self.paths.splits) / "mimic-echoview"
+
+    @property
+    def runs_root(self) -> Path:
+        """``output_root``; a relative value is anchored at the repository root, not at the
+        working directory, so runs always land under the ignored ``runs/``."""
+        return anchor(self.output_root)
 
     def to_yaml(self) -> str:
         return yaml.safe_dump(self.model_dump(mode="json"), sort_keys=False)

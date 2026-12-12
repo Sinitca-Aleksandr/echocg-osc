@@ -202,7 +202,9 @@ def test_timing_table_is_reused_until_the_index_changes(
         return real(root_, relpath)
 
     monkeypatch.setattr(cine, "read_cine_timing", spy)
-    first = load_cine_timing(root, split_dir, workers=2)
+    with pytest.raises(FileNotFoundError, match="no cached DICOM index"):
+        load_cine_timing(root, split_dir, workers=2)
+    first = load_cine_timing(root, split_dir, workers=2, build=True)
     assert len(calls) == 12
     path = cine_timing_path(split_dir, first["dicom_relpath"])
     assert path.is_file() and path.parent.name == "index"

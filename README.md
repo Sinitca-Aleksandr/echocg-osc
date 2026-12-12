@@ -31,26 +31,38 @@ and `runs/` (training runs).
 
 ```powershell
 uv run echocg split                                   # patient-level 80/20 manifests -> data/splits/mimic-echoview
+uv run echocg index                                   # DICOM index of the local mirror (a full SHA-256 pass the first time)
 uv run echocg inspect-masks --split val --n 50        # PNG overlays for visual QA of the sector masks
 uv run echocg train --backbone resnet18 --decoder D2 --beta 0.001 --name r18-D2-b1e-3
 uv run echocg export-embeddings runs/r18-D2-b1e-3 --split val
-.\scripts\run_grid.ps1 -Stage All                     # beta / decoder / backbone grid (artifacts/paper/*)
+.\scripts\run_grid.ps1 -Stage All                     # beta / decoder / backbone grid (tables in artifacts/paper/tables)
 
-uv run echocg gan-pool --set refresh_index=true      # GAN stage 0: DICOM index, cine timing, frozen pool
+uv run echocg gan-pool                                # GAN stage 0: cine timing audit, frozen pool
 uv run echocg train-gan --set gan.lambda_cycle=1     # GAN: the frame encoder inside a progressive GAN
-.\scripts\run_gan.ps1 -Stage Fast                    # Fast / Pilot / Full profiles of the GAN task
+.\scripts\run_gan.ps1 -Stage Fast                     # Fast / Pilot / Full profiles of the GAN task
 ```
 
-`configs/base.yaml` holds every hyperparameter; CLI flags and `--set key=value` override it.
-Each run directory contains `config.yaml`, `metrics.jsonl`, `cache_hash.jsonl`,
-`checkpoints/{best,last}.pt`, `recon/`, `env.txt` and `train.log`.
+`configs/base.yaml` (the GAN: `configs/gan.yaml`) is the base of every command even when
+`--config` is not given; CLI flags and `--set key=value` override it. Each run directory contains
+`config.yaml`, `metrics.jsonl`, `cache_hash.jsonl`, `checkpoints/best.pt`, `recon/`, `env.txt` and
+`train.log`.
+
+Runs, the frozen pool and the caches are never replaced on one's own. A run of a name that
+finished with the requested configuration is skipped; one that finished with another
+configuration, or that was interrupted and is started again without `--resume`, is an error
+(`--force` discards an interrupted run). A frozen pool is written again only with
+`echocg gan-pool --force` (the previous lists are kept under `gan-pool-history/`), and the DICOM
+index is rebuilt only by `echocg index` or `--set refresh_index=true`: every other command reads
+the cached one and stops with a message when it is missing.
 
 A GAN run (`echocg train-gan`, base file `configs/gan.yaml`) contains `config.yaml`,
 `env.txt` (pool sizes and digests, cycle counters), `train.log`, `metrics.jsonl` (every
 `gan.val_every` steps and at every segment end, with the few-shot accuracy at segment ends),
 `cache_hash.jsonl`, `checkpoints/{last,final}.pt`, `checkpoints/seg<NN>-<r>-<fade|stab>.pt`
 (one per schedule segment), `samples/` (generated and reconstructed frames per segment) and
-`COMPLETE`; there is no `best.pt`. `--resume` continues an interrupted run from `last.pt`.
+`COMPLETE`; there is no `best.pt`. `--resume` continues an interrupted run from `last.pt`; it
+refuses to continue a run with another schedule, objective or data configuration (optimiser
+settings may change: a warm restart).
 Every training run checks its clips against the frozen pool `gan-pool.{train,val}.txt` written
 by `echocg gan-pool` and stops when a frozen list does not match. Two optional terms for a run
 that does not get off the ground are off by default: `gan.lambda_l1` (an auxiliary L1 between
@@ -73,8 +85,10 @@ clip, label = train[0]        # clip (3, 224, 224) float32 in [0, 1]; label = cl
 test = cameo.build_dataset(data_root, "configs/cameo/split.csv", split="test", frames_per_clip=3)
 ```
 
-* MIMIC-IV-ECHO takes the LOCAL DATASET as its base: a scan of `files/**/*.dcm` (cached as a
-  parquet index keyed by the corpus root; set `refresh_index=true` after new downloads). Place
+* MIMIC-IV-ECHO takes the LOCAL DATASET as its base: a scan of `files/**/*.dcm`, cached as a
+  parquet index keyed by the corpus root and built once by `uv run echocg index` (or
+  `--set refresh_index=true`, also after new downloads); no other command starts the scan on
+  its own. Place
   PhysioNet's `SHA256SUMS.txt` at the dataset root and the scan verifies every file against it:
   corrupt files are skipped with a warning listing them (re-download those from the files
   panel), files missing from the sums (version drift) stay indexed with an `unverified` count.

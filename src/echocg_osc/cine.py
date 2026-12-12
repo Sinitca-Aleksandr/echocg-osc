@@ -39,7 +39,7 @@ import pandas as pd
 import pyarrow as pa
 import pydicom
 
-from echocg_osc.splits import write_parquet
+from echocg_osc.splits import write_bytes_atomic, write_parquet, write_text_atomic
 
 #: Frames of one cycle sample: eight phase steps and the closing frame.
 CYCLE_FRAMES = 9
@@ -245,12 +245,15 @@ def load_cine_timing(
     split_dir: str | Path,
     *,
     refresh: bool = False,
+    build: bool = False,
     workers: int = 16,
 ) -> pd.DataFrame:
     """Timing table of the locally indexed DICOMs: the cached table, or a fresh header audit.
 
     The table is keyed by the DICOM index (:func:`cine_timing_path`), so an index that gained or
-    lost files gets a new audit; pass ``refresh=True`` to rescan the DICOM index first.
+    lost files gets a new audit; pass ``refresh=True`` to rescan the DICOM index first. Without
+    a cached index the call is an error unless ``build=True`` (a scan of the corpus is never
+    started on one's own, see :func:`echocg_osc.mimic_echo.scan_dicom_index`).
     """
     from echocg_osc.mimic_echo import default_checksums_path, default_index_path, scan_dicom_index
 
@@ -260,6 +263,7 @@ def load_cine_timing(
         default_index_path(split_dir, root),
         refresh=refresh,
         checksum_cache_path=default_checksums_path(split_dir, root),
+        build=build,
     )
     rels = index["dicom_relpath"].tolist()
     path = cine_timing_path(split_dir, rels)
@@ -375,12 +379,18 @@ def pool_bytes(relpaths) -> bytes:
 
 
 def write_pool(path: str | Path, relpaths) -> tuple[int, str]:
-    """Write a pool list; returns its size and the sha-256 of the file's bytes."""
+    """Write a pool list atomically; returns its size and the sha-256 of the file's bytes."""
     payload = pool_bytes(relpaths)
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(payload)
+    write_bytes_atomic(Path(path), payload)
     return len(relpaths), hashlib.sha256(payload).hexdigest()
+
+
+def _archive_frozen(path: Path) -> None:
+    """Move a frozen file under ``gan-pool-history/`` with the sha-256 of its bytes in its name."""
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()[:12]
+    history = path.parent / "gan-pool-history"
+    history.mkdir(parents=True, exist_ok=True)
+    os.replace(path, history / f"{path.stem}.{digest}{path.suffix}")
 
 
 def check_pool(path: str | Path, relpaths) -> bool | None:
@@ -487,17 +497,24 @@ def freeze_pool(
     timing_workers: int = 16,
     max_val_clips: int | None = None,
     limit_seed: int = 0,
+    force: bool = False,
 ) -> dict[str, Any]:
     """Stage 0 of the GAN cycle task: freeze the training pool of ``echocg train-gan``.
 
-    Scans the DICOM index (``refresh_index`` rebuilds it: a full SHA-256 pass), audits the
-    cine timing unless the table is cached, keeps the clips that hold one cardiac cycle for
-    train and val without limits and writes ``gan-pool.{train,val}.txt`` and ``gan-pool.json``
-    next to the split manifests. Returns the summary, also written to ``gan-pool.json``: the
+    Scans the DICOM index (``refresh_index`` rebuilds it: a full SHA-256 pass; a missing index
+    is built here, as the command exists to set a machine up), audits the cine timing unless
+    the table is cached, keeps the clips that hold one cardiac cycle for train and val without
+    limits and writes ``gan-pool.{train,val}.txt`` and ``gan-pool.json`` next to the split
+    manifests. Returns the summary, also written to ``gan-pool.json``: the
     resolved ``data_root``, the index file and its rows, the ``scan_dicom_index`` counters, the
     per-split composition and cycle counters, the pool sizes and digests, the monitoring
     subset of the trainer and the timing summary. The names of corrupt files are printed by
     :func:`echocg_osc.mimic_echo.scan_dicom_index`.
+
+    A frozen pool is never replaced on one's own: when the lists exist the call raises
+    ``FileExistsError`` before anything is scanned. With ``force=True`` the previous lists and
+    summary are kept under ``gan-pool-history/``, their sha-256 in their names, so the pool a
+    finished run trained on stays on record.
     """
     from echocg_osc.mimic_echo import (
         MimicEchoDataset,
@@ -507,12 +524,22 @@ def freeze_pool(
     )
 
     root, split_dir = Path(data_root), Path(split_dir)
+    pools = {split: split_dir / f"gan-pool.{split}.txt" for split in ("train", "val")}
+    frozen = [path for path in pools.values() if path.is_file()]
+    if frozen and not force:
+        raise FileExistsError(
+            "a pool is already frozen at "
+            + ", ".join(str(path) for path in frozen)
+            + ": every run checks its clips against it. Pass force=True to freeze again; the "
+            "previous lists are then kept under gan-pool-history/"
+        )
     index_path = default_index_path(split_dir, root)
     index, scan_counters = scan_dicom_index(
         root,
         index_path,
         refresh=refresh_index,
         checksum_cache_path=default_checksums_path(split_dir, root),
+        build=True,
     )
     timing = load_cine_timing(root, split_dir, workers=timing_workers)
     summary: dict[str, Any] = {
@@ -524,6 +551,11 @@ def freeze_pool(
         "timing_file": cine_timing_path(split_dir, index["dicom_relpath"]).name,
         "timing_unreadable": int((timing["n_frames"] == 0).sum()),
     }
+    if frozen:
+        for path in [*frozen, split_dir / "gan-pool.json"]:
+            if path.is_file():
+                _archive_frozen(path)
+        logger.info("previous pool kept under %s", split_dir / "gan-pool-history")
     for split in ("train", "val"):
         raw = MimicEchoDataset(
             root, split_dir, split=split, prob_threshold=prob_threshold, label_space=label_space
@@ -561,8 +593,8 @@ def freeze_pool(
         "skipped_missing": monitor.skipped_missing,
     }
     summary["timing"] = timing_summary(timing)
-    (split_dir / "gan-pool.json").write_text(
-        json.dumps(summary, indent=2, default=str) + "\n", encoding="utf-8"
+    write_text_atomic(
+        split_dir / "gan-pool.json", json.dumps(summary, indent=2, default=str) + "\n"
     )
     return summary
 

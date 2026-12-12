@@ -41,7 +41,11 @@ def test_parse_image_name():
 
 def test_scan_dicom_index_parses_names_and_counts_skips(corpus, tmp_path):
     cache = tmp_path / "index" / "dicom-index.parquet"
-    index, counters = scan_dicom_index(corpus["mimic_root"], cache)
+    # a missing cache is never scanned on one's own: the first build is asked for
+    with pytest.raises(FileNotFoundError, match="no cached DICOM index"):
+        scan_dicom_index(corpus["mimic_root"], cache)
+    assert not cache.exists()
+    index, counters = scan_dicom_index(corpus["mimic_root"], cache, build=True)
     assert counters == {"skipped_no_parse": 0, "skipped_no_subject": 3, "skipped_duplicate": 0}
     assert len(index) == 22  # 25 files on disk; subjects 10000008/10000010 miss the study list
     assert list(index.columns) == ["dicom_relpath", "study_id", "instance_seq", "subject_id"]
@@ -65,7 +69,7 @@ def test_index_cache_is_used_until_refreshed(corpus, tmp_path):
     root = tmp_path / "mimic"
     shutil.copytree(corpus["mimic_root"], root)
     cache = tmp_path / "i.parquet"
-    scan_dicom_index(root, cache)
+    scan_dicom_index(root, cache, build=True)
     new = root / "files" / "p10" / "p10000009" / "s10000009" / "10000009_0003.dcm"
     new.write_bytes(b"")
     stale, _ = scan_dicom_index(root, cache)
@@ -112,7 +116,9 @@ def test_scan_skips_corrupt_files_with_warning(corpus, split_dir, tmp_path, caps
     err = capsys.readouterr().err
     assert err.count("warning") == 1
     assert "SHA256SUMS.txt mismatch" in err and "10000001_0001.dcm" in err
-    entries, datalist_counters = build_mimic_datalist(root, split_dir, split="train")
+    entries, datalist_counters = build_mimic_datalist(
+        root, split_dir, split="train", refresh_index=True
+    )
     assert len(entries) == 17
     assert datalist_counters["skipped_corrupt"] == 1 and datalist_counters["skipped_missing"] == 1
     err = capsys.readouterr().err
@@ -144,7 +150,7 @@ def test_unreadable_file_is_skipped_as_corrupt_and_retried(corpus, tmp_path, mon
         return real_sha(path)
 
     monkeypatch.setattr(mimic_echo, "_sha256_file", flaky_sha)
-    index, counters = scan_dicom_index(root, cache, checksum_cache_path=sums_cache)
+    index, counters = scan_dicom_index(root, cache, checksum_cache_path=sums_cache, build=True)
     assert counters["skipped_corrupt"] == 1 and len(index) == 21
     verdicts = pd.read_parquet(sums_cache)
     assert len(verdicts) == 21 and not verdicts["relpath"].eq(victim).any()  # verdict not cached
@@ -177,7 +183,7 @@ def test_verification_cache_reuses_verdicts_and_catches_changes(corpus, tmp_path
         return real_sha(path)
 
     monkeypatch.setattr(mimic_echo, "_sha256_file", spy)
-    scan_dicom_index(root, cache, checksum_cache_path=sums_cache)
+    scan_dicom_index(root, cache, checksum_cache_path=sums_cache, build=True)
     assert len(calls) == 22  # first scan hashes every indexed file once
     scan_dicom_index(root, cache, refresh=True, checksum_cache_path=sums_cache)
     assert len(calls) == 22  # unchanged files reuse the cached verdicts: zero hash calls
@@ -347,7 +353,7 @@ def test_missing_dicoms_are_skipped_with_one_warning(corpus, split_dir, tmp_path
     root = tmp_path / "mimic"
     shutil.copytree(corpus["mimic_root"], root)
     (root / "files" / "p10" / "p10000001" / "s10000001" / "10000001_0001.dcm").unlink()
-    ds = MimicEchoDataset(root, split_dir, split="train")
+    ds = MimicEchoDataset(root, split_dir, split="train", refresh_index=True)
     assert ds.skipped_missing == 1 and len(ds) == 17
     err = capsys.readouterr().err
     assert err.count("warning") == 1

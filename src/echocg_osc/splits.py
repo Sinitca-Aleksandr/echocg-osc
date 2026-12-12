@@ -22,6 +22,7 @@ subject identifiers):
 """
 
 import json
+import os
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -116,9 +117,7 @@ def assign_roles_and_splits(
     for sid, study, image in zip(
         clips["subject_id"], clips["study_id"], clips["image"], strict=True
     ):
-        rel.append(
-            mimic_dicom_relpath(int(sid), int(study), str(image)) if pd.notna(sid) else None
-        )
+        rel.append(mimic_dicom_relpath(int(sid), int(study), str(image)) if pd.notna(sid) else None)
     clips["dicom_relpath"] = pd.array(rel, dtype="string")
     return clips
 
@@ -137,11 +136,34 @@ def _clip_table(clips: pd.DataFrame) -> pa.Table:
     return pa.Table.from_arrays(arrays, schema=CLIPS_SCHEMA)
 
 
-def write_parquet(table: pa.Table, path: Path) -> None:
-    """Write a parquet file without pandas metadata, so identical content gives identical bytes."""
+def write_bytes_atomic(path: Path, payload: bytes) -> None:
+    """Write *payload* to *path* through ``<name>.tmp`` and ``os.replace``.
+
+    A reader finds the old file or the new one, never a truncated one: a kill or a power loss
+    during the write leaves the previous version in place.
+    """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    pq.write_table(table.replace_schema_metadata(None), path, compression="zstd")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.write_bytes(payload)
+    os.replace(tmp, path)
+
+
+def write_text_atomic(path: Path, text: str) -> None:
+    """:func:`write_bytes_atomic` for UTF-8 text."""
+    write_bytes_atomic(Path(path), text.encode("utf-8"))
+
+
+def write_parquet(table: pa.Table, path: Path) -> None:
+    """Write a parquet file atomically, without pandas metadata.
+
+    Identical content gives identical bytes.
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + ".tmp")
+    pq.write_table(table.replace_schema_metadata(None), tmp, compression="zstd")
+    os.replace(tmp, path)
 
 
 def build_split_manifests(

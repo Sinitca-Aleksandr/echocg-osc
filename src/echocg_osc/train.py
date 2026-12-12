@@ -42,13 +42,14 @@ from torch.utils.data import DataLoader
 
 from echocg_osc import mimic_echo
 from echocg_osc import models as B
-from echocg_osc.config import AmpDtype, Config
+from echocg_osc.config import AmpDtype, Config, Scheduler, read_yaml_config
 from echocg_osc.models import VAE, count_parameters
 from echocg_osc.seeds import derive_seed, loader_generator, seed_everything, worker_init_fn
 from echocg_osc.splits import (
     assert_datasets_disjoint,
     assert_manifest_disjoint,
     load_split_manifests,
+    write_text_atomic,
 )
 from echocg_osc.taxonomy import VIEW9
 from echocg_osc.transforms import collate_cine_batches
@@ -63,6 +64,93 @@ VAL_GENERATOR_SEED = 0
 
 
 # ----- run directory -----------------------------------------------------------------------
+#: Files and directories of an attempt that a fresh start removes.
+RUN_RECORDS: tuple[str, ...] = ("metrics.jsonl", "cache_hash.jsonl", "final_eval.json")
+
+
+def _run_root(cfg: Config, name: str) -> Path:
+    """``output_root / name``; the name must be a plain directory name."""
+    candidate = Path(name)
+    if not name or candidate.name != name or candidate.drive or candidate.is_absolute():
+        raise ValueError(
+            f"run name {name!r} must be a plain directory name: no path separators, no drive"
+        )
+    root = (cfg.runs_root / candidate).resolve()
+    if not root.is_relative_to(cfg.runs_root.resolve()):
+        raise ValueError(f"run name {name!r} points outside {cfg.runs_root}")
+    return root
+
+
+def _leftovers(root: Path, dirs: Sequence[str]) -> list[Path]:
+    """What an earlier attempt left in *root*: its records, its log and its output directories."""
+    found = [root / name for name in (*RUN_RECORDS, "train.log") if (root / name).is_file()]
+    found += [root / name for name in (*dirs, "embeddings") if (root / name).is_dir()]
+    return found
+
+
+def _holds_run(leftovers: list[Path]) -> bool:
+    """Whether the leftovers hold more than a failed setup: records, or a non-empty directory."""
+    return any(path.name in RUN_RECORDS for path in leftovers) or any(
+        path.is_dir() and any(path.iterdir()) for path in leftovers
+    )
+
+
+class RunLock:
+    """Advisory lock on a run directory: one process at a time, never a wipe under a live run.
+
+    Held through an open handle on ``.lock``; the operating system releases it when the
+    process ends, so a crashed run leaves no stale lock behind. Two trainers of one process
+    may share their run (tests do); a second process is refused.
+    """
+
+    _held: dict[str, tuple[Any, int]] = {}  # lock file -> (open handle, trainers of this process)
+
+    def __init__(self, path: Path | str) -> None:
+        self.path = Path(path)
+        self.handle: Any = None
+
+    def _key(self) -> str:
+        return os.path.normcase(os.path.abspath(self.path))
+
+    def acquire(self) -> None:
+        key = self._key()
+        handle, count = RunLock._held.get(key, (None, 0))
+        if handle is None or handle.closed:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            handle = open(self.path, "a+b")
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as error:
+                handle.close()
+                raise RuntimeError(
+                    f"{self.path.parent} is in use by another process: two trainers never share "
+                    "a run"
+                ) from error
+            count = 0
+        self.handle = handle
+        RunLock._held[key] = (handle, count + 1)
+
+    def release(self) -> None:
+        if self.handle is None:
+            return
+        key = self._key()
+        handle, count = RunLock._held.get(key, (None, 0))
+        if handle is self.handle:
+            if count <= 1:
+                RunLock._held.pop(key, None)
+                handle.close()
+            else:
+                RunLock._held[key] = (handle, count - 1)
+        self.handle = None
+
+
 @dataclass(frozen=True)
 class RunPaths:
     root: Path
@@ -75,30 +163,43 @@ class RunPaths:
         *,
         dirs: Sequence[str] = ("checkpoints", "recon"),
         resume: bool = False,
+        force: bool = False,
     ) -> Self:
-        """Create the run directory; refuse completed runs, wipe leftovers of interrupted ones.
+        """Create the run directory; refuse completed runs; never wipe a run on one's own.
 
         Starting fresh into a directory that holds a *completed* run (a ``COMPLETE`` marker)
-        is refused: pick a new name or delete the directory. Leftovers of an *interrupted*
-        attempt (per-epoch logs, checkpoints, the directories of *dirs*) are removed first,
-        so the rerun cannot mix artifacts of the two attempts or report stale results as
-        current. With ``resume=True`` nothing is deleted: the run continues from
-        ``checkpoints/last.pt``.
+        is refused: pick a new name or delete the directory. A directory that holds an
+        *interrupted* run (records, checkpoints, samples) is refused as well unless
+        ``force=True``: continue it with ``resume=True``, or pass ``force`` to discard it.
+        With ``resume=True`` nothing is deleted: the run continues from ``checkpoints/last.pt``.
+        A directory that holds no run (a failed setup) is cleaned without a question.
         """
-        root = cfg.output_root / name
+        root = _run_root(cfg, name)
         if (root / "COMPLETE").is_file():
             raise ValueError(
                 f"{root} already holds a completed run; pick a new name or delete the directory"
             )
-        if root.exists() and not resume:
-            (root / "metrics.jsonl").unlink(missing_ok=True)
-            (root / "cache_hash.jsonl").unlink(missing_ok=True)
-            (root / "final_eval.json").unlink(missing_ok=True)
-            for directory in dirs:
-                shutil.rmtree(root / directory, ignore_errors=True)
+        leftovers = _leftovers(root, dirs) if root.exists() else []
+        if leftovers and not resume:
+            if _holds_run(leftovers) and not force:
+                raise ValueError(
+                    f"{root} holds an interrupted run: continue it with --resume, or pass "
+                    "--force to discard it"
+                )
+            for path in leftovers:
+                if path.is_dir():
+                    shutil.rmtree(path)
+                else:
+                    path.unlink()
         for directory in dirs:
             (root / directory).mkdir(parents=True, exist_ok=True)
         return cls(root)
+
+    def lock(self) -> RunLock:
+        """Take the run's lock; hold it while working in the directory."""
+        lock = RunLock(self.root / ".lock")
+        lock.acquire()
+        return lock
 
     @property
     def config(self) -> Path:
@@ -155,6 +256,92 @@ class RunPaths:
         return self.root / "train.log"
 
 
+#: Configuration leaves that decide how a run is executed, not what it computes: a finished
+#: run stays the same run when they differ.
+EXECUTION_FIELDS: frozenset[str] = frozenset(
+    {
+        "num_workers",
+        "num_init_workers",
+        "num_replace_workers",
+        "runtime_cache",
+        "output_root",
+        "gan.timing_workers",
+    }
+)
+
+#: Optimiser settings: ``--resume`` may change them on purpose (a warm restart), with a warning.
+OPTIMISER_FIELDS: frozenset[str] = frozenset(
+    {
+        "lr",
+        "weight_decay",
+        "grad_clip",
+        "gan.lr_generator",
+        "gan.lr_discriminator",
+        "gan.adam_betas",
+    }
+)
+
+
+def _flatten(mapping: dict, prefix: str = "") -> dict:
+    flat: dict = {}
+    for key, value in mapping.items():
+        path = f"{prefix}{key}"
+        if isinstance(value, dict):
+            flat.update(_flatten(value, f"{path}."))
+        else:
+            flat[path] = value
+    return flat
+
+
+def _same_leaf(was: object, now: object) -> bool:
+    if isinstance(was, float) and isinstance(now, float):
+        return math.isclose(was, now, rel_tol=1e-9, abs_tol=1e-12)
+    return was == now
+
+
+def config_differences(
+    stored: dict, current: dict, ignore: frozenset[str] = frozenset()
+) -> list[str]:
+    """``key: stored -> current`` for every leaf that differs between two dumped configurations.
+
+    Nested sections give dotted leaves (``gan.steps_fade``). *ignore* names leaves that are
+    left out of the comparison.
+    """
+    was, now = _flatten(stored), _flatten(current)
+    differences: list[str] = []
+    for key in sorted(was.keys() | now.keys()):
+        if key in ignore:
+            continue
+        if key not in was or key not in now or not _same_leaf(was[key], now[key]):
+            differences.append(
+                f"{key}: {was.get(key, '<absent>')!r} -> {now.get(key, '<absent>')!r}"
+            )
+    return differences
+
+
+def completed_run(cfg: Config, name: str) -> dict[str, Any] | None:
+    """The summary of a finished run called *name* when it was trained with *cfg*.
+
+    ``None`` when no completed run exists. A completed run of another configuration is an
+    error, never a skip: the leaf-by-leaf comparison (execution fields apart) catches a
+    request that differs in sampling, schedule, objective or data.
+    """
+    root = _run_root(cfg, name)
+    if not (root / "COMPLETE").is_file():
+        return None
+    stored_path = root / "config.yaml"
+    stored = read_yaml_config(stored_path) if stored_path.is_file() else {}
+    differences = config_differences(stored, cfg.model_dump(mode="json"), EXECUTION_FIELDS)
+    if differences:
+        shown = "; ".join(differences[:6])
+        more = "" if len(differences) <= 6 else f"; ... and {len(differences) - 6} more"
+        raise ValueError(
+            f"{root} is already trained with another configuration ({shown}{more}). Rename "
+            "the directory to train again, or repeat the original overrides"
+        )
+    return json.loads((root / "COMPLETE").read_text(encoding="utf-8"))
+
+
 def configure_logging(logger: logging.Logger, log_path: Path | str) -> list[logging.Handler]:
     """Log *logger* to *log_path* and to stdout; returns the handlers to release afterwards."""
     logger.setLevel(logging.INFO)
@@ -184,12 +371,23 @@ def resolve_device(name: str | None = None) -> torch.device:
 
 
 def git_commit() -> str | None:
+    """``HEAD`` of the repository, with ``+dirty`` when tracked files differ from it.
+
+    A run started from a modified tree must not claim the commit it is not.
+    """
     try:
-        return subprocess.check_output(
+        head = subprocess.check_output(
             ["git", "rev-parse", "HEAD"], stderr=subprocess.DEVNULL, text=True
         ).strip()
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--untracked-files=no"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
     except (OSError, subprocess.CalledProcessError):
         return None
+    return f"{head}+dirty" if status.returncode == 0 and status.stdout.strip() else head
 
 
 def environment_info(device: torch.device) -> dict[str, Any]:
@@ -234,12 +432,20 @@ def _json_default(value: Any) -> Any:
 
 
 # ----- optimisation ------------------------------------------------------------------------
-def lr_scale(step: int, warmup_steps: int, total_steps: int) -> float:
-    """Linear warm-up to 1 over ``warmup_steps``, then cosine decay to 0 at ``total_steps``."""
+def lr_scale(
+    step: int, warmup_steps: int, total_steps: int, shape: Scheduler = Scheduler.COSINE
+) -> float:
+    """Linear warm-up to 1 over ``warmup_steps``, then *shape* from 1 to 0 at ``total_steps``:
+    cosine, linear, or constant 1 (``total_steps`` is then unused)."""
     if warmup_steps > 0 and step < warmup_steps:
         return (step + 1) / warmup_steps
     progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
-    return 0.5 * (1.0 + math.cos(math.pi * min(1.0, max(0.0, progress))))
+    progress = min(1.0, max(0.0, progress))
+    if shape == Scheduler.CONSTANT:
+        return 1.0
+    if shape == Scheduler.LINEAR:
+        return 1.0 - progress
+    return 0.5 * (1.0 + math.cos(math.pi * progress))
 
 
 def make_optimizer(model: VAE, cfg: Config) -> torch.optim.Optimizer:
@@ -250,8 +456,9 @@ def make_scheduler(
     optimizer: torch.optim.Optimizer, cfg: Config, total_steps: int
 ) -> torch.optim.lr_scheduler.LambdaLR:
     warmup_steps = int(round(cfg.warmup_epochs * total_steps / cfg.max_epochs))
+    shape = Scheduler(cfg.scheduler)
     return torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lr_lambda=lambda step: lr_scale(step, warmup_steps, total_steps)
+        optimizer, lr_lambda=lambda step: lr_scale(step, warmup_steps, total_steps, shape)
     )
 
 
@@ -345,8 +552,19 @@ def save_payload(path: Path | str, payload: dict[str, Any]) -> None:
 
 
 def save_checkpoint(
-    path: Path, model: VAE, cfg: Config, epoch: int, val_metrics: dict[str, Any]
+    path: Path,
+    model: VAE,
+    cfg: Config,
+    epoch: int,
+    val_metrics: dict[str, Any],
+    *,
+    git_commit: str | None = None,
 ) -> None:
+    """Write a checkpoint atomically.
+
+    *git_commit* is the hash the trainer captured when the run started; without it the hash
+    of the moment is written, which misnames a run that outlived a commit.
+    """
     payload = {
         "backbone": cfg.backbone,
         "latent_dim": cfg.latent_dim,
@@ -357,10 +575,18 @@ def save_checkpoint(
         "epoch": int(epoch),
         "seed": cfg.seed,
         "val_metrics": val_metrics,
-        "git_commit": git_commit(),
+        "git_commit": git_commit if git_commit is not None else current_git_commit(),
         "config": cfg.model_dump(mode="json"),
     }
     save_payload(path, payload)
+
+
+def current_git_commit() -> str | None:
+    """:func:`git_commit` under a second name.
+
+    Inside :func:`save_checkpoint` the argument ``git_commit`` shadows the function.
+    """
+    return git_commit()
 
 
 def load_checkpoint(path: Path | str, map_location="cpu") -> dict[str, Any]:
@@ -380,6 +606,7 @@ class Trainer:
         model: VAE | None = None,
         train_dataset=None,
         val_dataset=None,
+        force: bool = False,
     ) -> None:
         if cfg.num_workers > 0 and sys.platform == "win32":
             raise ValueError(
@@ -388,7 +615,9 @@ class Trainer:
         self.cfg = cfg
         self.run_name = run_name
         self.device = resolve_device() if device is None else torch.device(device)
-        self.paths = RunPaths.create(cfg, run_name)
+        self.paths = RunPaths.create(cfg, run_name, force=force)
+        self._lock = self.paths.lock()
+        self.git_commit: str | None = None
         self.logger = logging.getLogger(f"echocg_osc.train.{run_name}")
         self.data_root = Path(data_root)
         self.split_dir = Path(split_dir) if split_dir is not None else cfg.split_dir
@@ -425,6 +654,7 @@ class Trainer:
     def close(self) -> None:
         release_handlers(self.logger, self._handlers)
         self._handlers = []
+        self._lock.release()
 
     def _build_train_dataset(self):
         cfg = self.cfg
@@ -473,8 +703,9 @@ class Trainer:
         self._configure_logging()
         cfg = self.cfg
         self.paths.config.write_text(cfg.to_yaml(), encoding="utf-8")
+        self.git_commit = git_commit()  # the code that runs: fixed here, not at the end
         env = environment_info(self.device)
-        env["git_commit"] = git_commit()
+        env["git_commit"] = self.git_commit
         self.paths.env.write_text(
             "\n".join(f"{k}: {v}" for k, v in env.items()) + "\n", encoding="utf-8"
         )
@@ -864,9 +1095,10 @@ class Trainer:
                     100 * train_m["train_data_wait_frac"],
                     epoch_s,
                 )
-                save_checkpoint(self.paths.last, self.model, cfg, epoch, val_m)
                 if is_best:
-                    save_checkpoint(self.paths.best, self.model, cfg, epoch, val_m)
+                    save_checkpoint(
+                        self.paths.best, self.model, cfg, epoch, val_m, git_commit=self.git_commit
+                    )
                     self._render_reconstructions(f"best_epoch{epoch:03d}")
                 if epoch % RECON_EVERY == 0:
                     self._render_reconstructions(f"epoch{epoch:03d}")
@@ -878,15 +1110,16 @@ class Trainer:
                         self.logger.info("cache update waited %.1fs for replacements", wait_s)
             if cfg.final_full_eval:
                 final_metrics = self._full_val_eval()
-                self.paths.final_eval.write_text(
+                write_text_atomic(
+                    self.paths.final_eval,
                     json.dumps(final_metrics, default=_json_default, indent=2) + "\n",
-                    encoding="utf-8",
                 )
         finally:
             if smart:
                 self.cache_base.shutdown()
             self.close()
-        self.paths.complete.write_text(
+        write_text_atomic(
+            self.paths.complete,
             json.dumps(
                 {
                     "run": self.run_name,
@@ -896,11 +1129,11 @@ class Trainer:
                     "final_full_val_elbo": (
                         float(final_metrics["val_elbo"]) if final_metrics is not None else None
                     ),
+                    "git_commit": self.git_commit,
                 },
                 indent=2,
             )
             + "\n",
-            encoding="utf-8",
         )
         summary = {
             "run": self.run_name,

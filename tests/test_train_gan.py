@@ -1,5 +1,6 @@
 import copy
 import json
+import logging
 import sys
 from pathlib import Path
 
@@ -51,7 +52,14 @@ class Stopped(Exception):
     """Raised by the tests to interrupt a run from inside ``train_step``."""
 
 
-TRAINER_ONLY = ("resume", "train_dataset", "val_dataset", "fewshot_support", "fewshot_queries")
+TRAINER_ONLY = (
+    "resume",
+    "force",
+    "train_dataset",
+    "val_dataset",
+    "fewshot_support",
+    "fewshot_queries",
+)
 
 
 @pytest.fixture
@@ -165,6 +173,7 @@ def test_metrics_follow_val_every_and_segment_ends(gan_factory, tmp_path):
         "train_grad_d",
         "train_d_acc_real",
         "train_d_acc_fake",
+        "train_d_acc_fake_h",
         "train_data_wait_frac",
         "train_step_s",
         "val_rec",
@@ -201,7 +210,8 @@ def test_checkpoints_load_as_encoder_and_config(gan_factory, tmp_path):
     assert load_run_config(trainer.paths.root, "final.pt") == trainer.cfg
     assert encoder.latent_dim == trainer.cfg.latent_dim and encoder.in_features > 0
     last = T.load_checkpoint(trainer.paths.last)
-    assert last["step"] == 13 and set(last["training"]) == {"opt_e", "opt_g", "opt_d", "rng"}
+    assert last["step"] == 13
+    assert set(last["training"]) == {"opt_e", "opt_g", "opt_d", "rng", "monitor"}
     segment = T.load_checkpoint(trainer.paths.checkpoints / "seg02-16-fade.pt")
     assert segment["step"] == 5 and segment["segment"] == 2 and segment["phase"] == "fade"
     assert segment["resolution"] == 16 and segment["level"] == 1 and "training" not in segment
@@ -284,7 +294,11 @@ def test_fewshot_runs_at_segment_ends(gan_factory, tmp_path):
 def _trace(gan_factory, tmp_path, seed):
     """Per-step losses of the first 50 steps of a longer schedule."""
     trainer = gan_factory(
-        tmp_path, f"trace-{seed}", seed=seed, **{"gan.steps_fade": 10, "gan.steps_stab": 20}
+        tmp_path,
+        f"trace-{seed}",
+        seed=seed,
+        force=True,  # the same name is run twice under one seed
+        **{"gan.steps_fade": 10, "gan.steps_stab": 20},
     )
     trainer.trace_steps = True
     step = trainer.train_step
@@ -535,8 +549,140 @@ def test_resume_continues_from_the_last_record(gan_factory, tmp_path):
     assert [r["step"] for r in _lines(root / "metrics.jsonl")] == [3, 4, 5, 8, 10, 12, 13]
     assert sorted(p.name for p in (root / "checkpoints").glob("seg*.pt")) == SEGMENT_FILES
     assert "resumed after step 5 (segment 2, fade)" in _log(again)
+    # the cache epochs of the abandoned attempt are not kept next to those of the resumed run
+    cache = _lines(root / "cache_hash.jsonl")
+    steps = [record["step"] for record in cache]
+    assert steps == sorted(steps) and steps[0] == 0 and all("step" in r for r in cache)
     with pytest.raises(ValueError, match="completed run"):
         gan_factory(tmp_path, "gan-resume", resume=True)
+
+
+def test_resume_refuses_another_configuration_but_allows_a_warm_restart(
+    gan_factory, tmp_path, caplog
+):
+    trainer = gan_factory(tmp_path, "gan-resume-config", **{"gan.steps_stab": 4})
+    step = trainer.train_step
+
+    def crash(batch, level, alpha, fetch_s=0.0):
+        if trainer.step == 6:
+            raise KeyboardInterrupt
+        return step(batch, level, alpha, fetch_s)
+
+    trainer.train_step = crash
+    with pytest.raises(KeyboardInterrupt):
+        trainer.fit()
+    trainer.close()
+    # the saved step lies on the schedule of the stored configuration: another one would
+    # continue in the wrong place, and is refused before anything is built
+    other = gan_factory(tmp_path, "gan-resume-config", resume=True, **{"gan.steps_stab": 9})
+    with pytest.raises(ValueError, match="another configuration.*gan.steps_stab"):
+        other.fit()
+    assert not other._setup_done
+    # an optimiser setting may change on purpose: a warm restart, logged
+    again = gan_factory(
+        tmp_path,
+        "gan-resume-config",
+        resume=True,
+        lr=trainer.cfg.lr * 2,
+        **{"gan.steps_stab": 4},
+    )
+    with caplog.at_level(logging.WARNING, logger=again.logger.name):
+        summary = again.fit()
+    assert summary["steps"] == sum(s.length for s in trainer.segments)
+    assert "resumed with another optimiser setting: lr:" in _log(again)
+    assert (again.paths.root / "COMPLETE").is_file()
+
+
+def test_resume_keeps_the_records_of_the_first_start(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-resume-records")
+    step = trainer.train_step
+
+    def crash(batch, level, alpha, fetch_s=0.0):
+        if trainer.step == 6:
+            raise KeyboardInterrupt
+        return step(batch, level, alpha, fetch_s)
+
+    trainer.train_step = crash
+    with pytest.raises(KeyboardInterrupt):
+        trainer.fit()
+    trainer.close()
+    before = (trainer.paths.config.read_bytes(), trainer.paths.env.read_bytes())
+    again = gan_factory(tmp_path, "gan-resume-records", resume=True)
+    again.fit()
+    assert (again.paths.config.read_bytes(), again.paths.env.read_bytes()) == before
+
+
+def test_resume_restores_the_last_metrics_for_the_pending_segment_checkpoint(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-resume-metrics", **{"gan.val_fewshot": True})
+    crash = trainer._finish_segment
+    calls = []
+
+    def stop(segment):
+        calls.append(segment.index)
+        if segment.index == 4:  # interrupted between last.pt of step 13 and the last files
+            raise KeyboardInterrupt
+        crash(segment)
+
+    trainer._finish_segment = stop
+    with pytest.raises(KeyboardInterrupt):
+        trainer.fit()
+    trainer.close()
+    assert calls == [0, 1, 2, 3, 4]
+    again = gan_factory(tmp_path, "gan-resume-metrics", resume=True, **{"gan.val_fewshot": True})
+    summary = again.fit()
+    final = T.load_checkpoint(again.paths.final)
+    fewshot = _lines(again.paths.metrics)[-1]["val_fewshot_acc"]
+    assert final["val_metrics"]["val_fewshot_acc"] == fewshot
+    assert summary["final_val_fewshot_acc"] == fewshot  # not lost with the interrupted attempt
+
+
+def test_saturation_warning_counts_a_window_not_a_streak(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-monitor")
+    trainer.setup()
+    log = trainer.paths.log
+
+    def said() -> str:
+        """The log lines written since the previous call."""
+        text, said.seen = (
+            log.read_text(encoding="utf-8")[said.seen :],
+            len(log.read_text(encoding="utf-8")),
+        )
+        return text
+
+    said.seen = 0
+
+    def out(real, fake):
+        return {
+            "d_acc_real": torch.tensor(real),
+            "d_acc_fake": torch.tensor(fake),
+            "d_acc_fake_h": torch.tensor(0.9),
+        }
+
+    # saturated on 19 of 20 steps: a strict streak never passes 19, the share of a window does
+    for step in range(Q.D_WINDOW_STEPS):
+        trainer._watch_discriminator(out(0.5, 0.5) if step % 20 == 0 else out(0.99, 0.99))
+    trainer._check_discriminator_streak()
+    warning = said()
+    assert "discriminator saturated (both accuracies above 0.9) in 95%" in warning
+    assert "up to step" in warning  # the phrase the diagnostics notebook looks for
+    trainer._check_discriminator_streak()
+    assert "saturated" not in said()  # once per episode
+    for _ in range(Q.D_WINDOW_STEPS):  # balanced again: the warning re-arms
+        trainer._watch_discriminator(out(0.5, 0.5))
+    trainer._check_discriminator_streak()
+    assert "back in balance" in said()
+    for _ in range(Q.D_WINDOW_STEPS):
+        trainer._watch_discriminator(out(0.01, 0.01))
+    trainer._check_discriminator_streak()
+    assert "discriminator broken (both accuracies below 0.1) in 100%" in said()
+    trainer.close()
+    fresh = gan_factory(tmp_path, "gan-monitor-transient")
+    fresh.setup()
+    for _ in range(600):  # a fade-in transient cannot fill the window
+        fresh._watch_discriminator(out(0.99, 0.99))
+    fresh._check_discriminator_streak()
+    assert "saturated" not in _log(fresh)
+    assert fresh._monitor_state()["position"] == 600
 
 
 def test_resume_closes_a_segment_interrupted_before_its_checkpoint(gan_factory, tmp_path):
@@ -592,6 +738,7 @@ def test_frozen_pool_is_checked(gan_factory, tmp_path):
     assert env["pool_frozen"] is False and "no frozen train pool" in _log(first)
     split_dir = first.split_dir
     train_pool, val_pool = split_dir / "gan-pool.train.txt", split_dir / "gan-pool.val.txt"
+    first.close()  # releases the run: the next trainer of the name takes it
     try:  # the split directory is shared by the session: leave no pool list behind
         cine.write_pool(train_pool, cine.pool_relpaths(first.train_set))
         cine.write_pool(val_pool, cine.pool_relpaths(first.val_full_set))
@@ -601,6 +748,7 @@ def test_frozen_pool_is_checked(gan_factory, tmp_path):
         assert env["pool_frozen"] is True and "train pool matches" in _log(second)
         assert env["pool_train_clips"] == 7 and env["pool_val_clips"] == 3
         train_pool.write_text("files/p10/another.dcm\n", encoding="utf-8")
+        second.close()
         third = gan_factory(tmp_path, "gan-pool")
         with pytest.raises(RuntimeError, match="frozen pool"):
             third.setup()
