@@ -45,7 +45,7 @@ gan:
   enc_gen_rounds: 2
   gan_loss: bce  # bce | hinge: the adversarial loss, BCE with logits or the hinge loss
   upsample_previous: nearest  # nearest | bilinear: how a fade-in doubles the previous head's image
-  freeze_old_steps: 0  # steps at the start of a fade-in with G's blocks of the previous levels frozen
+  freeze_old_steps: 0  # steps from the start of a level with G's blocks of the previous levels frozen (a fade-in, and beyond it its stabilisation)
   grad_clip_g: null  # norm G's gradient is clipped at; null = off
   lr_generator: 2.0e-4  # the rate a level settles to
   lr_discriminator: 2.0e-4

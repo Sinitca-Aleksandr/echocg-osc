@@ -90,8 +90,8 @@ full runs; four switches against it, all off by default: `gan.gan_loss` (`bce` o
 which leaves the discriminator nothing to gain beyond one unit of margin),
 `gan.upsample_previous` (`nearest` or `bilinear`: how a fade-in doubles the image of the
 previous level), `gan.freeze_old_steps` (the generator's blocks of the previous levels stay
-frozen for the first that many steps of a fade-in) and `gan.grad_clip_g` (the norm the
-generator's gradient is clipped at).
+frozen for the first that many steps of a level, from its fade-in on) and `gan.grad_clip_g`
+(the norm the generator's gradient is clipped at).
 
 ## Datasets (MONAI)
 

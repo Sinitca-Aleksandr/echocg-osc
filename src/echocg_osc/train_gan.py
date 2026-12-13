@@ -28,9 +28,9 @@ previous level, doubled -- and the saturated adversarial term then drives every 
 generator, the old ones included, which cannot remove what the new block has to learn: in
 four full runs the reconstruction path broke there. Three switches tame it: the previous head
 doubled smoothly (``gan.upsample_previous = bilinear``), the generator's blocks of the
-previous levels frozen for the first ``gan.freeze_old_steps`` steps of the fade-in, and its
-gradient clipped (``gan.grad_clip_g``); the hinge loss keeps the discriminator from driving
-its logits beyond the margin. All off by default.
+previous levels frozen for the first ``gan.freeze_old_steps`` steps of the level, and its
+gradient clipped (``gan.grad_clip_g``); the hinge loss keeps the discriminator's logits from
+going beyond the margin on the frames it is trained on. All off by default.
 
 The encoder runs under autocast (``amp``, ``amp_dtype``); G, D and every loss in fp32.
 
@@ -1127,17 +1127,29 @@ class GanTrainer:
         }
 
     def _freeze_generator_backbone(self, segment: G.Segment, t: int) -> None:
-        """At the start of a fade-in, keep the generator's blocks of the previous levels
-        frozen for ``gan.freeze_old_steps`` steps.
+        """At the start of a level, keep the generator's blocks of the previous levels frozen
+        for ``gan.freeze_old_steps`` steps counted from where the level began: its fade-in and,
+        when the count runs beyond the fade-in, into its stabilisation.
 
         The saturated adversarial term of a resolution change reaches every block of the
         generator; the old ones carry the reconstruction path and cannot remove what only the
         new block can learn (the detail the doubled image lacks), so left trainable they drift
         and take the reconstruction with them. Frozen, only the new block and its head learn
-        until the blend has grown. The optimizers keep their state; a frozen parameter has no
-        gradient and Adam leaves it alone.
+        until they are released. The release is the second half of the matter: released while
+        the discriminator is still saturated, the old blocks are wrecked within a few hundred
+        steps (the transition lab of 2026-12-13: frozen to alpha 0.25, then released with the
+        hinge loss, a smooth doubling and a clipped gradient -- the reconstruction error went
+        from 0.012 to 0.035 in the next 500 steps, where it had stayed at 0.006-0.008 for
+        3 000 steps frozen). The first level has nothing below it. The optimizers keep their
+        state; a frozen parameter has no gradient and Adam leaves it alone.
         """
-        frozen = segment.phase == "fade" and t < self.cfg.gan.freeze_old_steps
+        if segment.phase == "fade":
+            since = t
+        elif segment.level > 0:
+            since = self.cfg.gan.steps_fade + t
+        else:
+            return
+        frozen = since < self.cfg.gan.freeze_old_steps
         if frozen == self._backbone_frozen:
             return
         for parameter in self.generator.previous_level_parameters(segment.level):
@@ -1146,7 +1158,7 @@ class GanTrainer:
         if frozen:
             self.logger.info(
                 "generator blocks of the levels below %d frozen for the first %d steps of "
-                "the fade-in",
+                "the level",
                 segment.level,
                 self.cfg.gan.freeze_old_steps,
             )

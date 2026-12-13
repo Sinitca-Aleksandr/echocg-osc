@@ -196,7 +196,7 @@ class GanConfig(BaseModel):
     )
     freeze_old_steps: int = Field(
         0, ge=0
-    )  # steps at the start of a fade-in with G's blocks of the previous levels frozen
+    )  # steps from the start of a level with G's blocks of the previous levels frozen
     grad_clip_g: float | None = Field(None, gt=0.0)  # norm G's gradient is clipped at; None = off
     lr_generator: float = Field(2.0e-4, gt=0.0)  # generator: the rate a level settles to
     lr_discriminator: float = Field(2.0e-4, gt=0.0)

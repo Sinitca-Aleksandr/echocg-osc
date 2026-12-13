@@ -35,8 +35,9 @@ every level (0 = it starts at the peak) and settles to gan.lr_generator over its
 -GanLoss hinge (or bce) sets the adversarial loss (gan.gan_loss) of the Pilot and Full stages;
 -Upsample nearest|bilinear how a fade-in doubles the image of the previous level
 (gan.upsample_previous); -FreezeSteps N keeps the generator's blocks of the previous levels
-frozen for the first N steps of every fade-in (gan.freeze_old_steps); -ClipG clips the
-generator's gradient at that norm (gan.grad_clip_g). Unspoken, all four stay off.
+frozen for the first N steps of every level, its fade-in and beyond it (gan.freeze_old_steps);
+-ClipG clips the generator's gradient at that norm (gan.grad_clip_g). Unspoken, all four
+stay off.
 
 .EXAMPLE
 .\scripts\run_gan.ps1 -Stage Pool

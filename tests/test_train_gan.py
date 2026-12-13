@@ -299,6 +299,34 @@ def test_the_generator_backbone_freezes_at_the_start_of_a_fade_in(gan_factory, t
     assert "frozen for the first 1 steps" in _log(trainer)
 
 
+def test_the_frozen_backbone_can_stay_frozen_into_the_stabilisation(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-freeze-level", **{"gan.freeze_old_steps": 3})
+    seen = []  # per step: an old parameter trainable?
+    step = trainer.train_step
+
+    def traced(batch, level, alpha, fetch_s=0.0):
+        seen.append(next(iter(trainer.generator.previous_level_parameters(level))).requires_grad)
+        return step(batch, level, alpha, fetch_s)
+
+    trainer.train_step = traced
+    trainer.fit()  # with 3: a fade-in (2 steps) and the first step of its stabilisation
+    assert seen == [
+        True,
+        True,
+        True,  # level 0 has nothing below it
+        False,
+        False,
+        False,
+        True,
+        True,  # level 1: fade-in, one stabilisation step, then released
+        False,
+        False,
+        False,
+        True,
+        True,  # level 2: the same
+    ]
+
+
 def test_the_generator_gradient_is_clipped_when_asked(gan_factory, tmp_path):
     trainer = gan_factory(tmp_path, "gan-clip", **{"gan.grad_clip_g": 1.0e-3})
     trainer.setup()
