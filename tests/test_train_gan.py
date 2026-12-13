@@ -272,9 +272,15 @@ def test_a_run_with_a_clip_store_trains_on_the_same_clips(gan_factory, tmp_path)
 def test_generator_lr_schedule():
     from types import SimpleNamespace
 
-    def config(peak, decay):
+    def config(peak, decay, warmup=0):
         return SimpleNamespace(
-            gan=SimpleNamespace(lr_generator=2.0e-4, lr_generator_peak=peak, lr_decay=decay)
+            gan=SimpleNamespace(
+                lr_generator=2.0e-4,
+                lr_generator_peak=peak,
+                lr_decay=decay,
+                lr_warmup=warmup,
+                steps_fade=10,
+            )
         )
 
     segments = G.build_segments((14, 28, 56), steps_fade=10, steps_stab=21)
@@ -298,6 +304,52 @@ def test_generator_lr_schedule():
     assert G.generator_lr(stab, 5, config(1.0e-3, "linear")) == pytest.approx(8.0e-4)
 
 
+def test_generator_lr_warmup():
+    from types import SimpleNamespace
+
+    def config(warmup, decay="linear", peak=1.0e-3):
+        return SimpleNamespace(
+            gan=SimpleNamespace(
+                lr_generator=2.0e-4,
+                lr_generator_peak=peak,
+                lr_decay=decay,
+                lr_warmup=warmup,
+                steps_fade=10,
+            )
+        )
+
+    first, fade, stab, *_ = G.build_segments((14, 28, 56), steps_fade=10, steps_stab=21)
+    # a rise as long as the fade-in: every level starts where the previous one settled
+    warmed = config(10)
+    assert G.generator_lr(first, 0, warmed) == pytest.approx(2.0e-4)
+    assert G.generator_lr(first, 5, warmed) == pytest.approx(6.0e-4)
+    assert G.generator_lr(first, 9, warmed) == pytest.approx(9.2e-4)
+    assert G.generator_lr(first, 10, warmed) == pytest.approx(1.0e-3)
+    assert G.generator_lr(first, first.length - 1, warmed) == pytest.approx(2.0e-4)
+    assert G.generator_lr(fade, 0, warmed) == pytest.approx(2.0e-4)
+    assert G.generator_lr(fade, 5, warmed) == pytest.approx(6.0e-4)
+    assert G.generator_lr(stab, 0, warmed) == pytest.approx(1.0e-3)
+    assert G.generator_lr(stab, 10, warmed) == pytest.approx(6.0e-4)
+    assert G.generator_lr(stab, stab.length - 1, warmed) == pytest.approx(2.0e-4)
+    # a rise longer than the fade-in runs on into the stabilisation; its decay covers the rest
+    assert G.generator_lr(stab, 4, config(15)) == pytest.approx(2.0e-4 + 8.0e-4 * 14 / 15)
+    assert G.generator_lr(stab, 5, config(15)) == pytest.approx(1.0e-3)
+    assert G.generator_lr(stab, stab.length - 1, config(15)) == pytest.approx(2.0e-4)
+    # as long as the whole level: no step of decay, and no division by a zero span
+    assert G.generator_lr(stab, stab.length - 1, config(30)) == pytest.approx(1.0e-3)
+    assert G.generator_lr(stab, stab.length - 1, config(31)) == pytest.approx(
+        2.0e-4 + 8.0e-4 * 30 / 31
+    )
+    # the peak is held when nothing decays; a warm-up without a peak changes nothing
+    held = config(10, "none")
+    assert G.generator_lr(fade, 9, held) == pytest.approx(9.2e-4)
+    assert G.generator_lr(stab, 20, held) == pytest.approx(1.0e-3)
+    void = config(10, peak=None)
+    assert all(
+        G.generator_lr(s, t, void) == 2.0e-4 for s in (first, fade, stab) for t in range(s.length)
+    )
+
+
 def test_the_generator_lr_follows_the_schedule_in_a_run(gan_factory, tmp_path):
     trainer = gan_factory(
         tmp_path,
@@ -318,6 +370,30 @@ def test_the_generator_lr_follows_the_schedule_in_a_run(gan_factory, tmp_path):
     )
     assert all(r["lr_d"] == trainer.cfg.gan.lr_discriminator for r in records)
     assert all(r["lr_e"] == trainer.cfg.lr for r in records)
+
+
+def test_the_generator_lr_rises_at_every_level_in_a_run(gan_factory, tmp_path):
+    trainer = gan_factory(
+        tmp_path,
+        "gan-lr-warmup",
+        **{
+            "gan.steps_fade": 2,
+            "gan.steps_stab": 3,
+            "gan.val_every": 1,
+            "gan.lr_generator": 6.0e-4,
+            "gan.lr_generator_peak": 1.0e-3,
+            "gan.lr_decay": "linear",
+            "gan.lr_warmup": 2,
+        },
+    )
+    trainer.fit()
+    records = _lines(trainer.paths.metrics)
+    # the first level rises over its two warm-up steps and is at the peak at its last one; every
+    # other level rises over its fade-in and falls linearly over its stabilisation
+    assert [r["lr_g"] for r in records] == pytest.approx(
+        [6.0e-4, 8.0e-4, 1.0e-3] + [6.0e-4, 8.0e-4, 1.0e-3, 8.0e-4, 6.0e-4] * 2
+    )
+    assert all(r["lr_d"] == trainer.cfg.gan.lr_discriminator for r in records)
 
 
 def test_summarize_metrics_averages_per_segment(gan_factory, tmp_path):

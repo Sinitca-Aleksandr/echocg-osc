@@ -46,6 +46,7 @@ gan:
   lr_discriminator: 2.0e-4
   lr_generator_peak: null  # the rate every level starts with; null = one constant rate
   lr_decay: none  # none | cosine | linear: from the peak to lr_generator over a stabilisation
+  lr_warmup: 0  # steps at the start of every level over which G rises from lr_generator to the peak; 0 = starts there
   adam_betas: [0.5, 0.999]
   val_every: 500
   default_heart_rate: 65.0

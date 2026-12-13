@@ -532,22 +532,38 @@ def alpha_at(segment: Segment, t: int) -> float:
 def generator_lr(segment: Segment, t: int, cfg) -> float:
     """Learning rate of the generator at step ``t`` of *segment*: the schedule of one level.
 
-    Each level starts at ``gan.lr_generator_peak`` -- a fresh block has to learn fast while
-    the fade-in blends it in, and its reach to the output is scaled by alpha -- and settles to
-    ``gan.lr_generator``: held through the fade-in, then decayed (``gan.lr_decay``, cosine or
-    linear) over the stabilisation that follows. The first level has no fade-in and decays
-    over its whole segment. Without a peak, or with ``none``, the rate is one constant. The
-    discriminator and the encoder keep their rates.
+    A level settles to ``gan.lr_generator``: the peak ``gan.lr_generator_peak`` is held through
+    the fade-in -- a fresh block has to learn fast while it is blended in, and its reach to the
+    output is scaled by alpha -- and decayed (``gan.lr_decay``, cosine or linear) over the
+    stabilisation that follows. The first level has no fade-in and decays over its whole
+    segment.
+
+    With ``gan.lr_warmup`` the level does not start at the peak: over its first that many
+    steps the rate rises linearly from ``gan.lr_generator`` to the peak (a fresh block is not
+    driven at the full rate from its first step, and a level that ended at ``lr_generator``
+    meets the next one without a jump); the decay covers what is left of the stabilisation. A
+    rise longer than the fade-in runs on into the stabilisation; one as long as the level
+    leaves no decay. Without a peak, or with ``none``, the rate is constant once the rise is
+    over. The discriminator and the encoder keep their rates.
     """
     settled = float(cfg.gan.lr_generator)
     peak = settled if cfg.gan.lr_generator_peak is None else float(cfg.gan.lr_generator_peak)
+    t = min(max(int(t), 0), segment.length - 1)
+    # the step's position in its level: the stabilisation of a level above 0 follows a fade-in
+    before = int(cfg.gan.steps_fade) if segment.phase == "stab" and segment.level > 0 else 0
+    warmup = 0 if cfg.gan.lr_generator_peak is None else int(cfg.gan.lr_warmup)
+    if t + before < warmup:
+        return settled + (peak - settled) * (t + before) / warmup
+    head = min(max(warmup - before, 0), segment.length - 1)  # the rise's steps in this segment
     if segment.phase != "stab" or cfg.gan.lr_decay == "none":
         return peak
-    t = min(max(int(t), 0), segment.length - 1)
+    span = segment.length - 1 - head
+    if span < 1:
+        return peak
     shape = (
-        1.0 - t / (segment.length - 1)
+        1.0 - (t - head) / span
         if cfg.gan.lr_decay == "linear"
-        else 0.5 * (1.0 + math.cos(math.pi * t / (segment.length - 1)))
+        else 0.5 * (1.0 + math.cos(math.pi * (t - head) / span))
     )
     return settled + (peak - settled) * shape
 

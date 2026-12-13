@@ -197,6 +197,9 @@ class GanConfig(BaseModel):
     lr_decay: Literal["none", "cosine", "linear"] = (
         "none"  # from the peak to lr_generator over a stabilisation
     )
+    lr_warmup: int = Field(
+        0, ge=0
+    )  # steps at the start of a level over which G rises to the peak; 0 = starts there
     adam_betas: tuple[float, float] = (0.5, 0.999)  # Adam betas of G and D
     val_every: int = Field(500, ge=1)  # steps between two monitoring records
     default_heart_rate: float = Field(65.0, ge=20.0, le=250.0)  # bpm, when the header is unusable

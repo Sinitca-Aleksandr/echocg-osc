@@ -200,6 +200,7 @@ def test_shipped_gan_yaml_loads():
     assert cfg.gan.default_heart_rate == 65.0 and cfg.gan.default_fps == 30.0
     assert cfg.gan.timing_workers == 16 and cfg.gan.sampling == "buffer"
     assert cfg.gan.lr_generator_peak is None and cfg.gan.lr_decay == "none"  # one constant rate
+    assert cfg.gan.lr_warmup == 0
     assert cfg.sector.threshold == 0.02 and cfg.sector.closing_radius == 5
 
 

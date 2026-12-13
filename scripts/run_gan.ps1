@@ -28,9 +28,10 @@ dominant"; 0, the default, leaves them alone.
 gan-full-<tag>-mnv4-lam<lambda> (e.g. -Tag l1), so a variant never overwrites the runs of the task.
 -Lambdas lists the lambda_cyc values of the Pilot stage, comma-separated in the invariant form
 (default "0,0.1,1,10"); finished runs are skipped, interrupted ones are continued with -Resume.
--LrPeak, -LrDecay and -LrD set the learning-rate schedule of the Pilot and Full stages: the
-generator starts every level at -LrPeak (0 = one constant rate) and settles to gan.lr_generator
-over its stabilisation (-LrDecay none|cosine|linear); the discriminator runs at -LrD.
+-LrPeak, -LrWarmup, -LrDecay and -LrD set the learning-rate schedule of the Pilot and Full
+stages: the generator rises from gan.lr_generator to -LrPeak over the first -LrWarmup steps of
+every level (0 = it starts at the peak) and settles to gan.lr_generator over its stabilisation
+(-LrDecay none|cosine|linear); the discriminator runs at -LrD.
 
 .EXAMPLE
 .\scripts\run_gan.ps1 -Stage Pool
@@ -56,6 +57,7 @@ param(
     [int]$StepsFade = 4000,
     [int]$StepsStab = 7000,
     [double]$LrPeak = 0,
+    [int]$LrWarmup = 0,
     [ValidateSet('none', 'cosine', 'linear')] [string]$LrDecay = 'none',
     [double]$LrD = 2.0e-4,
     [switch]$Resume,
@@ -138,10 +140,12 @@ try {
     if ($StepsStab -ne 7000) { $schedule += "gan.steps_stab=$StepsStab" }
     # -Store: the Pilot and Full runs read their clips from data/clip-store (Stage Fill fills it)
     if ($Store) { $schedule += 'clip_store_dir=data/clip-store' }
-    # the learning-rate schedule of the generator: every level starts at -LrPeak and settles to
-    # gan.lr_generator over its stabilisation (-LrDecay); -LrD is the discriminator's rate
+    # the learning-rate schedule of the generator: every level rises from gan.lr_generator to
+    # -LrPeak over its first -LrWarmup steps and settles back over its stabilisation (-LrDecay);
+    # -LrD is the discriminator's rate
     $optimiser = @()
     if ($LrPeak -gt 0) { $optimiser += "gan.lr_generator_peak=$(Format-Number $LrPeak)" }
+    if ($LrWarmup -gt 0) { $optimiser += "gan.lr_warmup=$LrWarmup" }
     if ($LrDecay -ne 'none') { $optimiser += "gan.lr_decay=$LrDecay" }
     if ($LrD -ne 2.0e-4) { $optimiser += "gan.lr_discriminator=$(Format-Number $LrD)" }
 
