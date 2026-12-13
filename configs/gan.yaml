@@ -13,7 +13,7 @@ val_fraction: 0.2
 eval_windows_per_clip: 16
 max_train_clips: null
 max_val_clips: 256
-latent_dim: 128
+latent_dim: 256  # embedding of the encoder, input of the generator, space of the cycle loss
 lr: 1.0e-4
 weight_decay: 1.0e-4
 grad_clip: 1.0

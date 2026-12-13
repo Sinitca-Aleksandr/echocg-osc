@@ -179,7 +179,9 @@ def test_shipped_gan_yaml_loads():
     assert cfg.cache_num == 10240 and cfg.replace_rate == 0.025 and cfg.runtime_cache is False
     assert cfg.num_init_workers == 16 and cfg.num_replace_workers == 16 and cfg.num_workers == 0
     assert cfg.max_train_clips is None and cfg.max_val_clips == 256
-    assert cfg.eval_windows_per_clip == 16 and cfg.k == 3 and cfg.latent_dim == 128
+    # the embedding of the GAN runs is 256 (the author's decision of 2026-12-13); the VAE
+    # base configuration keeps 128
+    assert cfg.eval_windows_per_clip == 16 and cfg.k == 3 and cfg.latent_dim == 256
     assert cfg.lr == 1.0e-4 and cfg.weight_decay == 1.0e-4 and cfg.grad_clip == 1.0
     assert cfg.amp is True and cfg.amp_dtype == "bfloat16"
     assert cfg.gan.resolutions == (14, 28, 56, 112, 224) and cfg.gan.widths == (

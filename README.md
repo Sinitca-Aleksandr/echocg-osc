@@ -6,7 +6,8 @@ head, shared convolutional decoder) over the locally available MIMIC-IV-ECHO cli
 masked L1 + SSIM + KL. The trusted ECHOVIEW labels are not in that loss: they label the clips
 for the monitoring (prototype accuracy) and for the few-shot evaluation.
 The same frame encoder is also trained inside a progressive GAN with a cardiac-cycle
-constraint (`echocg train-gan`, configured by `configs/gan.yaml`).
+constraint (`echocg train-gan`, configured by `configs/gan.yaml`: embedding of 256 there, 128
+for the VAE).
 
 ## Installation
 
@@ -63,7 +64,12 @@ A GAN run (`echocg train-gan`, base file `configs/gan.yaml`) contains `config.ya
 (one per schedule segment), `samples/` (generated and reconstructed frames per segment) and
 `COMPLETE`; there is no `best.pt`. `--resume` continues an interrupted run from `last.pt`; it
 refuses to continue a run with another schedule, objective or data configuration (optimiser
-settings may change: a warm restart).
+settings may change: a warm restart). The sample sheets and `val_rec` / `val_l1` read the
+generator with BatchNorm running statistics estimated per path (prior samples with those of
+prior batches, reconstructions with those of reconstruction batches): in training the generator
+collects one set for both, and after a fade-in that set washes the reconstructions of unseen
+clips into grey sectors although the same weights reconstruct them. `val_rec_mixed` and
+`val_l1_mixed` keep the error with the statistics of training.
 Every training run checks its clips against the frozen pool `gan-pool.{train,val}.txt` written
 by `echocg gan-pool` and stops when a frozen list does not match. Two optional terms for a run
 that does not get off the ground are off by default: `gan.lambda_l1` (an auxiliary L1 between
