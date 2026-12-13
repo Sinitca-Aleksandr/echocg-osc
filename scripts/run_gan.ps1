@@ -32,6 +32,11 @@ gan-full-<tag>-mnv4-lam<lambda> (e.g. -Tag l1), so a variant never overwrites th
 stages: the generator rises from gan.lr_generator to -LrPeak over the first -LrWarmup steps of
 every level (0 = it starts at the peak) and settles to gan.lr_generator over its stabilisation
 (-LrDecay none|cosine|linear); the discriminator runs at -LrD.
+-GanLoss hinge (or bce) sets the adversarial loss (gan.gan_loss) of the Pilot and Full stages;
+-Upsample nearest|bilinear how a fade-in doubles the image of the previous level
+(gan.upsample_previous); -FreezeSteps N keeps the generator's blocks of the previous levels
+frozen for the first N steps of every fade-in (gan.freeze_old_steps); -ClipG clips the
+generator's gradient at that norm (gan.grad_clip_g). Unspoken, all four stay off.
 
 .EXAMPLE
 .\scripts\run_gan.ps1 -Stage Pool
@@ -60,6 +65,10 @@ param(
     [int]$LrWarmup = 0,
     [ValidateSet('none', 'cosine', 'linear')] [string]$LrDecay = 'none',
     [double]$LrD = 2.0e-4,
+    [ValidateSet('none', 'bce', 'hinge')] [string]$GanLoss = 'none',
+    [ValidateSet('none', 'nearest', 'bilinear')] [string]$Upsample = 'none',
+    [int]$FreezeSteps = 0,
+    [double]$ClipG = 0,
     [switch]$Resume,
     [switch]$Force,
     [switch]$RefreshIndex,
@@ -148,6 +157,13 @@ try {
     if ($LrWarmup -gt 0) { $optimiser += "gan.lr_warmup=$LrWarmup" }
     if ($LrDecay -ne 'none') { $optimiser += "gan.lr_decay=$LrDecay" }
     if ($LrD -ne 2.0e-4) { $optimiser += "gan.lr_discriminator=$(Format-Number $LrD)" }
+    # a resolution change: the hinge loss, a smooth doubling of the previous image, the old
+    # blocks of the generator frozen at the start of a fade-in, the generator's gradient clipped
+    $transition = @()
+    if ($GanLoss -ne 'none') { $transition += "gan.gan_loss=$GanLoss" }
+    if ($Upsample -ne 'none') { $transition += "gan.upsample_previous=$Upsample" }
+    if ($FreezeSteps -gt 0) { $transition += "gan.freeze_old_steps=$FreezeSteps" }
+    if ($ClipG -gt 0) { $transition += "gan.grad_clip_g=$(Format-Number $ClipG)" }
 
     # ---- Stage Fast: the two sampling profiles ---------------------------------------------
     if ($Stage -eq 'Fast') {
@@ -160,7 +176,7 @@ try {
     if ($Stage -eq 'Pilot') {
         # the schedule switches of the Full stage apply here too; unspoken, the pilot keeps its own
         $pilot = @('max_train_clips=2048', 'gan.steps_fade=300', 'gan.steps_stab=500', "gan.sampling=$Sampling") +
-            $schedule + $optimiser + $objective
+            $schedule + $optimiser + $transition + $objective
         $lambdaList = $Lambdas.Split(',') | ForEach-Object {
             [double]::Parse($_.Trim(), [Globalization.CultureInfo]::InvariantCulture)
         }
@@ -172,7 +188,7 @@ try {
 
     # ---- Stage Full: the four full runs ----------------------------------------------------
     if ($Stage -eq 'Full') {
-        $common = @("gan.sampling=$Sampling") + $schedule + $optimiser + $objective
+        $common = @("gan.sampling=$Sampling") + $schedule + $optimiser + $transition + $objective
         $value = Format-Number $LambdaCyc
         Invoke-Gan "$fullPrefix-mnv4-lam$value" (@('backbone=mobilenetv4_conv_s', "gan.lambda_cycle=$value") + $common)
         Invoke-Gan "$fullPrefix-mnv4-lam0" (@('backbone=mobilenetv4_conv_s', 'gan.lambda_cycle=0') + $common)

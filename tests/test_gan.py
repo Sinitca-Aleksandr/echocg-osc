@@ -209,6 +209,81 @@ def test_masked_mse_on_hand_examples():
     assert torch.isfinite(graded.grad).all() and float(graded.grad.abs().sum()) == 0.0
 
 
+def test_fade_in_doubles_the_previous_head_as_configured():
+    torch.manual_seed(0)
+    nearest = G.Generator(**SMALL, latent_dim=8).double().eval()
+    smooth = G.Generator(**SMALL, latent_dim=8, upsample_previous="bilinear").double().eval()
+    smooth.load_state_dict(nearest.state_dict())  # the same weights, read two ways
+    assert nearest.upsample_previous == "nearest" and smooth.upsample_previous == "bilinear"
+    z = torch.randn(4, 8, dtype=torch.float64)
+    for level in (1, 2):
+        old = nearest(z, level - 1)
+        blocks = F.interpolate(old, scale_factor=2, mode="nearest")
+        blur = F.interpolate(old, scale_factor=2, mode="bilinear", align_corners=False)
+        torch.testing.assert_close(nearest(z, level, alpha=0.0), blocks)
+        torch.testing.assert_close(smooth(z, level, alpha=0.0), blur)
+        assert not torch.allclose(blocks, blur)
+    with pytest.raises(ValueError, match="unknown upsampling"):
+        G.Generator(**SMALL, latent_dim=8, upsample_previous="bicubic")
+
+
+def test_previous_level_parameters_are_what_a_fade_in_blends_back():
+    generator = G.Generator(**SMALL, latent_dim=8)
+
+    def ids(parameters) -> set[int]:
+        return {id(p) for p in parameters}
+
+    stem = ids(generator.stem.parameters())
+    stem_and_first_head = stem | ids(generator.to_rgb[0].parameters())
+    assert ids(generator.previous_level_parameters(0)) == stem  # level 0 has no previous head
+    assert ids(generator.previous_level_parameters(1)) == stem_and_first_head
+    assert ids(generator.previous_level_parameters(2)) == (
+        stem_and_first_head
+        | ids(generator.blocks[0].parameters())
+        | ids(generator.to_rgb[1].parameters())
+    )
+    # never the block or the head of the level itself
+    assert ids(generator.previous_level_parameters(2)).isdisjoint(
+        ids(generator.blocks[1].parameters()) | ids(generator.to_rgb[2].parameters())
+    )
+    with pytest.raises(ValueError, match="level must be"):
+        generator.previous_level_parameters(3)
+
+
+def test_hinge_losses_match_their_formulas_and_stop_at_the_margin():
+    d_real = torch.tensor([2.0, -1.0])
+    d_fake_z = torch.tensor([0.5, 3.0])
+    d_fake_h = torch.tensor([-0.5, 1.5])
+    rec, cycle = torch.tensor(0.7), torch.tensor(1.3)
+    # L_D = relu(1 - D(x)) + relu(1 + D(G(z))): flat once every frame is one unit on its side
+    assert float(G.discriminator_loss(d_real, d_fake_z, "hinge")) == pytest.approx(3.75)
+    # the generator and the encoder pay -D(fake)
+    assert float(G.encoder_loss(rec, d_fake_h, cycle, 0.1, mode="hinge")) == pytest.approx(0.33)
+    assert float(G.generator_loss(d_fake_z, rec, d_fake_h, mode="hinge")) == pytest.approx(-1.55)
+    # the default is the BCE of the other tests
+    assert float(G.discriminator_loss(d_real, d_fake_z, "bce")) == pytest.approx(
+        float(G.discriminator_loss(d_real, d_fake_z))
+    )
+    far = torch.tensor([5.0, 6.0], requires_grad=True)
+    G.discriminator_loss(far, -far, "hinge").backward()
+    assert torch.equal(far.grad, torch.zeros_like(far))  # nothing left for D to gain
+    far.grad = None
+    G.generator_term(far, "hinge").backward()
+    assert far.grad.tolist() == [-0.5, -0.5]  # a unit per frame, however far D has gone
+    # the balance towards the embedding works under hinge as under BCE
+    h = torch.randn(2, CYCLE_FRAMES, 8, requires_grad=True)
+    _, cycle_term = G.cycle_loss(2.0 * h + 1.0, torch.zeros(2, CYCLE_INTERVALS))
+    loss, scale_adv, _ = G.balanced_encoder_loss(
+        (h**2).mean(), h.sum(dim=(1, 2)), cycle_term, 1.0, h, 0.5, mode="hinge"
+    )
+    loss.backward()
+    assert torch.isfinite(h.grad).all() and 0.0 <= float(scale_adv) <= 1.0
+    with pytest.raises(ValueError, match="unknown adversarial loss"):
+        G.generator_term(d_fake_z, "wgan")
+    with pytest.raises(ValueError, match="unknown adversarial loss"):
+        G.discriminator_loss(d_real, d_fake_z, "wgan")
+
+
 def test_adversarial_losses_match_their_formulas():
     d_real = torch.tensor([2.0, -1.0])
     d_fake_z = torch.tensor([0.5, 3.0])

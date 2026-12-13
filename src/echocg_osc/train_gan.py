@@ -13,14 +13,24 @@ of every clip of the batch, downsampled to the current resolution by area interp
 sector mask by nearest neighbour). ``z`` is one vector per frame from a generator of its own,
 one set per step.
 
-1. **D**: ``L_D = BCE(D(x), 1) + BCE(D(G(z)), 0)`` -- Adam, ``gan.lr_discriminator``.
+1. **D**: ``L_D = BCE(D(x), 1) + BCE(D(G(z)), 0)`` -- or the hinge loss with
+   ``gan.gan_loss = hinge`` -- Adam, ``gan.lr_discriminator``.
 2. ``gan.enc_gen_rounds`` times **E** (AdamW, ``lr``, ``weight_decay``, gradient clipped at
    ``grad_clip``): ``h = E(x)`` posterior means (of unit length with ``gan.l2_embed``, the
    default of ``configs/gan.yaml``: nothing else bounds the scale of an embedding) and
    ``L_E = rec + BCE(D(G(h)), 1) + lambda_cycle * cycle`` with the masked reconstruction of
    the cycle frames.
-3. each round **G** (Adam, ``gan.lr_generator``) with ``h`` detached: ``L_G =
-   BCE(D(G(z)), 1) + rec + BCE(D(G(h)), 1)``.
+3. each round **G** (Adam, ``gan.lr_generator``, gradient clipped at ``gan.grad_clip_g`` when
+   set) with ``h`` detached: ``L_G = BCE(D(G(z)), 1) + rec + BCE(D(G(h)), 1)``.
+
+A fade-in starts from an output the discriminator separates at once -- the image of the
+previous level, doubled -- and the saturated adversarial term then drives every block of the
+generator, the old ones included, which cannot remove what the new block has to learn: in
+four full runs the reconstruction path broke there. Three switches tame it: the previous head
+doubled smoothly (``gan.upsample_previous = bilinear``), the generator's blocks of the
+previous levels frozen for the first ``gan.freeze_old_steps`` steps of the fade-in, and its
+gradient clipped (``gan.grad_clip_g``); the hinge loss keeps the discriminator from driving
+its logits beyond the margin. All off by default.
 
 The encoder runs under autocast (``amp``, ``amp_dtype``); G, D and every loss in fp32.
 
@@ -612,6 +622,8 @@ class GanTrainer:
         self.trace_steps = False
         self._fewshot_sources: tuple[list[dict], list[dict]] = ([], [])
         self._encoder_params: list[nn.Parameter] = []
+        self._generator_params: list[nn.Parameter] = []
+        self._backbone_frozen = False  # G's blocks of the previous levels frozen (a fade-in)
         self._handlers: list[logging.Handler] = []
         self._setup_done = False
         self._sums: dict[str, torch.Tensor] = {}
@@ -734,13 +746,19 @@ class GanTrainer:
             embed_l2=cfg.gan.l2_embed,
         ).to(self.device)
         self.generator = G.init_gan(
-            G.Generator(cfg.gan.resolutions, cfg.gan.widths, cfg.latent_dim)
+            G.Generator(
+                cfg.gan.resolutions,
+                cfg.gan.widths,
+                cfg.latent_dim,
+                upsample_previous=cfg.gan.upsample_previous,
+            )
         ).to(self.device)
         self.discriminator = G.init_gan(G.Discriminator(cfg.gan.resolutions, cfg.gan.widths)).to(
             self.device
         )
         self.mean, self.std = (t.to(self.device) for t in backbone_stats(self.encoder.backbone))
         self._encoder_params = [p for p in self.encoder.parameters() if p.requires_grad]
+        self._generator_params = [p for p in self.generator.parameters() if p.requires_grad]
         self.opt_e = torch.optim.AdamW(
             self.encoder.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay
         )
@@ -989,13 +1007,14 @@ class GanTrainer:
         generator.train()
         discriminator.train()
         n_frames = prepared.target.shape[0]
+        mode = cfg.gan.gan_loss
         z = torch.randn(n_frames, cfg.latent_dim, generator=self.z_generator, device=self.device)
         # 1. the discriminator on real frames and on generated ones
         with torch.no_grad():
             fake_z = generator(z, level, alpha)
         d_real = discriminator(prepared.target, level, alpha)
         d_fake_z = discriminator(fake_z, level, alpha)
-        l_d = G.discriminator_loss(d_real, d_fake_z)
+        l_d = G.discriminator_loss(d_real, d_fake_z, mode)
         self.opt_d.zero_grad(set_to_none=True)
         l_d.backward()
         grad_d = _grad_norm(discriminator)
@@ -1026,6 +1045,7 @@ class GanTrainer:
                     l1,
                     cfg.gan.lambda_l1,
                     cfg.gan.clip_non_mse,
+                    mode,
                 )
                 scale_adv_e = scale_cycle = one
             else:
@@ -1038,8 +1058,9 @@ class GanTrainer:
                     cfg.gan.balance_grads,
                     l1,
                     cfg.gan.lambda_l1,
+                    mode,
                 )
-            adv_e = G.adversarial_term(d_fake_h.detach(), True)
+            adv_e = G.generator_term(d_fake_h.detach(), mode)
             self.opt_e.zero_grad(set_to_none=True)
             l_e.backward()
             grad_e = nn.utils.clip_grad_norm_(self._encoder_params, cfg.grad_clip)
@@ -1058,13 +1079,16 @@ class GanTrainer:
                 l1_g,
                 cfg.gan.lambda_l1,
                 cfg.gan.clip_non_mse,
+                mode,
             )
-            adv_g = G.adversarial_term(d_fake_z.detach(), True) + G.adversarial_term(
-                d_fake_const.detach(), True
+            adv_g = G.generator_term(d_fake_z.detach(), mode) + G.generator_term(
+                d_fake_const.detach(), mode
             )
             self.opt_g.zero_grad(set_to_none=True)
             l_g.backward()
-            grad_g = _grad_norm(generator)
+            grad_g = _grad_norm(generator)  # before the clip
+            if cfg.gan.grad_clip_g is not None:
+                nn.utils.clip_grad_norm_(self._generator_params, cfg.gan.grad_clip_g)
             self.opt_g.step()
             mask_empty = empty.float() if mask_empty is None else mask_empty + empty.float()
             for key, value in (
@@ -1101,6 +1125,31 @@ class GanTrainer:
             "data_s": torch.tensor(data_s, device=self.device),
             **{key: value / rounds for key, value in totals.items()},
         }
+
+    def _freeze_generator_backbone(self, segment: G.Segment, t: int) -> None:
+        """At the start of a fade-in, keep the generator's blocks of the previous levels
+        frozen for ``gan.freeze_old_steps`` steps.
+
+        The saturated adversarial term of a resolution change reaches every block of the
+        generator; the old ones carry the reconstruction path and cannot remove what only the
+        new block can learn (the detail the doubled image lacks), so left trainable they drift
+        and take the reconstruction with them. Frozen, only the new block and its head learn
+        until the blend has grown. The optimizers keep their state; a frozen parameter has no
+        gradient and Adam leaves it alone.
+        """
+        frozen = segment.phase == "fade" and t < self.cfg.gan.freeze_old_steps
+        if frozen == self._backbone_frozen:
+            return
+        for parameter in self.generator.previous_level_parameters(segment.level):
+            parameter.requires_grad_(not frozen)
+        self._backbone_frozen = frozen
+        if frozen:
+            self.logger.info(
+                "generator blocks of the levels below %d frozen for the first %d steps of "
+                "the fade-in",
+                segment.level,
+                self.cfg.gan.freeze_old_steps,
+            )
 
     def _watch_discriminator(self, out: dict[str, torch.Tensor]) -> None:
         """Note whether this step found D saturated (both accuracies high) or broken (both low).
@@ -1617,6 +1666,7 @@ class GanTrainer:
             for segment in segments[start:]:
                 self.generator.set_level(segment.level)
                 self.discriminator.set_level(segment.level)
+                self._backbone_frozen = None  # set_level made every block trainable again
                 first_t = max(0, self.step - segment.start)
                 if first_t == 0:
                     self.logger.info(
@@ -1634,6 +1684,7 @@ class GanTrainer:
                     batch = next(batches)
                     fetch_s = time.perf_counter() - t_fetch
                     self.opt_g.param_groups[0]["lr"] = G.generator_lr(segment, t, cfg)
+                    self._freeze_generator_backbone(segment, t)
                     out = self.train_step(batch, segment.level, G.alpha_at(segment, t), fetch_s)
                     self.step += 1
                     self._accumulate(out)

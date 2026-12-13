@@ -190,6 +190,14 @@ class GanConfig(BaseModel):
         None, gt=0.0
     )  # their gradient towards the embedding at most kappa x the reconstruction's; None = off
     enc_gen_rounds: int = Field(2, ge=1)  # encoder + generator rounds per discriminator step
+    gan_loss: Literal["bce", "hinge"] = "bce"  # the adversarial loss: BCE with logits or hinge
+    upsample_previous: Literal["nearest", "bilinear"] = (
+        "nearest"  # fade-in: how the previous head's image is doubled
+    )
+    freeze_old_steps: int = Field(
+        0, ge=0
+    )  # steps at the start of a fade-in with G's blocks of the previous levels frozen
+    grad_clip_g: float | None = Field(None, gt=0.0)  # norm G's gradient is clipped at; None = off
     lr_generator: float = Field(2.0e-4, gt=0.0)  # generator: the rate a level settles to
     lr_discriminator: float = Field(2.0e-4, gt=0.0)
     lr_generator_peak: float | None = Field(

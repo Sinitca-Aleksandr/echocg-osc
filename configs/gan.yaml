@@ -43,6 +43,10 @@ gan:
   clip_non_mse: null  # cap on the adversarial and cycle terms (reconstruction first); null = off
   balance_grads: null  # their gradient towards the embedding at most kappa x the reconstruction's; null = off
   enc_gen_rounds: 2
+  gan_loss: bce  # bce | hinge: the adversarial loss, BCE with logits or the hinge loss
+  upsample_previous: nearest  # nearest | bilinear: how a fade-in doubles the previous head's image
+  freeze_old_steps: 0  # steps at the start of a fade-in with G's blocks of the previous levels frozen
+  grad_clip_g: null  # norm G's gradient is clipped at; null = off
   lr_generator: 2.0e-4  # the rate a level settles to
   lr_discriminator: 2.0e-4
   lr_generator_peak: null  # the rate every level starts with; null = one constant rate

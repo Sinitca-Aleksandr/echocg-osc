@@ -7,9 +7,9 @@ the coarsest (level 0) to the frame size; ``widths[i]`` is the channel count at 
 - **Generator** ``G(z, level, alpha) -> [N, 1, r, r] in [0, 1]``: stem ``Linear(D ->
   r0*r0*w0) -> BN -> ReLU``; one block per level (``Upsample x2, Conv3x3, BN, ReLU,
   Conv3x3, BN, ReLU``); one ``to_rgb`` head per level (``Conv3x3 -> 1`` + sigmoid). In a
-  fade-in (``alpha < 1``) the output is ``(1 - alpha) * nearest-upsampled previous head +
-  alpha * new head`` -- both branches are computed from the first step, so the BatchNorm of
-  the new block warms up.
+  fade-in (``alpha < 1``) the output is ``(1 - alpha) * upsampled previous head +
+  alpha * new head`` (nearest by default, bilinear with ``upsample_previous``) -- both
+  branches are computed from the first step, so the BatchNorm of the new block warms up.
 - **Discriminator** ``D(x, level, alpha) -> logits [N]``: one ``from_rgb`` stem per level
   (``Conv3x3``); blocks ``Conv3x3 stride 2 -> BN -> LeakyReLU(0.2)`` down to ``r0``; a linear
   head. The fade-in skips the new block through ``avg_pool2d(x, 2)`` into the previous stem.
@@ -18,7 +18,8 @@ the coarsest (level 0) to the frame size; ``widths[i]`` is the channel count at 
 
 One optimizer step counts one discriminator step (real frames against ``G(z)``) and
 ``enc_gen_rounds`` encoder / generator rounds; ``z`` comes one per frame from a generator of
-its own.
+its own. The adversarial loss is BCE with logits or the hinge loss (:func:`generator_term`,
+:func:`discriminator_loss`).
 
 The cardiac-cycle loss (:func:`cycle_loss`) is written against nine embeddings ``h_j``: the
 centre ``c`` is the mean of the first eight, ``u_j = h_j - c``, and ``V`` is the orthonormal
@@ -57,6 +58,9 @@ RADIUS_EPS = 1e-8
 
 INIT_STD = 0.02
 LEAKY_SLOPE = 0.2
+
+#: The adversarial loss: ``bce`` with logits, or the ``hinge`` loss.
+LossMode = Literal["bce", "hinge"]
 
 _use_eigh = False  # set once torch.linalg.svd refused a batch: the eigen path stays on
 
@@ -102,11 +106,18 @@ def _set_trainable(module: nn.Module, trainable: bool) -> None:
 class Generator(nn.Module):
     """``z [N, D] -> frame [N, 1, r, r] in [0, 1]`` at ``resolutions[level]``."""
 
-    def __init__(self, resolutions, widths, latent_dim: int) -> None:
+    def __init__(
+        self, resolutions, widths, latent_dim: int, upsample_previous: str = "nearest"
+    ) -> None:
         super().__init__()
         _check_levels(resolutions, widths)
+        if upsample_previous not in ("nearest", "bilinear"):
+            raise ValueError(
+                f"unknown upsampling {upsample_previous!r}; known: ['nearest', 'bilinear']"
+            )
         self.resolutions = tuple(int(r) for r in resolutions)
         self.widths = tuple(int(w) for w in widths)
+        self.upsample_previous = upsample_previous
         r0, w0 = self.resolutions[0], self.widths[0]
         self.stem = nn.Sequential(
             nn.Linear(int(latent_dim), r0 * r0 * w0),
@@ -133,6 +144,14 @@ class Generator(nn.Module):
         for index, head in enumerate(self.to_rgb):
             _set_trainable(head, index <= level)
 
+    def previous_level_parameters(self, level: int) -> list[nn.Parameter]:
+        """The parameters of the levels below *level*: the stem, the blocks up to ``level - 2``
+        and the heads up to ``level - 1`` -- what a fade-in blends back in at ``level`` and
+        what the reconstruction keeps running through while the new block is still young."""
+        level = _level_in_range(self, level)
+        modules = [self.stem, *self.blocks[: max(level - 1, 0)], *self.to_rgb[:level]]
+        return [parameter for module in modules for parameter in module.parameters()]
+
     def forward(self, h: torch.Tensor, level: int, alpha: float = 1.0) -> torch.Tensor:
         level = _level_in_range(self, level)
         feature = self.stem(h)  # level 0
@@ -142,10 +161,12 @@ class Generator(nn.Module):
         if level > 0:
             grown = self.blocks[level - 1](feature)
             if alpha < 1.0:
+                # nearest doubles every pixel into a 2x2 block; bilinear gives a smooth blur
                 previous = F.interpolate(
                     torch.sigmoid(self.to_rgb[level - 1](feature)),
                     scale_factor=2,
-                    mode="nearest",
+                    mode=self.upsample_previous,
+                    **({"align_corners": False} if self.upsample_previous == "bilinear" else {}),
                 )
             feature = grown
         new = torch.sigmoid(self.to_rgb[level](feature))
@@ -242,15 +263,42 @@ def masked_mse(
     return loss, empty.detach()
 
 
+def _check_loss_mode(mode: str) -> str:
+    if mode not in ("bce", "hinge"):
+        raise ValueError(f"unknown adversarial loss {mode!r}; known: ['bce', 'hinge']")
+    return mode
+
+
 def adversarial_term(logits: torch.Tensor, real: bool) -> torch.Tensor:
     """Mean over frames of the BCE-with-logits against all-ones (``real``) or all-zeros."""
     target = torch.ones_like(logits) if real else torch.zeros_like(logits)
     return F.binary_cross_entropy_with_logits(logits.float(), target)
 
 
-def discriminator_loss(d_real: torch.Tensor, d_fake_z: torch.Tensor) -> torch.Tensor:
-    """``L_D = BCE(D(x), 1) + BCE(D(G(z)), 0)``."""
-    return adversarial_term(d_real, True) + adversarial_term(d_fake_z, False)
+def generator_term(logits: torch.Tensor, mode: LossMode = "bce") -> torch.Tensor:
+    """What a side pays to have its frames taken for real: the generator for ``D(G(z))``, the
+    encoder for ``D(G(h))``.
+
+    Under ``bce`` the non-saturating ``BCE(D(fake), 1)``. Under ``hinge`` ``-mean(D(fake))``.
+    Both hand the logit a gradient of at most one per frame, so the difference is in what the
+    discriminator behind it has become: with the hinge of :func:`discriminator_loss` it has
+    nothing to gain beyond one unit of margin, while under BCE it can drive its logits (and
+    with them the gradient it hands back through its weights) as far as it likes -- at a
+    resolution change, within a few hundred steps.
+    """
+    if _check_loss_mode(mode) == "bce":
+        return adversarial_term(logits, True)
+    return -logits.float().mean()
+
+
+def discriminator_loss(
+    d_real: torch.Tensor, d_fake_z: torch.Tensor, mode: LossMode = "bce"
+) -> torch.Tensor:
+    """``L_D = BCE(D(x), 1) + BCE(D(G(z)), 0)`` or, under ``hinge``,
+    ``relu(1 - D(x)) + relu(1 + D(G(z)))``: flat once every frame is one unit on its side."""
+    if _check_loss_mode(mode) == "bce":
+        return adversarial_term(d_real, True) + adversarial_term(d_fake_z, False)
+    return F.relu(1.0 - d_real.float()).mean() + F.relu(1.0 + d_fake_z.float()).mean()
 
 
 def l1_loss(recon: torch.Tensor, target: torch.Tensor) -> torch.Tensor:
@@ -286,6 +334,7 @@ def encoder_loss(
     l1: torch.Tensor | None = None,
     lambda_l1: float = 0.0,
     clip: float | None = None,
+    mode: LossMode = "bce",
 ) -> torch.Tensor:
     """``L_E = rec + BCE(D(G(h)), 1) + lambda_cycle * cycle`` (+ ``lambda_l1 * l1`` if weighted).
 
@@ -294,7 +343,7 @@ def encoder_loss(
     """
     total = (
         rec
-        + clip_term(adversarial_term(d_fake_h, True), clip)
+        + clip_term(generator_term(d_fake_h, mode), clip)
         + clip_term(float(lambda_cycle) * cycle, clip)
     )
     if l1 is not None and float(lambda_l1) > 0.0:
@@ -309,15 +358,16 @@ def generator_loss(
     l1: torch.Tensor | None = None,
     lambda_l1: float = 0.0,
     clip: float | None = None,
+    mode: LossMode = "bce",
 ) -> torch.Tensor:
     """``L_G = BCE(D(G(z)), 1) + rec + BCE(D(G(h)), 1) (+ ``lambda_l1 * l1`` when weighted).
 
     With *clip* the two adversarial terms go through :func:`clip_term`.
     """
     total = (
-        clip_term(adversarial_term(d_fake_z, True), clip)
+        clip_term(generator_term(d_fake_z, mode), clip)
         + rec
-        + clip_term(adversarial_term(d_fake_h, True), clip)
+        + clip_term(generator_term(d_fake_h, mode), clip)
     )
     if l1 is not None and float(lambda_l1) > 0.0:
         total = total + float(lambda_l1) * l1
@@ -349,6 +399,7 @@ def balanced_encoder_loss(
     kappa: float,
     l1: torch.Tensor | None = None,
     lambda_l1: float = 0.0,
+    mode: LossMode = "bce",
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``L_E`` with the non-reconstruction terms bounded at the embedding.
 
@@ -364,7 +415,7 @@ def balanced_encoder_loss(
         reconstruction = reconstruction + float(lambda_l1) * l1
     grad_reference = torch.autograd.grad(reconstruction, h, retain_graph=True)[0]
     scaled, scales = [], []
-    for term in (adversarial_term(d_fake_h, True), float(lambda_cycle) * cycle):
+    for term in (generator_term(d_fake_h, mode), float(lambda_cycle) * cycle):
         grad_term = torch.autograd.grad(term, h, retain_graph=True)[0]
         scale = balance_scale(grad_term, grad_reference, kappa)
         scaled.append(term * scale)
@@ -643,6 +694,7 @@ __all__ = [
     "downsample_mask",
     "encoder_loss",
     "generator_loss",
+    "generator_term",
     "init_gan",
     "l1_loss",
     "masked_mse",

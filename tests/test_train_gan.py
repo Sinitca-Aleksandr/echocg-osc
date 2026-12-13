@@ -251,6 +251,75 @@ def test_a_run_with_l2_embeddings_feeds_unit_vectors(gan_factory, tmp_path):
     assert load_run_config(trainer.paths.root, "final.pt").gan.l2_embed is True
 
 
+def test_the_hinge_loss_runs_and_keeps_the_readings_finite(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-hinge", **{"gan.gan_loss": "hinge"})
+    trainer.fit()
+    records = _lines(trainer.paths.metrics)
+    assert all(
+        np.isfinite(r[key]) for r in records for key in ("train_l_d", "train_l_g", "train_l_e")
+    )
+    assert all(r["train_l_d"] >= 0.0 for r in records)
+    assert all(0.0 <= r["train_d_acc_real"] <= 1.0 for r in records)  # read off the logit's sign
+    assert all(0.0 <= r["train_d_acc_fake"] <= 1.0 for r in records)
+    assert load_run_config(trainer.paths.root, "final.pt").gan.gan_loss == "hinge"
+
+
+def test_the_generator_backbone_freezes_at_the_start_of_a_fade_in(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-freeze", **{"gan.freeze_old_steps": 1})
+    seen = {}  # step -> (an old parameter trainable?, its value before the step)
+    step = trainer.train_step
+
+    def traced(batch, level, alpha, fetch_s=0.0):
+        parameter = next(iter(trainer.generator.previous_level_parameters(level)))
+        seen[trainer.step] = (parameter.requires_grad, parameter.detach().clone())
+        return step(batch, level, alpha, fetch_s)
+
+    trainer.train_step = traced
+    trainer.fit()  # stab 3 steps at level 0, fade 2 at level 1, stab 3, fade 2 at level 2, stab 3
+    assert [seen[s][0] for s in range(13)] == [
+        True,
+        True,
+        True,
+        False,
+        True,
+        True,
+        True,
+        True,
+        False,
+        True,
+        True,
+        True,
+        True,
+    ]
+    assert torch.equal(seen[3][1], seen[4][1])  # untouched while frozen (the fade-in's first step)
+    assert not torch.equal(seen[4][1], seen[5][1])  # trained again on the next step
+    assert torch.equal(seen[8][1], seen[9][1])  # the same at the second fade-in
+    assert not torch.equal(seen[9][1], seen[10][1])
+    assert all(p.requires_grad for p in trainer.generator.stem.parameters())  # and in the end
+    assert "frozen for the first 1 steps" in _log(trainer)
+
+
+def test_the_generator_gradient_is_clipped_when_asked(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-clip", **{"gan.grad_clip_g": 1.0e-3})
+    trainer.setup()
+    norms, real_step = [], trainer.opt_g.step
+
+    def step(*args, **kwargs):
+        norms.append(float(torch.nn.utils.clip_grad_norm_(trainer._generator_params, float("inf"))))
+        return real_step(*args, **kwargs)
+
+    trainer.opt_g.step = step
+    batch = next(iter(trainer.train_loader))
+    try:
+        for level in (0, 1):
+            trainer.generator.set_level(level)
+            trainer.train_step(batch, level, 0.5)
+    finally:
+        trainer.close()
+    assert len(norms) == 2 * trainer.cfg.gan.enc_gen_rounds
+    assert max(norms) <= 1.0e-3 * (1.0 + 1e-4)  # what reaches Adam is the clipped gradient
+
+
 def test_env_and_log_report_the_data(gan_factory, tmp_path):
     trainer = gan_factory(tmp_path, "gan-env")
     trainer.fit()

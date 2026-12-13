@@ -84,7 +84,14 @@ rates of every record are in `metrics.jsonl` (`lr_g`, `lr_d`, `lr_e`), and `run_
 by `export.load_encoder` from the run's config): nothing in the GAN objective bounds the
 scale of an embedding, and in eval mode the BatchNorm running statistics of the backbone can
 blow a few dark clips up a thousand times, which every consumer of the embedding then reads
-instead of its content.
+instead of its content. A resolution change starts from an output the discriminator separates
+at once, and the saturated adversarial term broke the reconstruction path at 56 px in four
+full runs; four switches against it, all off by default: `gan.gan_loss` (`bce` or `hinge`,
+which leaves the discriminator nothing to gain beyond one unit of margin),
+`gan.upsample_previous` (`nearest` or `bilinear`: how a fade-in doubles the image of the
+previous level), `gan.freeze_old_steps` (the generator's blocks of the previous levels stay
+frozen for the first that many steps of a fade-in) and `gan.grad_clip_g` (the norm the
+generator's gradient is clipped at).
 
 ## Datasets (MONAI)
 

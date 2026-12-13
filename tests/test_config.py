@@ -201,6 +201,9 @@ def test_shipped_gan_yaml_loads():
     assert cfg.gan.timing_workers == 16 and cfg.gan.sampling == "buffer"
     assert cfg.gan.lr_generator_peak is None and cfg.gan.lr_decay == "none"  # one constant rate
     assert cfg.gan.lr_warmup == 0 and cfg.gan.l2_embed is True  # the GAN embedding is unit length
+    # the switches of a resolution change are off: BCE, nearest, nothing frozen or clipped
+    assert cfg.gan.gan_loss == "bce" and cfg.gan.upsample_previous == "nearest"
+    assert cfg.gan.freeze_old_steps == 0 and cfg.gan.grad_clip_g is None
     assert cfg.sector.threshold == 0.02 and cfg.sector.closing_radius == 5
 
 
