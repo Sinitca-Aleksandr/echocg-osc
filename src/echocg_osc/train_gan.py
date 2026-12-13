@@ -15,8 +15,10 @@ one set per step.
 
 1. **D**: ``L_D = BCE(D(x), 1) + BCE(D(G(z)), 0)`` -- Adam, ``gan.lr_discriminator``.
 2. ``gan.enc_gen_rounds`` times **E** (AdamW, ``lr``, ``weight_decay``, gradient clipped at
-   ``grad_clip``): ``h = E(x)`` posterior means and ``L_E = rec + BCE(D(G(h)), 1) +
-   lambda_cycle * cycle`` with the masked reconstruction of the cycle frames.
+   ``grad_clip``): ``h = E(x)`` posterior means (of unit length with ``gan.l2_embed``, the
+   default of ``configs/gan.yaml``: nothing else bounds the scale of an embedding) and
+   ``L_E = rec + BCE(D(G(h)), 1) + lambda_cycle * cycle`` with the masked reconstruction of
+   the cycle frames.
 3. each round **G** (Adam, ``gan.lr_generator``) with ``h`` detached: ``L_G =
    BCE(D(G(z)), 1) + rec + BCE(D(G(h)), 1)``.
 
@@ -726,7 +728,10 @@ class GanTrainer:
 
         # the models, in a fixed creation order (the initialisation draws from one seeded RNG)
         self.encoder = Encoder(
-            create_backbone(cfg.backbone, cfg.pretrained), cfg.latent_dim, cfg.size
+            create_backbone(cfg.backbone, cfg.pretrained),
+            cfg.latent_dim,
+            cfg.size,
+            embed_l2=cfg.gan.l2_embed,
         ).to(self.device)
         self.generator = G.init_gan(
             G.Generator(cfg.gan.resolutions, cfg.gan.widths, cfg.latent_dim)

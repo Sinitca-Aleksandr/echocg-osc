@@ -66,7 +66,10 @@ def load_encoder(
     payload = load_checkpoint(run_dir / "checkpoints" / checkpoint)
     backbone = create_backbone(payload["backbone"], pretrained=False)
     size = int(payload["config"]["spatial_size"][0])
-    encoder = Encoder(backbone, int(payload["latent_dim"]), size)
+    # a GAN run may keep its embedding on the unit sphere (gan.l2_embed): the export reads
+    # the encoder as the run did
+    l2_embed = bool((payload.get("config", {}).get("gan") or {}).get("l2_embed", False))
+    encoder = Encoder(backbone, int(payload["latent_dim"]), size, embed_l2=l2_embed)
     encoder.load_state_dict(payload["encoder"])
     encoder.to(device).eval()
     return encoder, payload

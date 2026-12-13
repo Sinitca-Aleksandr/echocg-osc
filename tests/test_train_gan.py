@@ -219,6 +219,36 @@ def test_checkpoints_load_as_encoder_and_config(gan_factory, tmp_path):
     segment = T.load_checkpoint(trainer.paths.checkpoints / "seg02-16-fade.pt")
     assert segment["step"] == 5 and segment["segment"] == 2 and segment["phase"] == "fade"
     assert segment["resolution"] == 16 and segment["level"] == 1 and "training" not in segment
+    assert encoder.embed_l2 is False  # the runs without gan.l2_embed are read as they were
+
+
+def test_a_run_with_l2_embeddings_feeds_unit_vectors(gan_factory, tmp_path):
+    trainer = gan_factory(tmp_path, "gan-l2", **{"gan.l2_embed": True, "gan.val_fewshot": True})
+    trainer.setup()
+    assert trainer.encoder.embed_l2 is True
+    norms = []
+    handle = trainer.generator.register_forward_pre_hook(
+        lambda module, args: norms.append(args[0].detach().float().norm(dim=-1).mean().item())
+    )
+    trainer.train_step(next(iter(trainer.train_loader)), level=0, alpha=1.0)
+    handle.remove()
+    rounds = trainer.cfg.gan.enc_gen_rounds
+    # per step the generator reads one batch of z (prior samples) and two of embeddings per
+    # encoder / generator round: the embeddings are of unit length, z keeps its own scale
+    assert sum(abs(norm - 1.0) < 1e-4 for norm in norms) == 2 * rounds
+    assert sum(abs(norm - 1.0) >= 1e-4 for norm in norms) == rounds + 1
+    # the monitoring clips and the few-shot windows embed on the unit sphere as well
+    with torch.no_grad():
+        for h, *_ in trainer._validation_batches(0):
+            assert h.norm(dim=-1).tolist() == pytest.approx([1.0] * h.shape[0])
+        if trainer.fewshot_support is None:
+            trainer._build_fewshot_caches()
+        windows = trainer._embed_windows(trainer.fewshot_support)
+    assert (np.linalg.norm(windows, axis=1) <= 1.0 + 1e-5).all()  # the mean of unit vectors
+    trainer.fit()
+    encoder, _ = load_encoder(trainer.paths.root, "final.pt")
+    assert encoder.embed_l2 is True
+    assert load_run_config(trainer.paths.root, "final.pt").gan.l2_embed is True
 
 
 def test_env_and_log_report_the_data(gan_factory, tmp_path):

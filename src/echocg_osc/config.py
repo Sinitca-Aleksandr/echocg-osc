@@ -179,6 +179,7 @@ class GanConfig(BaseModel):
     steps_fade: int = Field(4000, ge=1)  # optimizer steps of a fade-in segment
     steps_stab: int = Field(7000, ge=1)  # optimizer steps of a stabilisation segment
     lambda_cycle: float = Field(1.0, ge=0.0)  # weight of the cycle loss in the encoder loss
+    l2_embed: bool = Field(False)  # the frame embedding on the unit sphere (Encoder(embed_l2=True))
     lambda_l1: float = Field(
         0.0, ge=0.0
     )  # auxiliary L1 (encoder input against generator output); 0 = off

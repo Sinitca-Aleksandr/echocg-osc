@@ -38,6 +38,7 @@ gan:
   steps_fade: 4000
   steps_stab: 7000
   lambda_cycle: 1.0
+  l2_embed: true  # the frame embedding on the unit sphere: nothing else bounds its scale (the author's decision of 2026-12-13)
   lambda_l1: 0.0  # auxiliary L1 between the encoder input and the generator output; 0 = off
   clip_non_mse: null  # cap on the adversarial and cycle terms (reconstruction first); null = off
   balance_grads: null  # their gradient towards the embedding at most kappa x the reconstruction's; null = off

@@ -16,6 +16,7 @@ from typing import Any
 
 import timm
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 IMAGENET_MEAN: tuple[float, float, float] = (0.485, 0.456, 0.406)
@@ -128,12 +129,30 @@ class LatentHead(nn.Module):
 
 
 class Encoder(nn.Module):
-    """Backbone plus latent head; ``embed`` returns the posterior mean."""
+    """Backbone plus latent head; ``embed`` returns the posterior mean.
 
-    def __init__(self, backbone: nn.Module, latent_dim: int, spatial_size: int = 224) -> None:
+    With ``embed_l2`` the posterior mean is returned on the unit sphere -- ``mu / |mu|`` per
+    frame, in ``forward`` and in ``embed`` alike -- and ``logvar`` is left alone. Nothing in
+    the GAN objective bounds the scale of an embedding (no KL, and the generator's BatchNorm
+    makes the reconstruction insensitive to it), and in eval mode the BatchNorm running
+    statistics of the backbone can blow a few frames up a thousand times (dead channels of its
+    deepest layers, switched on by dark frames): every consumer of the embedding then reads
+    scale, not content -- the generator's statistics, the nearest-centre evaluation, the
+    prototype accuracy. An embedding of unit length takes the scale out of all of them. The
+    VAE of regime (a) does not use it: its KL term fixes the scale.
+    """
+
+    def __init__(
+        self,
+        backbone: nn.Module,
+        latent_dim: int,
+        spatial_size: int = 224,
+        embed_l2: bool = False,
+    ) -> None:
         super().__init__()
         self.backbone = backbone
         self.latent_dim = int(latent_dim)
+        self.embed_l2 = bool(embed_l2)
         self.head = LatentHead(backbone_features(backbone, spatial_size), latent_dim)
 
     @property
@@ -141,7 +160,8 @@ class Encoder(nn.Module):
         return self.head.mu.in_features
 
     def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        return self.head(self.backbone(x))
+        mu, logvar = self.head(self.backbone(x))
+        return (F.normalize(mu, dim=-1, eps=1e-12) if self.embed_l2 else mu), logvar
 
     def embed(self, x: torch.Tensor) -> torch.Tensor:
         mu, _ = self.forward(x)

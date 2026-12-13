@@ -79,7 +79,12 @@ learning-rate schedule: it starts every level at `gan.lr_generator_peak` -- risi
 `gan.lr_generator` over the first `gan.lr_warmup` steps of the level, when a warm-up is set --
 and settles to `gan.lr_generator` over the stabilisation (`gan.lr_decay`: cosine or linear); the
 rates of every record are in `metrics.jsonl` (`lr_g`, `lr_d`, `lr_e`), and `run_gan.ps1` takes
-`-LrPeak`, `-LrWarmup`, `-LrDecay` and `-LrD`.
+`-LrPeak`, `-LrWarmup`, `-LrDecay` and `-LrD`. With `gan.l2_embed` (the default of
+`configs/gan.yaml`) the frame embedding is of unit length (`Encoder(embed_l2=True)`, restored
+by `export.load_encoder` from the run's config): nothing in the GAN objective bounds the
+scale of an embedding, and in eval mode the BatchNorm running statistics of the backbone can
+blow a few dark clips up a thousand times, which every consumer of the embedding then reads
+instead of its content.
 
 ## Datasets (MONAI)
 
