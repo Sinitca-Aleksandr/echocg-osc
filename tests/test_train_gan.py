@@ -1,6 +1,7 @@
 import copy
 import json
 import logging
+import math
 import sys
 from pathlib import Path
 
@@ -178,6 +179,8 @@ def test_metrics_follow_val_every_and_segment_ends(gan_factory, tmp_path):
         "train_step_s",
         "val_rec",
         "val_l1",
+        "val_rec_mixed",
+        "val_l1_mixed",
         "val_cycle_relative_radius",
         "val_cycle_flatness",
         "val_cycle_radius_spread",
@@ -766,6 +769,65 @@ def test_saturation_warning_counts_a_window_not_a_streak(gan_factory, tmp_path):
     fresh._check_discriminator_streak()
     assert "saturated" not in _log(fresh)
     assert fresh._monitor_state()["position"] == 600
+
+
+def test_batchnorm_statistics_from_estimates_and_restores():
+    generator = G.init_gan(G.Generator((14, 28), (256, 128), 8)).eval()
+    layers = Q._batchnorm_layers(generator)
+    saved = [(m.running_mean.clone(), m.running_var.clone()) for m in layers]
+    z = torch.randn(36, 8)
+    with torch.no_grad():
+        before = generator(z, 1)
+    with Q.batchnorm_statistics_from(generator, [torch.randn(36, 8) * 3 for _ in range(4)], 1):
+        assert not generator.training  # read in eval mode
+        assert any(
+            not torch.equal(m.running_mean, mean)
+            for m, (mean, _) in zip(layers, saved, strict=True)
+        )
+        with torch.no_grad():
+            assert not torch.equal(generator(z, 1), before)  # other statistics, other output
+    for module, (mean, var) in zip(layers, saved, strict=True):  # the statistics of training return
+        assert torch.equal(module.running_mean, mean) and torch.equal(module.running_var, var)
+        assert module.momentum == 0.1
+    assert not generator.training
+    # with the statistics of its own batches, eval mode is what train mode computes on them
+    x = torch.randn(36, 8)
+    with torch.no_grad():
+        generator.train()
+        in_training = generator(x, 1).clone()
+    with Q.batchnorm_statistics_from(generator, [x] * 4, 1), torch.no_grad():
+        # equal up to the biased/unbiased variance of a batch (n / (n - 1))
+        assert torch.allclose(generator(x, 1), in_training, atol=1e-3)
+    generator.train()
+    with Q.batchnorm_statistics_from(generator, [x], 1):
+        assert not generator.training
+    assert generator.training  # the flag the caller had
+
+
+def test_validate_measures_the_reconstruction_path(gan_factory, tmp_path):
+    """``val_rec`` is the error with BatchNorm statistics of the reconstruction batches: with
+    a single validation batch exactly the error train mode computes on it."""
+    trainer = gan_factory(tmp_path, "gan-val-rec")
+    trainer.setup()
+    out = trainer.validate(0, 1.0)
+    for key in ("val_rec", "val_l1", "val_rec_mixed", "val_l1_mixed"):
+        assert math.isfinite(out[key]) and out[key] >= 0.0, key
+    prepared = Q.prepare_cycle_batch(
+        next(iter(trainer.val_loader)),
+        trainer.mean,
+        trainer.std,
+        trainer.device,
+        trainer.cfg.gan.resolutions[0],
+    )
+    with torch.no_grad(), T.autocast_context(trainer.device, trainer.cfg):
+        mu, _ = trainer.encoder(prepared.x)
+    trainer.generator.train()  # the statistics of the batch itself
+    with torch.no_grad():
+        recon = trainer.generator(mu.float().reshape(-1, trainer.cfg.latent_dim), 0, 1.0)
+    weights = prepared.mask.float()
+    expected = float(((recon.float() - prepared.target) ** 2 * weights).sum() / weights.sum())
+    assert out["val_rec"] == pytest.approx(expected, rel=1e-3)
+    assert len(list((trainer.paths.root / "samples").glob("*.png"))) == 0  # validate draws nothing
 
 
 def test_resume_closes_a_segment_interrupted_before_its_checkpoint(gan_factory, tmp_path):

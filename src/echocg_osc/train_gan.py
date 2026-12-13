@@ -38,16 +38,22 @@ Records
 -------
 ``metrics.jsonl``: every ``gan.val_every`` steps and at the end of every segment, with the
 train means since the previous record, the validation terms at the current resolution and --
-at a segment end -- the few-shot accuracy. ``checkpoints/last.pt`` at every record,
+at a segment end -- the few-shot accuracy. ``val_rec`` and ``val_l1`` are the reconstruction
+error of the monitoring clips with the generator's BatchNorm statistics estimated on the
+reconstruction path (:func:`batchnorm_statistics_from`); ``val_rec_mixed`` and
+``val_l1_mixed`` repeat them with the statistics of training, one set for prior samples and
+reconstructions alike. ``checkpoints/last.pt`` at every record,
 ``checkpoints/seg<NN>-<r>-<phase>.pt`` at every segment end, ``checkpoints/final.pt`` and
 ``COMPLETE`` after the last one; ``samples/`` holds a grid of generated and reconstructed
-frames per segment. ``--resume`` continues an interrupted run from ``last.pt`` (weights, three
-optimizers, the step and every random generator; the cache is refilled from its initial
+frames per segment, its two paths read with their own BatchNorm statistics
+(:func:`render_gan_sheet`). ``--resume`` continues an interrupted run from ``last.pt`` (weights,
+three optimizers, the step and every random generator; the cache is refilled from its initial
 composition).
 """
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import hashlib
 import json
@@ -168,6 +174,8 @@ SUMMARY_COLUMNS = (
     "lr_e",
     "val_rec",
     "val_l1",
+    "val_rec_mixed",
+    "val_l1_mixed",
 )
 
 VAL_CYCLE_KEYS = (
@@ -229,6 +237,108 @@ def prepare_cycle_batch(
 def _grad_norm(module: nn.Module) -> torch.Tensor:
     """Total gradient norm of *module*'s parameters, before any clipping (no step is taken)."""
     return nn.utils.clip_grad_norm_(module.parameters(), float("inf"))
+
+
+def _batchnorm_layers(module: nn.Module) -> list[nn.Module]:
+    return [m for m in module.modules() if isinstance(m, nn.modules.batchnorm._BatchNorm)]
+
+
+@contextlib.contextmanager
+def batchnorm_statistics_from(generator, batches, level: int, alpha: float = 1.0):
+    """Inside the block the generator is in eval mode, with BatchNorm running statistics
+    estimated on *batches* of its input.
+
+    The generator's BatchNorm layers collect one set of running statistics for both of its
+    uses, prior samples and reconstructions (one call on noise and two on embeddings per
+    step). After a stabilisation the two paths have different activation statistics and that
+    one set fits neither: in eval mode the reconstructions of unseen clips came out as grey
+    sectors, while the same weights with statistics estimated on reconstruction batches
+    reconstruct them (error 0.0157 against 0.0034 at step 30 000 of `gan-full-mnv4-lam1`). So
+    the sheets and the validation error of a run are read per path. The statistics are a
+    cumulative average over the forward passes in train mode; the statistics of training, the
+    training flag and nothing else (no parameter, no optimizer state, no random generator) are
+    restored on exit.
+    """
+    saved = [
+        (m.running_mean.clone(), m.running_var.clone(), m.num_batches_tracked.clone(), m.momentum)
+        for m in _batchnorm_layers(generator)
+    ]
+    try:
+        for module in _batchnorm_layers(generator):
+            module.reset_running_stats()
+            module.momentum = None  # a cumulative average
+        was_training = generator.training
+        with torch.no_grad():
+            generator.train()
+            for x in batches:
+                generator(x, level, alpha)
+            generator.eval()
+        yield
+    finally:
+        for module, (mean, var, count, momentum) in zip(
+            _batchnorm_layers(generator), saved, strict=True
+        ):
+            module.running_mean.copy_(mean)
+            module.running_var.copy_(var)
+            module.num_batches_tracked.copy_(count)
+            module.momentum = momentum
+        generator.train(was_training)
+
+
+@torch.no_grad()
+def render_gan_sheet(
+    generator,
+    z,
+    clips,
+    level: int,
+    alpha: float,
+    out_path: Path,
+    prior_batches,
+    reconstruction_batches,
+) -> None:
+    """*out_path*: a row of nine prior samples, then per clip a row of target frames and a row
+    of reconstructions.
+
+    The generator is in eval mode with BatchNorm running statistics estimated per path
+    (:func:`batchnorm_statistics_from`): the prior samples with those of *prior_batches*, the
+    reconstructions with those of *reconstruction_batches*. *clips* is a list of
+    ``{"target": [9, 1, r, r], "h": [9, D]}``.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    def frames_of(tensor):
+        return tensor.float().cpu()[:, 0].numpy()
+
+    with batchnorm_statistics_from(generator, prior_batches, level, alpha):
+        rows = [frames_of(generator(z, level))]
+    with batchnorm_statistics_from(generator, reconstruction_batches, level, alpha):
+        for clip in clips:
+            rows.append(frames_of(clip["target"]))
+            rows.append(frames_of(generator(clip["h"], level, alpha)))
+    grid = np.concatenate(rows, axis=0)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    fig, axes = plt.subplots(
+        len(rows),
+        cine.CYCLE_FRAMES,
+        figsize=(1.1 * cine.CYCLE_FRAMES, 1.1 * len(rows)),
+        squeeze=False,
+    )
+    for r in range(len(rows)):
+        for j in range(cine.CYCLE_FRAMES):
+            axes[r][j].imshow(
+                grid[r * cine.CYCLE_FRAMES + j],
+                cmap="gray",
+                vmin=0.0,
+                vmax=1.0,
+                interpolation="nearest",
+            )
+            axes[r][j].set_axis_off()
+    fig.tight_layout(pad=0.1)
+    fig.savefig(out_path, dpi=120)
+    plt.close(fig)
 
 
 # ----- few-shot protocol -----------------------------------------------------------------------
@@ -1082,37 +1192,71 @@ class GanTrainer:
 
     # ----- evaluation ----------------------------------------------------------------------
     @torch.no_grad()
-    def validate(self, level: int, alpha: float) -> dict[str, Any]:
-        """Monitoring terms at one resolution: masked reconstruction, cycle diagnostics and the
-        prototype accuracy of the trusted labels."""
+    def _validation_batches(self, level: int) -> list[tuple]:
+        """The monitoring clips at one resolution: per batch the flat embeddings, the target
+        frames, the sector masks and the cycle angles, on the device."""
         cfg = self.cfg
-        self.encoder.eval()
-        self.generator.eval()
-        self.discriminator.eval()
         resolution = cfg.gan.resolutions[level]
-        err_sum = torch.zeros((), device=self.device)
-        mask_sum = torch.zeros((), device=self.device)
-        abs_sum = torch.zeros((), device=self.device)
-        embeddings, targets = [], []
+        self.encoder.eval()
+        out = []
         for batch in self.val_loader:
             prepared = prepare_cycle_batch(batch, self.mean, self.std, self.device, resolution)
             with T.autocast_context(self.device, cfg):
                 mu, _ = self.encoder(prepared.x)
-            h = mu.float().view(prepared.n_clips, cine.CYCLE_FRAMES, -1)
-            recon = self.generator(h.flatten(0, 1), level, alpha)
-            weights = prepared.mask.float()
-            err_sum += ((recon.float() - prepared.target) ** 2 * weights).sum()
-            mask_sum += weights.sum()
-            abs_sum += (recon.float() - prepared.target).abs().sum()
-            embeddings.append(h.cpu())
-            targets.append(prepared.targets.cpu())
+            out.append(
+                (
+                    mu.float().reshape(-1, cfg.latent_dim),
+                    prepared.target,
+                    prepared.mask,
+                    prepared.targets,
+                )
+            )
+        return out
+
+    @torch.no_grad()
+    def validate(self, level: int, alpha: float) -> dict[str, Any]:
+        """Monitoring terms at one resolution: masked reconstruction, cycle diagnostics and the
+        prototype accuracy of the trusted labels.
+
+        ``val_rec`` and ``val_l1`` are measured with BatchNorm running statistics estimated on
+        the reconstruction path (:func:`batchnorm_statistics_from`): the error of unseen clips
+        as the generator reconstructs when its statistics fit. The same two with the statistics
+        of training -- one set for prior samples and reconstructions alike -- are recorded as
+        ``val_rec_mixed`` and ``val_l1_mixed``; after a fade-in they are the larger.
+        """
+        cfg = self.cfg
+        resolution = cfg.gan.resolutions[level]
+        batches = self._validation_batches(level)
+        self.generator.eval()
+
+        def errors() -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+            err_sum = torch.zeros((), device=self.device)
+            mask_sum = torch.zeros((), device=self.device)
+            abs_sum = torch.zeros((), device=self.device)
+            for h, target, mask, _ in batches:
+                recon = self.generator(h, level, alpha)
+                weights = mask.float()
+                err_sum += ((recon.float() - target) ** 2 * weights).sum()
+                mask_sum += weights.sum()
+                abs_sum += (recon.float() - target).abs().sum()
+            return err_sum, mask_sum, abs_sum
+
+        mixed = errors()  # the statistics of training
+        with batchnorm_statistics_from(self.generator, [h for h, *_ in batches], level, alpha):
+            err_sum, mask_sum, abs_sum = errors()
         if not bool(mask_sum > 0):
             self.logger.warning("empty sector masks in the validation subset: val_rec is 0")
-        h_all = torch.cat(embeddings).numpy()
-        diagnostics = G.cycle_diagnostics(h_all, torch.cat(targets).numpy())
+        h_all = torch.cat(
+            [h.view(-1, cine.CYCLE_FRAMES, cfg.latent_dim).cpu() for h, *_ in batches]
+        ).numpy()
+        angles = torch.cat([cycle.cpu() for _, _, _, cycle in batches]).numpy()
+        diagnostics = G.cycle_diagnostics(h_all, angles)
+        frames = max(h_all.shape[0] * cine.CYCLE_FRAMES, 1)
         out: dict[str, Any] = {
             "val_rec": float(err_sum / mask_sum.clamp_min(1.0)),
-            "val_l1": float(abs_sum / max(h_all.shape[0] * cine.CYCLE_FRAMES * resolution**2, 1)),
+            "val_l1": float(abs_sum / (frames * resolution**2)),
+            "val_rec_mixed": float(mixed[0] / mixed[1].clamp_min(1.0)),
+            "val_l1_mixed": float(mixed[2] / (frames * resolution**2)),
         }
         out.update({f"val_cycle_{key}": diagnostics[key] for key in VAL_CYCLE_KEYS})
         out.update(self._prototype_accuracy(h_all))
@@ -1324,51 +1468,34 @@ class GanTrainer:
     # ----- samples -------------------------------------------------------------------------
     @torch.no_grad()
     def render_samples(self, tag: str, level: int) -> None:
-        """``samples/<tag>.png``: a row of nine generated frames, then for each of four fixed
-        monitoring clips a row of target frames and a row of reconstructions."""
-        import matplotlib
-
-        matplotlib.use("Agg")
-        import matplotlib.pyplot as plt
-
+        """``samples/<tag>.png``: a row of nine prior samples, then for each of four fixed
+        monitoring clips a row of target frames and a row of reconstructions
+        (:func:`render_gan_sheet`: BatchNorm statistics per path)."""
         cfg = self.cfg
-        self.encoder.eval()
-        self.generator.eval()
-        resolution = cfg.gan.resolutions[level]
-        rows = [self.generator(self.sample_z.to(self.device), level).float().cpu()[:, 0].numpy()]
-        for item in self.sample_items:
-            batch = {
-                "image": item["image"][None],
-                "mask": item["mask"][None],
-                "angle_targets": torch.as_tensor(np.asarray(item["angle_targets"]))[None],
+        batches = self._validation_batches(level)
+        width = cfg.gan.batch_clips * cine.CYCLE_FRAMES
+        prior = [
+            torch.randn(width, cfg.latent_dim, generator=self.samples_generator).to(self.device)
+            for _ in range(4)
+        ]
+        h, target, _, _ = batches[0]
+        clips = [
+            {
+                "target": target[i * cine.CYCLE_FRAMES : (i + 1) * cine.CYCLE_FRAMES],
+                "h": h[i * cine.CYCLE_FRAMES : (i + 1) * cine.CYCLE_FRAMES],
             }
-            prepared = prepare_cycle_batch(batch, self.mean, self.std, self.device, resolution)
-            with T.autocast_context(self.device, cfg):
-                mu, _ = self.encoder(prepared.x)
-            h = mu.float().view(prepared.n_clips, cine.CYCLE_FRAMES, -1)
-            rows.append(prepared.target.float().cpu()[:, 0].numpy())
-            rows.append(self.generator(h.flatten(0, 1), level).float().cpu()[:, 0].numpy())
-        grid = np.concatenate(rows, axis=0)
-        self.paths.samples.mkdir(parents=True, exist_ok=True)
-        fig, axes = plt.subplots(
-            len(rows),
-            cine.CYCLE_FRAMES,
-            figsize=(1.1 * cine.CYCLE_FRAMES, 1.1 * len(rows)),
-            squeeze=False,
+            for i in range(min(4, target.shape[0] // cine.CYCLE_FRAMES))
+        ]
+        render_gan_sheet(
+            self.generator,
+            self.sample_z.to(self.device),
+            clips,
+            level,
+            1.0,
+            self.paths.samples / f"{tag}.png",
+            prior,
+            [flat for flat, *_ in batches],
         )
-        for r in range(len(rows)):
-            for j in range(cine.CYCLE_FRAMES):
-                axes[r][j].imshow(
-                    grid[r * cine.CYCLE_FRAMES + j],
-                    cmap="gray",
-                    vmin=0.0,
-                    vmax=1.0,
-                    interpolation="nearest",
-                )
-                axes[r][j].set_axis_off()
-        fig.tight_layout(pad=0.1)
-        fig.savefig(self.paths.samples / f"{tag}.png", dpi=120)
-        plt.close(fig)
 
     # ----- the schedule --------------------------------------------------------------------
     def _resume_preflight(self) -> dict[str, Any] | None:
