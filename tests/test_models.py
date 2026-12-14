@@ -57,28 +57,6 @@ def test_vae_forward_shapes_and_reparameterization(tiny_backbone):
     assert torch.equal(vae.decoder(out["z"]), out["recon"])
 
 
-def test_encoder_embed_l2_keeps_the_direction_and_drops_the_scale(tiny_backbone):
-    plain = Encoder(B.create_backbone("tiny"), 8)
-    unit = Encoder(B.create_backbone("tiny"), 8, embed_l2=True)
-    unit.load_state_dict(plain.state_dict())  # the same weights, read two ways
-    assert plain.embed_l2 is False and unit.embed_l2 is True
-    x = torch.rand(3, 3, 224, 224)
-    with torch.no_grad():
-        mu, logvar = plain(x)
-        unit_mu, unit_logvar = unit(x)
-    assert torch.allclose(unit_logvar, logvar)  # logvar is left alone
-    assert torch.allclose(unit_mu, mu / mu.norm(dim=-1, keepdim=True))
-    assert unit_mu.norm(dim=-1).tolist() == pytest.approx([1.0, 1.0, 1.0])
-    with torch.no_grad():
-        assert torch.equal(unit.embed(x), unit_mu) and torch.equal(plain.embed(x), mu)
-    # a loss on the unit embedding moves the embedding across the sphere, not along it: its
-    # gradient towards the raw posterior mean is orthogonal to the embedding
-    raw = unit.head(unit.backbone(torch.rand(1, 3, 224, 224)))[0]
-    embedding = torch.nn.functional.normalize(raw, dim=-1)
-    gradient = torch.autograd.grad(embedding.sum(), raw)[0]
-    assert gradient[0].dot(embedding[0]).abs() < 1e-5 * gradient.abs().sum()
-
-
 def test_real_resnet18_encoder_and_decoder():
     encoder = Encoder(B.create_backbone("resnet18"), 128).eval()
     with torch.no_grad():

@@ -5,9 +5,6 @@ Block 1 implements training regime (a): a variational autoencoder (ImageNet back
 head, shared convolutional decoder) over the locally available MIMIC-IV-ECHO clips, trained on
 masked L1 + SSIM + KL. The trusted ECHOVIEW labels are not in that loss: they label the clips
 for the monitoring (prototype accuracy) and for the few-shot evaluation.
-The same frame encoder is also trained inside a progressive GAN with a cardiac-cycle
-constraint (`echocg train-gan`, configured by `configs/gan.yaml`: embedding of 256 there, 128
-for the VAE).
 
 ## Installation
 
@@ -38,63 +35,17 @@ uv run echocg inspect-masks --split val --n 50        # PNG overlays for visual 
 uv run echocg train --backbone resnet18 --decoder D2 --beta 0.001 --name r18-D2-b1e-3
 uv run echocg export-embeddings runs/r18-D2-b1e-3 --split val --processes 8   # N decoding processes
 .\scripts\run_grid.ps1 -Stage All                     # beta / decoder / backbone grid (tables in artifacts/paper/tables)
-
-uv run echocg gan-pool                                # GAN stage 0: cine timing audit, frozen pool
-uv run echocg train-gan --set gan.lambda_cycle=1     # GAN: the frame encoder inside a progressive GAN
-.\scripts\run_gan.ps1 -Stage Fast                     # Fast / Pilot / Full profiles of the GAN task
 ```
 
-`configs/base.yaml` (the GAN: `configs/gan.yaml`) is the base of every command even when
-`--config` is not given; CLI flags and `--set key=value` override it. Each run directory contains
-`config.yaml`, `metrics.jsonl`, `cache_hash.jsonl`, `checkpoints/best.pt`, `recon/`, `env.txt` and
-`train.log`.
+`configs/base.yaml` is the base of every command even when `--config` is not given; CLI flags and
+`--set key=value` override it. Each run directory contains `config.yaml`, `metrics.jsonl`,
+`cache_hash.jsonl`, `checkpoints/best.pt`, `recon/`, `env.txt` and `train.log`.
 
-Runs, the frozen pool and the caches are never replaced on one's own. A run of a name that
-finished with the requested configuration is skipped; one that finished with another
-configuration, or that was interrupted and is started again without `--resume`, is an error
-(`--force` discards an interrupted run). A frozen pool is written again only with
-`echocg gan-pool --force` (the previous lists are kept under `gan-pool-history/`), and the DICOM
-index is rebuilt only by `echocg index` or `--set refresh_index=true`: every other command reads
-the cached one and stops with a message when it is missing.
-
-A GAN run (`echocg train-gan`, base file `configs/gan.yaml`) contains `config.yaml`,
-`env.txt` (pool sizes and digests, cycle counters), `train.log`, `metrics.jsonl` (every
-`gan.val_every` steps and at every segment end, with the few-shot accuracy at segment ends),
-`cache_hash.jsonl`, `checkpoints/{last,final}.pt`, `checkpoints/seg<NN>-<r>-<fade|stab>.pt`
-(one per schedule segment), `samples/` (generated and reconstructed frames per segment) and
-`COMPLETE`; there is no `best.pt`. `--resume` continues an interrupted run from `last.pt`; it
-refuses to continue a run with another schedule, objective or data configuration (optimiser
-settings may change: a warm restart). The sample sheets and `val_rec` / `val_l1` read the
-generator with BatchNorm running statistics estimated per path (prior samples with those of
-prior batches, reconstructions with those of reconstruction batches): in training the generator
-collects one set for both, and after a fade-in that set washes the reconstructions of unseen
-clips into grey sectors although the same weights reconstruct them. `val_rec_mixed` and
-`val_l1_mixed` keep the error with the statistics of training.
-Every training run checks its clips against the frozen pool `gan-pool.{train,val}.txt` written
-by `echocg gan-pool` and stops when a frozen list does not match. Two optional terms for a run
-that does not get off the ground are off by default: `gan.lambda_l1` (an auxiliary L1 between
-the encoder input and the generator output) and `gan.clip_non_mse` (a cap on the adversarial and
-cycle terms, so that the reconstruction dominates first). The generator may follow a per-level
-learning-rate schedule: it starts every level at `gan.lr_generator_peak` -- rising there from
-`gan.lr_generator` over the first `gan.lr_warmup` steps of the level, when a warm-up is set --
-and settles to `gan.lr_generator` over the stabilisation (`gan.lr_decay`: cosine or linear); the
-rates of every record are in `metrics.jsonl` (`lr_g`, `lr_d`, `lr_e`), and `run_gan.ps1` takes
-`-LrPeak`, `-LrWarmup`, `-LrDecay` and `-LrD`. With `gan.l2_embed` (the default of
-`configs/gan.yaml`) the frame embedding is of unit length (`Encoder(embed_l2=True)`, restored
-by `export.load_encoder` from the run's config): nothing in the GAN objective bounds the
-scale of an embedding, and in eval mode the BatchNorm running statistics of the backbone can
-blow a few dark clips up a thousand times, which every consumer of the embedding then reads
-instead of its content. A resolution change starts from an output the discriminator separates
-at once, and the saturated adversarial term broke the reconstruction path at 56 px in four
-full runs; four switches against it, all off by default: `gan.gan_loss` (`bce` or `hinge`,
-which leaves the discriminator nothing to gain beyond one unit of margin),
-`gan.upsample_previous` (`nearest` or `bilinear`: how a fade-in doubles the image of the
-previous level), `gan.freeze_old_steps` (the generator's blocks of the previous levels stay
-frozen for the first that many steps of a level, from its fade-in on) and `gan.grad_clip_g`
-(the norm the generator's gradient is clipped at). A training step takes nine cycle frames from
-each of `gan.batch_clips` clips; with the cycle loss off it may take `gan.frames_per_clip` of
-them at random and so hold more clips for the same number of frames (72 clips of 2 frames see
-4.5 times the scenes of 16 of 9); the validation keeps `gan.val_batch_clips` clips of nine.
+Runs and caches are never replaced on one's own. A run of a name that finished with the requested
+configuration is skipped; one that finished with another configuration, or that was interrupted
+and is started again, is an error (`--force` discards an interrupted run). The DICOM index is
+rebuilt only by `echocg index` or `--set refresh_index=true`: every other command reads the cached
+one and stops with a message when it is missing.
 
 ## Datasets (MONAI)
 
@@ -149,24 +100,6 @@ test = cameo.build_dataset(data_root, "configs/cameo/split.csv", split="test", f
   `windows_per_clip=m` (val/test) stacks `m` evenly spaced windows of one clip.
 * Pass the chain as a flat list (or one `Compose`): a `Compose` nested inside another counts as
   random for MONAI and would disable caching.
-* **Cardiac-cycle chain** (`echocg train-gan`). Every clip feeds nine frames of one cardiac
-  cycle instead of K consecutive frames: eight at phase steps `i0 + round(j*tau/8)` and the
-  closing frame `i0 + round(tau)`, with `tau = 60 fps / heart rate` in frames. The timing comes
-  from the headers (`FrameTime`, else `CineRate`, else `gan.default_fps`; `HeartRate` inside
-  20-250 bpm, else `gan.default_heart_rate`) in a table next to the DICOM index
-  (`data/splits/index/cine-timing-<digest>.parquet`, one header read per file, cached by the
-  index's file list); clips that hold no cycle are dropped. The cache still holds the whole uint8
-  clip and the cycle is gathered in the collate from the cached clip (`gan.sampling=buffer`, the
-  default: 1 ms per batch against 79 ms for `chain`, which draws it per clip on the training
-  thread).
-* **Clip store** (`clip_store_dir`, off unless set; `run_gan.ps1 -Store`). Every run used to decode
-  its clips again from the dataset disk: 51 minutes for the train cache of a full GAN run and
-  about 230 s for every cache swap. With a store the first run that meets a clip stores what the
-  chain computes before its random part (uint8 clip, mask, metadata) under `data/clip-store`,
-  keyed by the clip and by a fingerprint of the chain, and every later run reads it:
-  `run_gan.ps1 -Stage Fill` fills it ahead of the runs, one process per core and in path order
-  (about 4 MB per clip, 300 GB for the frozen pool). A run with a store trains on the clips a run
-  without one trains on.
 
 ## Notes
 

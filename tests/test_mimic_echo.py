@@ -15,7 +15,6 @@ from echocg_osc.mimic_echo import (
     build_dataset,
     build_mimic_datalist,
     default_index_path,
-    limit_dataset,
     load_checksums,
     load_subject_splits,
     parse_image_name,
@@ -257,9 +256,6 @@ def test_seeded_subset_is_what_the_raw_limit_draws(corpus, split_dir):
     )
     assert seeded_subset(full.datalist, None, 0) is full.datalist
     assert seeded_subset(full.datalist, 10_000, 0) is full.datalist  # not binding
-    limited = limit_dataset(full, 6, 3)
-    assert limited.datalist == subset and limited is not full
-    assert limited.classes == full.classes and len(limited) == 6
     assert len(full) == 18  # the original is untouched
 
 

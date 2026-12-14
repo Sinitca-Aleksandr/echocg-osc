@@ -164,83 +164,6 @@ class PathsConfig(BaseModel):
     splits: Path = Path("data/splits")
 
 
-class GanConfig(BaseModel):
-    """Hyperparameters of the progressive GAN with the cardiac-cycle constraint (``train-gan``).
-
-    The number of cycle frames (nine: eight phase steps and the closing frame) is a constant of
-    :mod:`echocg_osc.cine`, not a field: the losses are written against it. A training step
-    may take fewer of them from each clip (``frames_per_clip``, with the cycle loss off) and
-    so hold more clips: the nine frames of one clip share the view, the patient and the probe,
-    and a batch of sixteen clips is sixteen scenes to every BatchNorm of the run.
-    """
-
-    model_config = {"extra": "forbid"}
-
-    resolutions: tuple[int, ...] = (14, 28, 56, 112, 224)  # generator / discriminator levels
-    widths: tuple[int, ...] = (256, 128, 64, 32, 16)  # channels per resolution, low to high
-    batch_clips: int = Field(16, ge=1)  # clips per training step
-    frames_per_clip: int = Field(9, ge=1, le=9)  # of a clip's cycle frames, drawn at random
-    val_batch_clips: int = Field(16, ge=1)  # clips per validation batch, nine frames each
-    steps_fade: int = Field(4000, ge=1)  # optimizer steps of a fade-in segment
-    steps_stab: int = Field(7000, ge=1)  # optimizer steps of a stabilisation segment
-    lambda_cycle: float = Field(1.0, ge=0.0)  # weight of the cycle loss in the encoder loss
-    l2_embed: bool = Field(False)  # the frame embedding on the unit sphere (Encoder(embed_l2=True))
-    lambda_l1: float = Field(
-        0.0, ge=0.0
-    )  # auxiliary L1 (encoder input against generator output); 0 = off
-    clip_non_mse: float | None = Field(
-        None, ge=0.0
-    )  # cap on the adversarial and cycle terms; None = off
-    balance_grads: float | None = Field(
-        None, gt=0.0
-    )  # their gradient towards the embedding at most kappa x the reconstruction's; None = off
-    enc_gen_rounds: int = Field(2, ge=1)  # encoder + generator rounds per discriminator step
-    gan_loss: Literal["bce", "hinge"] = "bce"  # the adversarial loss: BCE with logits or hinge
-    upsample_previous: Literal["nearest", "bilinear"] = (
-        "nearest"  # fade-in: how the previous head's image is doubled
-    )
-    freeze_old_steps: int = Field(
-        0, ge=0
-    )  # steps from the start of a level with G's blocks of the previous levels frozen
-    grad_clip_g: float | None = Field(None, gt=0.0)  # norm G's gradient is clipped at; None = off
-    lr_generator: float = Field(2.0e-4, gt=0.0)  # generator: the rate a level settles to
-    lr_discriminator: float = Field(2.0e-4, gt=0.0)
-    lr_generator_peak: float | None = Field(
-        None, gt=0.0
-    )  # generator: the rate every level starts with; None = one constant rate
-    lr_decay: Literal["none", "cosine", "linear"] = (
-        "none"  # from the peak to lr_generator over a stabilisation
-    )
-    lr_warmup: int = Field(
-        0, ge=0
-    )  # steps at the start of a level over which G rises to the peak; 0 = starts there
-    adam_betas: tuple[float, float] = (0.5, 0.999)  # Adam betas of G and D
-    val_every: int = Field(500, ge=1)  # steps between two monitoring records
-    default_heart_rate: float = Field(65.0, ge=20.0, le=250.0)  # bpm, when the header is unusable
-    default_fps: float = Field(30.0, gt=0.0)  # when neither FrameTime nor CineRate is usable
-    timing_workers: int = Field(16, ge=1)  # threads of the header audit
-    # how nine frames are gathered per clip. buffer: the cycle is gathered from the cached clip
-    # in the collate and scaled on the device (1 ms per batch against 79 ms for chain, which does
-    # it per clip on the training thread: a full run waited 36-66 % of its steps with chain)
-    sampling: Literal["chain", "buffer"] = "buffer"
-    val_fewshot: bool = True  # few-shot accuracy at the end of every segment
-
-    @model_validator(mode="after")
-    def _consistent(self) -> Self:
-        if len(self.resolutions) != len(self.widths) or len(self.resolutions) < 2:
-            raise ValueError("resolutions and widths must share one length of at least 2")
-        if any(
-            b != 2 * a for a, b in zip(self.resolutions[:-1], self.resolutions[1:], strict=True)
-        ):
-            raise ValueError("each resolution must be twice the previous one")
-        if self.lambda_cycle > 0.0 and self.frames_per_clip < 9:
-            raise ValueError(
-                "the cycle loss needs the nine frames of a clip: frames_per_clip = 9, or "
-                "lambda_cycle = 0"
-            )
-        return self
-
-
 class Config(DatasetPaths, BaseSettings):
     """All hyperparameters of one training run (regime a: plain VAE)."""
 
@@ -300,15 +223,10 @@ class Config(DatasetPaths, BaseSettings):
     num_init_workers: int = Field(16, ge=1)  # threads filling the cache
     num_replace_workers: int = Field(16, ge=1)
 
-    # clip store (echocg_osc.clipstore): decoded clips kept on disk for the next run
-    clip_store_dir: Path | None = None  # directory of the stores; None = decode again every run
-    clip_store_max_gb: float | None = Field(None, gt=0.0)  # stop writing past this size
-
     # sector / artefacts
     sector: SectorConfig = SectorConfig()
     paths: PathsConfig = PathsConfig()
     output_root: Path = Path("runs")
-    gan: GanConfig = GanConfig()  # read by train-gan only; absent in VAE checkpoints
 
     @field_validator("ssim_window")
     @classmethod
@@ -321,8 +239,6 @@ class Config(DatasetPaths, BaseSettings):
     def _consistent(self) -> Self:
         if self.spatial_size[0] != self.spatial_size[1]:
             raise ValueError("spatial_size must be square (frames are padded to a square)")
-        if self.gan.resolutions[-1] != self.spatial_size[0]:
-            raise ValueError("the last gan resolution must equal spatial_size")
         if self.k < 1:
             raise ValueError("k must be positive")
         if self.warmup_epochs >= self.max_epochs and self.max_epochs > 1:

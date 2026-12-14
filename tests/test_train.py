@@ -134,7 +134,7 @@ def test_run_paths_refuse_an_interrupted_run_unless_forced(make_cfg):
     root = cfg.output_root / "run-x"
     for name in (
         "checkpoints/last.pt",
-        "samples/a.png",
+        "recon/a.png",
         "metrics.jsonl",
         "final_eval.json",
         "train.log",
@@ -143,24 +143,20 @@ def test_run_paths_refuse_an_interrupted_run_unless_forced(make_cfg):
         (root / name).write_text("stale", encoding="utf-8")
     # an interrupted run is never discarded on one's own
     with pytest.raises(ValueError, match="interrupted run"):
-        L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "samples"))
+        L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "recon"))
     assert (root / "metrics.jsonl").read_text(encoding="utf-8") == "stale"
-    paths = L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "samples"), force=True)
-    assert (
-        paths.checkpoints.is_dir()
-        and paths.samples.is_dir()
-        and paths.final == paths.checkpoints / "final.pt"
-    )
-    assert not paths.last.exists() and not (paths.samples / "a.png").exists()
+    paths = L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "recon"), force=True)
+    assert paths.checkpoints.is_dir() and paths.recon.is_dir()
+    assert not paths.last.exists() and not (paths.recon / "a.png").exists()
     assert not paths.metrics.exists() and not paths.final_eval.exists()
     assert not paths.log.exists()  # the log of the discarded attempt goes with the rest
     paths.last.write_text("resume me", encoding="utf-8")
     paths.metrics.write_text("{}\n", encoding="utf-8")
-    again = L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "samples"), resume=True)
+    again = L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "recon"), resume=True)
     assert again.last.read_text(encoding="utf-8") == "resume me" and again.metrics.exists()
     paths.complete.write_text("{}", encoding="utf-8")
     with pytest.raises(ValueError, match="completed run"):
-        L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "samples"), resume=True)
+        L.RunPaths.create(cfg, "run-x", dirs=("checkpoints", "recon"), resume=True)
 
 
 def test_run_paths_clean_a_failed_setup_without_a_question(make_cfg):
@@ -202,10 +198,14 @@ def test_config_differences_and_completed_run(make_cfg):
     cfg = make_cfg()
     dumped = cfg.model_dump(mode="json")
     assert L.config_differences(dumped, dumped) == []
-    changed = {**dumped, "lr": cfg.lr * 2, "gan": {**dumped["gan"], "steps_fade": 99}}
+    changed = {
+        **dumped,
+        "lr": cfg.lr * 2,
+        "sector": {**dumped["sector"], "threshold": 99.0},
+    }
     assert L.config_differences(dumped, changed) == [
-        f"gan.steps_fade: {dumped['gan']['steps_fade']} -> 99",
         f"lr: {cfg.lr} -> {cfg.lr * 2}",
+        f"sector.threshold: {dumped['sector']['threshold']} -> 99.0",
     ]
     assert L.config_differences(dumped, {**dumped, "num_workers": 3}, L.EXECUTION_FIELDS) == []
     assert L.completed_run(cfg, "never-trained") is None

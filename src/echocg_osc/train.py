@@ -239,15 +239,6 @@ class RunPaths:
         return self.root / "recon"
 
     @property
-    def samples(self) -> Path:
-        """Sample grids of the GAN runs (``samples/``)."""
-        return self.root / "samples"
-
-    @property
-    def final(self) -> Path:
-        return self.checkpoints / "final.pt"
-
-    @property
     def env(self) -> Path:
         return self.root / "env.txt"
 
@@ -265,7 +256,6 @@ EXECUTION_FIELDS: frozenset[str] = frozenset(
         "num_replace_workers",
         "runtime_cache",
         "output_root",
-        "gan.timing_workers",
     }
 )
 
@@ -275,9 +265,6 @@ OPTIMISER_FIELDS: frozenset[str] = frozenset(
         "lr",
         "weight_decay",
         "grad_clip",
-        "gan.lr_generator",
-        "gan.lr_discriminator",
-        "gan.adam_betas",
     }
 )
 
@@ -304,7 +291,7 @@ def config_differences(
 ) -> list[str]:
     """``key: stored -> current`` for every leaf that differs between two dumped configurations.
 
-    Nested sections give dotted leaves (``gan.steps_fade``). *ignore* names leaves that are
+    Nested sections give dotted leaves (``sector.threshold``). *ignore* names leaves that are
     left out of the comparison.
     """
     was, now = _flatten(stored), _flatten(current)

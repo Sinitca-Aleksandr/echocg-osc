@@ -22,19 +22,10 @@ Verified MONAI 1.6 behaviour this module relies on (checked against the pinned i
   rest per access: for train the first random is the random-start frame selection (the cache
   holds the whole preprocessed clip), for val/test nothing is random and the entire chain is
   cached.
-
-The cardiac-cycle chain of the GAN (``echocg train-gan``) shares the reader and the common
-part: :func:`build_cycle_chain` selects nine frames of one cardiac cycle per clip
-(:class:`SelectCycleFramesd` / :class:`RandSelectCycleFramesd`, positions from
-:mod:`echocg_osc.cine`) instead of K consecutive frames, and the cache still holds the whole
-uint8 clip. Its two train paths differ only in where the nine frames are gathered: per access
-before the collate (``chain``) or in :func:`collate_cycle_clips` from the cached clip
-(``buffer``).
 """
 
 from __future__ import annotations
 
-import warnings
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from io import BytesIO
@@ -67,24 +58,14 @@ from pydicom.pixels import pixel_array as _decode_pixel_frame
 from torch.utils.data import Dataset, default_collate
 
 from echocg_osc import sector as sector_lib
-from echocg_osc.cine import (
-    CYCLE_FRAMES,
-    CYCLE_INTERVALS,
-    cycle_angle_targets,
-    cycle_frames,
-    cycle_last_start,
-    cycle_length_frames,
-    cycle_positions,
-)
-from echocg_osc.clipstore import ClipStore, ClipStores, serve_from_store
 from echocg_osc.config import SectorConfig
 
 _DCM_SUFFIXES = (".dcm", ".dicom")
 _JPEG_BASELINE = "1.2.840.10008.1.2.4.50"
 
-#: Optional lock held while a DICOM is opened. A clip-store fill sets one shared by its
-#: processes, so that a rotational disk is read one file at a time, in order, instead of
-#: being sought by sixteen readers at once (35 MB/s against 250).
+#: Optional lock held while a DICOM is opened. A multi-process export sets one shared by its
+#: decoding processes, so that a rotational disk is read one file at a time, in order,
+#: instead of being sought by every reader at once.
 DISK_LOCK: AbstractContextManager | None = None
 
 
@@ -648,130 +629,6 @@ class RandSelectKFramesd(Randomizable, SelectKFramesd):
         return self._start
 
 
-SHORT_CYCLE_CLIP_MESSAGE = (
-    "a cine is shorter in pixels than its header declared and no longer holds one cardiac "
-    "cycle: the cycle starts at frame 0 and its last positions are clamped"
-)
-
-
-class SelectCycleFramesd(MapTransform):
-    """Nine frames of one cardiac cycle of a ``(N, H, W)`` clip (validation: the cycle at frame 0).
-
-    Reads ``n_frames, tau, heart_rate, fps, heart_rate_source`` from the item -- the keys
-    :func:`echocg_osc.cine.with_cine_timing` attaches -- and falls back to the transform's
-    default heart rate and frame rate for a clip without them. Writes ``frame_indices``,
-    ``angle_targets`` (``float32[8]``), ``angle_target_source`` (``phase`` or ``fixed45``: a
-    default heart rate carries no phase information) and the resolved ``heart_rate, fps,
-    heart_rate_source``. With ``select_frames`` the image is reduced to the nine frames; the
-    ``(1, H, W)`` sector mask is shared by every frame and shaped by the output adapter.
-
-    Positions follow the loaded pixels, not the header. A clip whose pixels are shorter than
-    the header promised and no longer hold a cycle starts at frame 0 and clamps its positions
-    (one warning per process); a clip that cannot hold a cycle at all raises ``ValueError``.
-    """
-
-    _short_clip_warned = False
-
-    def __init__(
-        self,
-        keys: str = "image",
-        *,
-        default_heart_rate: float = 65.0,
-        default_fps: float = 30.0,
-        select_frames: bool = True,
-        allow_missing_keys: bool = False,
-    ) -> None:
-        super().__init__(keys, allow_missing_keys)
-        self.default_heart_rate = float(default_heart_rate)
-        self.default_fps = float(default_fps)
-        self.select_frames = bool(select_frames)
-
-    @classmethod
-    def _warn_short_clip(cls) -> None:
-        if not SelectCycleFramesd._short_clip_warned:
-            warnings.warn(SHORT_CYCLE_CLIP_MESSAGE, stacklevel=3)
-            SelectCycleFramesd._short_clip_warned = True
-
-    def plan(self, d: dict) -> dict[str, Any]:
-        """Positions, angle targets and timing of one clip (no pixel is touched)."""
-        n_actual = int(d[self.first_key(d)].shape[0])
-        heart_rate, source = d.get("heart_rate"), d.get("heart_rate_source")
-        if heart_rate is None:
-            heart_rate, source = self.default_heart_rate, "default"
-        fps = self.default_fps if d.get("fps") is None else float(d["fps"])
-        tau = float(
-            d.get("tau") if d.get("tau") is not None else cycle_length_frames(fps, heart_rate)
-        )
-        if cycle_last_start(n_actual, tau) >= 0:
-            start = self._draw_start(cycle_last_start(n_actual, tau))
-            positions = cycle_positions(n_actual, tau, start)
-        elif cycle_last_start(int(d.get("n_frames") or n_actual), tau) >= 0:
-            self._warn_short_clip()  # the header promised a cycle that the pixels do not hold
-            positions = [
-                min(int(np.rint(j * tau / CYCLE_INTERVALS)), n_actual - 1)
-                for j in range(CYCLE_FRAMES - 1)
-            ]
-            positions.append(min(cycle_frames(tau), n_actual - 1))
-        else:
-            raise ValueError(
-                f"a clip of {n_actual} frames cannot hold a cycle of {cycle_frames(tau)} frames"
-            )
-        return {
-            "frame_indices": positions,
-            "angle_targets": cycle_angle_targets(positions, tau, fixed45=source == "default"),
-            "angle_target_source": "fixed45" if source == "default" else "phase",
-            "heart_rate": float(heart_rate),
-            "fps": fps,
-            "heart_rate_source": source,
-        }
-
-    def _draw_start(self, last: int) -> int:
-        return 0
-
-    def __call__(self, data):
-        d = dict(data)
-        plan = self.plan(d)
-        d.update(plan)
-        if self.select_frames:
-            for key in self.key_iterator(d):
-                d[key] = d[key][plan["frame_indices"]]
-        return d
-
-
-class RandSelectCycleFramesd(Randomizable, SelectCycleFramesd):
-    """``SelectCycleFramesd`` with a fresh random first frame per access (train).
-
-    The first ``Randomizable`` of the train chain: the cache holds the whole clip and this
-    transform picks the cycle per ``__getitem__``. ``i_0 ~ U{0 .. N-1-round(tau)}``.
-    """
-
-    def __init__(
-        self,
-        keys: str = "image",
-        *,
-        default_heart_rate: float = 65.0,
-        default_fps: float = 30.0,
-        select_frames: bool = True,
-    ) -> None:
-        Randomizable.__init__(self)
-        SelectCycleFramesd.__init__(
-            self,
-            keys,
-            default_heart_rate=default_heart_rate,
-            default_fps=default_fps,
-            select_frames=select_frames,
-        )
-        self._start = 0
-        self.set_random_state()
-
-    def randomize(self, last: int) -> None:
-        self._start = int(self.R.randint(0, int(last) + 1))
-
-    def _draw_start(self, last: int) -> int:
-        self.randomize(last)
-        return self._start
-
-
 def clip_and_label(d: dict) -> tuple[torch.Tensor, int | None]:
     """``{"image": clip, "label": int | None}`` -> ``(clip (m*k, H, W) float32, label)``.
 
@@ -837,93 +694,6 @@ def clip_mask_label_uint8(d: dict) -> dict:
     item = clip_mask_label(d)
     item["image"] = clip
     return item
-
-
-def _cycle_common(d: dict) -> dict:
-    """Label, frame positions, angle targets and timing of a cycle item."""
-    label = d["label"]
-    return {
-        "label": None if label is None else int(label),
-        "frame_indices": [int(i) for i in d["frame_indices"]],
-        "angle_targets": torch.as_tensor(np.asarray(d["angle_targets"], dtype=np.float32)),
-        "angle_target_source": d["angle_target_source"],
-        "heart_rate": float(d["heart_rate"]),
-        "fps": float(d["fps"]),
-        "heart_rate_source": d["heart_rate_source"],
-        "frame_time_source": d.get("frame_time_source", "dicom"),
-    }
-
-
-def _sector_mask(mask) -> torch.Tensor:
-    """The sector mask as ``bool (H, W)`` (the chain carries it as ``(1, H, W)``)."""
-    if isinstance(mask, MetaTensor):
-        mask = mask.as_tensor()
-    return torch.as_tensor(mask).to(torch.float32)[0] > 0.5
-
-
-def clip_cycle_item(d: dict) -> dict:
-    """Cycle item of the ``chain`` paths (val and train/chain).
-
-    ``{"image": (9, H, W) float32 in [0, 1], "mask": (9, H, W) bool (one sector, shared by
-    the nine frames), "label", "frame_indices", "angle_targets" float32[8],
-    "angle_target_source", "heart_rate", "fps", "heart_rate_source", "frame_time_source"}``.
-    """
-    clip, _ = clip_and_label(d)
-    return {
-        "image": clip,
-        "mask": _sector_mask(d["mask"]).expand(CYCLE_FRAMES, -1, -1),
-        **_cycle_common(d),
-    }
-
-
-def clip_cycle_raw(d: dict) -> dict:
-    """Cycle item of the ``buffer`` path: the whole uint8 clip, nine frames not yet gathered.
-
-    ``{"image": uint8 (N, H, W), "mask": bool (H, W), ...}`` with the common keys of
-    :func:`_cycle_common`; :func:`collate_cycle_clips` gathers the nine frames of every clip.
-    """
-    clip = d["image"]
-    if isinstance(clip, MetaTensor):
-        clip = clip.as_tensor()
-    return {"image": clip, "mask": _sector_mask(d["mask"]), **_cycle_common(d)}
-
-
-def collate_cycle_clips(batch: list) -> dict:
-    """Collate raw cycle items (the ``buffer`` path): the nine frames gathered per clip by NumPy.
-
-    A preallocated ``uint8 (B, 9, H, W)`` array is filled with ``clip[frame_indices]`` of every
-    item -- ``item["image"]`` is the cached clip seen through ``MetaTensor.as_tensor().numpy()``,
-    a zero-copy view -- and each array becomes a tensor with one ``torch.from_numpy``: the
-    image, the ``(B, H, W)`` masks, the frame indices and the angle targets. Labels are collated
-    like :func:`collate_cine_batches` does.
-
-    Relies on a MONAI implementation detail: with ``copy_cache=False`` the cache dataset hands
-    out the cached arrays themselves (nothing after the cache boundary mutates them), so the
-    views read the cache's memory. A MONAI version that copies on access would still give the
-    same values, only slower.
-    """
-    height, width = batch[0]["image"].shape[-2:]
-    images = np.empty((len(batch), CYCLE_FRAMES, height, width), dtype=np.uint8)
-    for position, item in enumerate(batch):
-        clip = item["image"]
-        if isinstance(clip, MetaTensor):
-            clip = clip.as_tensor()
-        images[position] = clip.numpy()[np.asarray(item["frame_indices"], dtype=np.int64)]
-    masks = np.stack([np.asarray(item["mask"]) for item in batch])
-    indices = np.stack([np.asarray(item["frame_indices"], dtype=np.int64) for item in batch])
-    targets = np.stack([np.asarray(item["angle_targets"], dtype=np.float32) for item in batch])
-    return {
-        "image": torch.from_numpy(images),
-        "mask": torch.from_numpy(masks),
-        "frame_indices": torch.from_numpy(indices),
-        "angle_targets": torch.from_numpy(targets),
-        "label": _collate_labels([item.get("label") for item in batch]),
-        "angle_target_source": [item["angle_target_source"] for item in batch],
-        "heart_rate_source": [item["heart_rate_source"] for item in batch],
-        "frame_time_source": [item["frame_time_source"] for item in batch],
-        "heart_rate": torch.tensor([item["heart_rate"] for item in batch], dtype=torch.float32),
-        "fps": torch.tensor([item["fps"] for item in batch], dtype=torch.float32),
-    }
 
 
 def build_transform_chain(
@@ -1072,8 +842,6 @@ def make_cached_dataset(
     num_replace_workers: int = 1,
     seed: int = 42,
     runtime_cache: bool = False,
-    clip_store: ClipStore | None = None,
-    cached: int = 0,
 ) -> Dataset:
     """Wrap the raw dataset and its chain in MONAI's ``CacheDataset`` (``replace_rate == 0``)
     or ``SmartCacheDataset`` (``replace_rate > 0``).
@@ -1093,16 +861,10 @@ def make_cached_dataset(
     access (demo / debug runs: instant start, no memory for cached clips, at the cost of
     re-decoding every clip on every access).
 
-    ``clip_store`` with ``cached > 0`` puts the first ``cached`` transforms -- the part the
-    cache holds -- behind a :class:`~echocg_osc.clipstore.FromClipStore`: a clip the store
-    has is not decoded again, one it lacks is decoded and stored for the next run.
-
     ``chain`` may be a list of transforms or an already composed ``Compose``; it is never
     wrapped in a second ``Compose`` -- a nested one counts as ``Randomizable`` itself, which
     would move the cache boundary in front of everything and re-run the whole chain per access.
     """
-    if clip_store is not None and cached > 0:
-        chain = serve_from_store(list(chain), clip_store, int(cached))
     transform = chain if isinstance(chain, Compose) else Compose(chain)
     if cache_rate <= 0:
         dataset = MonaiDataset(data=raw, transform=transform)
@@ -1221,137 +983,3 @@ def compose_cached_dataset(
         seed=seed,
         runtime_cache=runtime_cache,
     )
-
-
-# ----- the cardiac-cycle chain of the GAN --------------------------------------------------------
-def build_cycle_chain(
-    split: str,
-    image_size: int,
-    *,
-    sector: SectorConfig | None = None,
-    default_heart_rate: float = 65.0,
-    default_fps: float = 30.0,
-    buffer: bool = False,
-    seed: int = 0,
-) -> list:
-    """The preprocessing chain of the cycle GAN (dicts in, dicts out).
-
-    Common part: pydicom read with the sector mask -> grayscale -> mask -> pad to a square ->
-    resize (the mask by nearest neighbour) -> resize -> uint8 cast. A cache dataset therefore
-    holds the whole clip ``(N, image_size, image_size)`` uint8 with its ``(1, image_size,
-    image_size)`` mask and every key of the datalist entry.
-
-    - val: ``SelectCycleFramesd`` -> intensity scale -> tensors -> :func:`clip_cycle_item`
-      (nothing is random: the entire chain is cached, nine scaled frames per clip);
-    - train, ``chain``: ``RandSelectCycleFramesd`` -> intensity scale -> tensors ->
-      :func:`clip_cycle_item` (the nine frames are gathered per access, before the collate);
-    - train, ``buffer``: ``RandSelectCycleFramesd(select_frames=False)`` -> :func:`clip_cycle_raw`
-      (the item keeps the whole clip; :func:`collate_cycle_clips` gathers the frames).
-
-    *seed* seeds the random selector here, so the chain is reproducible even under a plain
-    dataset; :func:`make_cached_dataset` seeds it again once the cache dataset is built.
-    """
-    if split not in ("train", "val"):
-        raise ValueError(f"split must be train or val for the cycle chain, got {split!r}")
-    if buffer and split != "train":
-        raise ValueError("the buffer path is a train path")
-    image_size = int(image_size)
-    keys = ("image", "mask")
-    timing = {"default_heart_rate": float(default_heart_rate), "default_fps": float(default_fps)}
-    chain: list = [
-        LoadImaged(
-            keys="image", reader=DicomCineReader(with_mask=True, sector=sector), image_only=False
-        ),
-        ToGrayscaled(keys="image"),
-        SectorMaskd(keys="image"),
-        PadToSquared(keys=keys),
-        Resized(keys="mask", spatial_size=(image_size, image_size), mode="nearest"),
-        Resized(keys="image", spatial_size=(image_size, image_size)),
-        CastToTyped(keys="image", dtype=np.dtype(np.uint8)),
-    ]
-    scale = ScaleIntensityRanged(
-        keys="image", a_min=0.0, a_max=255.0, b_min=0.0, b_max=1.0, clip=True
-    )
-    if split == "val":
-        chain += [
-            SelectCycleFramesd("image", **timing),
-            scale,
-            ToTensord(keys=keys),
-            Lambda(clip_cycle_item),
-        ]
-    elif buffer:
-        chain += [
-            RandSelectCycleFramesd("image", select_frames=False, **timing),
-            Lambda(clip_cycle_raw),
-        ]
-    else:
-        chain += [
-            RandSelectCycleFramesd("image", **timing),
-            scale,
-            ToTensord(keys=keys),
-            Lambda(clip_cycle_item),
-        ]
-    if split == "train":
-        next(t for t in chain if isinstance(t, RandSelectCycleFramesd)).set_random_state(
-            seed=int(seed)
-        )
-    return chain
-
-
-def compose_cycle_dataset(
-    raw: Dataset,
-    *,
-    split: str,
-    image_size: int,
-    default_heart_rate: float = 65.0,
-    default_fps: float = 30.0,
-    buffer: bool = False,
-    cache_rate: float = 1.0,
-    cache_num: int | None = None,
-    replace_rate: float = 0.0,
-    num_workers: int = 0,
-    num_replace_workers: int = 1,
-    seed: int = 42,
-    runtime_cache: bool = False,
-    sector: SectorConfig | None = None,
-    stores: ClipStores | None = None,
-) -> Dataset:
-    """One split's cached cycle dataset: :func:`build_cycle_chain` and :func:`make_cached_dataset`.
-
-    *raw* must already carry cine timing (``echocg_osc.cine.with_cine_timing``): every entry
-    holds one cycle. ``replace_rate > 0`` selects the smart cache (``cache_num`` clips in a
-    seeded random order, a share of them swapped per cache epoch). *stores* (optional) keeps
-    the clips of the chain's cached part on disk (:mod:`echocg_osc.clipstore`).
-    """
-    chain = build_cycle_chain(
-        split,
-        int(image_size),
-        sector=sector,
-        default_heart_rate=default_heart_rate,
-        default_fps=default_fps,
-        buffer=buffer,
-        seed=int(seed),
-    )
-    return make_cached_dataset(
-        raw,
-        chain,
-        cache_rate=cache_rate,
-        cache_num=cache_num,
-        replace_rate=replace_rate,
-        num_workers=num_workers,
-        num_replace_workers=num_replace_workers,
-        seed=seed,
-        runtime_cache=runtime_cache,
-        clip_store=(
-            stores.for_chain(
-                "cycle", chain[:CYCLE_CACHED_TRANSFORMS], image_size=int(image_size), sector=sector
-            )
-            if stores is not None
-            else None
-        ),
-        cached=CYCLE_CACHED_TRANSFORMS,
-    )
-
-
-#: Transforms of the cycle chain before its first random one: what a cache (and a clip store) holds.
-CYCLE_CACHED_TRANSFORMS = 7
