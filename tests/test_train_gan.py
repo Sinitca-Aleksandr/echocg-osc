@@ -419,6 +419,9 @@ def test_a_run_with_two_frames_per_clip_has_no_cycle_term(gan_factory, tmp_path)
     assert all(r["train_scale_cycle"] == 1.0 for r in records)
     config = load_run_config(trainer.paths.root, "final.pt").gan
     assert config.frames_per_clip == 2 and config.batch_clips == 3 and config.val_batch_clips == 16
+    # the monitoring line is written for a step without a cycle term (it names it "-")
+    lines = [line for line in _log(trainer).splitlines() if " INFO step " in line]
+    assert lines and all(" cycle - | D acc real " in line for line in lines)
 
 
 def test_env_and_log_report_the_data(gan_factory, tmp_path):

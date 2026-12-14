@@ -561,6 +561,11 @@ def _fmt(value) -> str:
     return "-" if value is None else f"{value:.3f}"
 
 
+def _fixed(value, digits: int = 4) -> str:
+    """A float at *digits*; ``-`` for a term the step did not read (a null in the record)."""
+    return "-" if value is None else f"{value:.{digits}f}"
+
+
 def default_run_name(cfg: Config) -> str:
     """``gan-full-{mnv4|mvit|r18|efb0}-lam{lambda:g}`` of a configuration."""
     tag = RUN_TAGS.get(cfg.backbone, cfg.backbone)
@@ -1543,7 +1548,7 @@ class GanTrainer:
         )
         self.logger.info(
             "step %6d/%d r=%3d %s %d/%d alpha %.3f | L_D %.4f L_G %.4f L_E %.4f rec %.4f "
-            "l1 %.4f cycle %.4f | D acc real %.3f fake %.3f | grad E %.3f G %.3f D %.3f | "
+            "l1 %.4f cycle %s | D acc real %.3f fake %.3f | grad E %.3f G %.3f D %.3f | "
             "wait %.0f%% %.3f s/step | val rec %.4f l1 %.4f proto %s | cycle flat %.3f rad %.3f "
             "ang %.1f clo %.3f rel %s%s",
             self.step,
@@ -1558,7 +1563,7 @@ class GanTrainer:
             record["train_l_e"],
             record["train_l_rec"],
             record["train_l1"],
-            record["train_cycle"],
+            _fixed(record["train_cycle"]),
             record["train_d_acc_real"],
             record["train_d_acc_fake"],
             record["train_grad_e"],
