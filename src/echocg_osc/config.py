@@ -168,14 +168,19 @@ class GanConfig(BaseModel):
     """Hyperparameters of the progressive GAN with the cardiac-cycle constraint (``train-gan``).
 
     The number of cycle frames (nine: eight phase steps and the closing frame) is a constant of
-    :mod:`echocg_osc.cine`, not a field: the losses are written against it.
+    :mod:`echocg_osc.cine`, not a field: the losses are written against it. A training step
+    may take fewer of them from each clip (``frames_per_clip``, with the cycle loss off) and
+    so hold more clips: the nine frames of one clip share the view, the patient and the probe,
+    and a batch of sixteen clips is sixteen scenes to every BatchNorm of the run.
     """
 
     model_config = {"extra": "forbid"}
 
     resolutions: tuple[int, ...] = (14, 28, 56, 112, 224)  # generator / discriminator levels
     widths: tuple[int, ...] = (256, 128, 64, 32, 16)  # channels per resolution, low to high
-    batch_clips: int = Field(16, ge=1)  # clips per step: 9 frames each
+    batch_clips: int = Field(16, ge=1)  # clips per training step
+    frames_per_clip: int = Field(9, ge=1, le=9)  # of a clip's cycle frames, drawn at random
+    val_batch_clips: int = Field(16, ge=1)  # clips per validation batch, nine frames each
     steps_fade: int = Field(4000, ge=1)  # optimizer steps of a fade-in segment
     steps_stab: int = Field(7000, ge=1)  # optimizer steps of a stabilisation segment
     lambda_cycle: float = Field(1.0, ge=0.0)  # weight of the cycle loss in the encoder loss
@@ -228,6 +233,11 @@ class GanConfig(BaseModel):
             b != 2 * a for a, b in zip(self.resolutions[:-1], self.resolutions[1:], strict=True)
         ):
             raise ValueError("each resolution must be twice the previous one")
+        if self.lambda_cycle > 0.0 and self.frames_per_clip < 9:
+            raise ValueError(
+                "the cycle loss needs the nine frames of a clip: frames_per_clip = 9, or "
+                "lambda_cycle = 0"
+            )
         return self
 
 

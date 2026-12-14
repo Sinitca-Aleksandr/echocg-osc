@@ -8,10 +8,12 @@ no ``best.pt``.
 
 One optimizer step
 ------------------
-The real frames for the discriminator and the reconstruction target are the nine cycle frames
-of every clip of the batch, downsampled to the current resolution by area interpolation (the
-sector mask by nearest neighbour). ``z`` is one vector per frame from a generator of its own,
-one set per step.
+The real frames for the discriminator and the reconstruction target are cycle frames of every
+clip of the batch -- nine per clip, or ``gan.frames_per_clip`` of them drawn at random when
+the cycle loss is off, so that a step of ``gan.batch_clips`` clips holds more scenes for the
+same number of frames (nine frames of one clip share the view, the patient and the probe) --
+downsampled to the current resolution by area interpolation (the sector mask by nearest
+neighbour). ``z`` is one vector per frame from a generator of its own, one set per step.
 
 1. **D**: ``L_D = BCE(D(x), 1) + BCE(D(G(z)), 0)`` -- or the hinge loss with
    ``gan.gan_loss = hinge`` -- Adam, ``gan.lr_discriminator``.
@@ -207,13 +209,15 @@ VAL_CYCLE_KEYS = (
 # ----- batch -----------------------------------------------------------------------------------
 @dataclass(frozen=True)
 class CycleBatch:
-    """One collated cycle batch, prepared for a resolution: ``N = B * 9`` frames."""
+    """One collated cycle batch, prepared for a resolution: ``N = B * F`` frames, ``F`` of
+    them taken from each clip."""
 
     x: torch.Tensor  # [N, 3, S, S]: encoder input
     target: torch.Tensor  # [N, 1, r, r] in [0, 1]: real frames for D and the reconstruction
     mask: torch.Tensor  # [N, 1, r, r] bool: sector mask
     targets: torch.Tensor  # [B, 8]: phase targets in radians
     n_clips: int
+    frames_per_clip: int
 
 
 def prepare_cycle_batch(
@@ -222,17 +226,33 @@ def prepare_cycle_batch(
     std: torch.Tensor,
     device: torch.device,
     resolution: int,
+    frames_per_clip: int = 9,
+    generator: torch.Generator | None = None,
 ) -> CycleBatch:
     """Move a collated cycle batch to *device* and build the tensors of one resolution.
 
-    ``x`` is ``[B*9, 3, S, S]`` normalised for the encoder; the uint8 frames of the ``buffer``
-    path are scaled here (``/ 255``: bit for bit what ``ScaleIntensityRanged`` does).
+    ``x`` is ``[B*F, 3, S, S]`` normalised for the encoder; the uint8 frames of the ``buffer``
+    path are scaled here (``/ 255``: bit for bit what ``ScaleIntensityRanged`` does). With
+    *frames_per_clip* below nine, that many of a clip's cycle frames are drawn at random from
+    *generator*, per clip, before the move: a step then holds more clips for the same number
+    of frames.
     """
-    frames = batch["image"].to(device, non_blocking=True)
+    frames = batch["image"]
+    n_clips, n_frames, size, _ = frames.shape
+    mask = batch["mask"]
+    if frames_per_clip < n_frames:
+        chosen = torch.argsort(torch.rand(n_clips, n_frames, generator=generator), dim=1)[
+            :, :frames_per_clip
+        ]
+        rows = torch.arange(n_clips)[:, None]
+        frames = frames[rows, chosen]
+        if mask.dim() == 4:  # the chain path: one sector per frame
+            mask = mask[rows, chosen]
+    frames = frames.to(device, non_blocking=True)
     if frames.dtype == torch.uint8:
         frames = frames.float() / 255.0
-    n_clips, n_frames, size, _ = frames.shape
-    mask = batch["mask"].to(device, non_blocking=True)
+    n_frames = frames.shape[1]
+    mask = mask.to(device, non_blocking=True)
     if mask.dim() == 3:  # the buffer path: one (H, W) sector per clip
         mask = mask[:, None].expand(-1, n_frames, -1, -1)
     flat = frames.reshape(n_clips * n_frames, 1, size, size)
@@ -243,6 +263,7 @@ def prepare_cycle_batch(
         mask=G.downsample_mask(flat_mask, resolution),
         targets=batch["angle_targets"].to(device, non_blocking=True).float(),
         n_clips=n_clips,
+        frames_per_clip=n_frames,
     )
 
 
@@ -613,6 +634,8 @@ class GanTrainer:
         self.train_loader: DataLoader | None = None
         self.val_loader: DataLoader | None = None
         self.loader_generator = self.z_generator = self.samples_generator = None
+        # the cycle frames a step takes from each clip (gan.frames_per_clip below nine)
+        self.frame_generator = loader_generator(derive_seed(cfg.seed, "gan-frames"))
         self.mean = self.std = None
         self.sample_z: torch.Tensor | None = None
         self.sample_items: list[dict] = []
@@ -816,7 +839,7 @@ class GanTrainer:
         )
         self.val_loader = DataLoader(
             self.val_dataset,
-            batch_size=cfg.gan.batch_clips,
+            batch_size=cfg.gan.val_batch_clips,
             shuffle=False,
             num_workers=0,
             collate_fn=X.collate_cine_batches,
@@ -943,6 +966,7 @@ class GanTrainer:
                 "gauss_next": python[2],
             },
             "loader": self.loader_generator.get_state(),
+            "frames": self.frame_generator.get_state(),  # the frames a step draws per clip
             "z": self.z_generator.get_state(),
             "samples": self.samples_generator.get_state(),
             "chain": [
@@ -961,6 +985,8 @@ class GanTrainer:
             (int(py["version"]), tuple(int(k) for k in py["keys"].tolist()), py["gauss_next"])
         )
         self.loader_generator.set_state(saved["loader"].cpu())
+        if "frames" in saved:  # runs saved before frames_per_clip drew from a generator of its own
+            self.frame_generator.set_state(saved["frames"].cpu())
         self.z_generator.set_state(saved["z"].cpu())
         self.samples_generator.set_state(saved["samples"].cpu())
         for transform, state in zip(
@@ -1000,7 +1026,13 @@ class GanTrainer:
         cfg, generator, discriminator = self.cfg, self.generator, self.discriminator
         t0 = time.perf_counter()
         prepared = prepare_cycle_batch(
-            batch, self.mean, self.std, self.device, cfg.gan.resolutions[level]
+            batch,
+            self.mean,
+            self.std,
+            self.device,
+            cfg.gan.resolutions[level],
+            cfg.gan.frames_per_clip,
+            self.frame_generator,
         )
         data_s = fetch_s + time.perf_counter() - t0
         self.encoder.train()
@@ -1029,11 +1061,17 @@ class GanTrainer:
         for _ in range(cfg.gan.enc_gen_rounds):
             with T.autocast_context(self.device, cfg):
                 mu, _ = self.encoder(prepared.x)
-            h = mu.float().view(prepared.n_clips, cine.CYCLE_FRAMES, -1)
+            h = mu.float().view(prepared.n_clips, prepared.frames_per_clip, -1)
             fake_h = generator(h.flatten(0, 1), level, alpha)
             rec, empty = G.masked_mse(fake_h, prepared.target, prepared.mask)
             l1 = G.l1_loss(fake_h, prepared.target)
-            breakdown, cycle = G.cycle_loss(h, prepared.targets)
+            # the cycle loss reads the nine frames of a clip; a step that takes fewer of them
+            # has no cycle term (the configuration allows it only with a weight of zero)
+            breakdown, cycle = (
+                G.cycle_loss(h, prepared.targets)
+                if prepared.frames_per_clip == cine.CYCLE_FRAMES
+                else (None, None)
+            )
             d_fake_h = discriminator(fake_h, level, alpha)
             acc_fake_h += (d_fake_h > 0).float().mean().detach()
             if cfg.gan.balance_grads is None:
@@ -1091,6 +1129,9 @@ class GanTrainer:
                 nn.utils.clip_grad_norm_(self._generator_params, cfg.gan.grad_clip_g)
             self.opt_g.step()
             mask_empty = empty.float() if mask_empty is None else mask_empty + empty.float()
+            # a term that was not read (the cycle of a step with fewer than nine frames per
+            # clip) sums to NaN and reaches the record as null
+            missing = torch.full((), float("nan"), device=self.device)
             for key, value in (
                 ("l_g", l_g),
                 ("l_e", l_e),
@@ -1102,13 +1143,18 @@ class GanTrainer:
                 ("scale_adv_e", scale_adv_e),
                 ("scale_cycle", scale_cycle),
             ):
-                totals[key] += (
-                    value.detach()
-                    if torch.is_tensor(value)
-                    else torch.tensor(value, device=self.device)
-                )
+                if value is None:  # the cycle of a step with fewer than nine frames per clip
+                    totals[key] += missing
+                else:
+                    totals[key] += (
+                        value.detach()
+                        if torch.is_tensor(value)
+                        else torch.tensor(value, device=self.device)
+                    )
             for key in ("plane", "radius", "angle", "close"):
-                totals[f"cycle_{key}"] += getattr(breakdown, key)
+                totals[f"cycle_{key}"] += (
+                    getattr(breakdown, key) if breakdown is not None else missing
+                )
 
         rounds = cfg.gan.enc_gen_rounds
         step_s = time.perf_counter() - t0
@@ -1539,7 +1585,7 @@ class GanTrainer:
         (:func:`render_gan_sheet`: BatchNorm statistics per path)."""
         cfg = self.cfg
         batches = self._validation_batches(level)
-        width = cfg.gan.batch_clips * cine.CYCLE_FRAMES
+        width = cfg.gan.batch_clips * cfg.gan.frames_per_clip  # the frames of a training step
         prior = [
             torch.randn(width, cfg.latent_dim, generator=self.samples_generator).to(self.device)
             for _ in range(4)

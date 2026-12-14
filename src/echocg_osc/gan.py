@@ -329,7 +329,7 @@ def clip_term(term: torch.Tensor, cap: float | None) -> torch.Tensor:
 def encoder_loss(
     rec: torch.Tensor,
     d_fake_h: torch.Tensor,
-    cycle: torch.Tensor,
+    cycle: torch.Tensor | None,
     lambda_cycle: float,
     l1: torch.Tensor | None = None,
     lambda_l1: float = 0.0,
@@ -340,12 +340,12 @@ def encoder_loss(
 
     With *clip* the two non-reconstruction terms (adversarial, cycle) go through
     :func:`clip_term`: the reconstruction terms dominate until they are under the cap.
+    *cycle* is ``None`` when a step takes fewer than the nine frames of a clip: the cycle
+    loss cannot be read then, and the configuration allows it only with a weight of zero.
     """
-    total = (
-        rec
-        + clip_term(generator_term(d_fake_h, mode), clip)
-        + clip_term(float(lambda_cycle) * cycle, clip)
-    )
+    total = rec + clip_term(generator_term(d_fake_h, mode), clip)
+    if cycle is not None:
+        total = total + clip_term(float(lambda_cycle) * cycle, clip)
     if l1 is not None and float(lambda_l1) > 0.0:
         total = total + float(lambda_l1) * l1
     return total
@@ -393,7 +393,7 @@ def balance_scale(
 def balanced_encoder_loss(
     rec: torch.Tensor,
     d_fake_h: torch.Tensor,
-    cycle: torch.Tensor,
+    cycle: torch.Tensor | None,
     lambda_cycle: float,
     h: torch.Tensor,
     kappa: float,
@@ -408,18 +408,25 @@ def balanced_encoder_loss(
     times the gradient of the reconstruction terms (masked MSE, auxiliary L1) towards ``h``.
     A cap on the loss *value* cannot do this: a term can be small in value and dominate the
     gradient by orders of magnitude - what drives the encoder into a collapsed cycle.
-    Returns ``(loss, scale_adversarial, scale_cycle)``, the scales detached.
+    Returns ``(loss, scale_adversarial, scale_cycle)``, the scales detached; the scale of a
+    cycle term that is ``None`` (a step with fewer than nine frames per clip) reads 1.
     """
     reconstruction = rec
     if l1 is not None and float(lambda_l1) > 0.0:
         reconstruction = reconstruction + float(lambda_l1) * l1
     grad_reference = torch.autograd.grad(reconstruction, h, retain_graph=True)[0]
-    scaled, scales = [], []
-    for term in (generator_term(d_fake_h, mode), float(lambda_cycle) * cycle):
+    scaled, scales = [None, None], [None, None]
+    terms = [generator_term(d_fake_h, mode), None if cycle is None else float(lambda_cycle) * cycle]
+    for index, term in enumerate(terms):
+        if term is None:
+            scaled[index], scales[index] = (
+                torch.zeros((), device=h.device),
+                torch.ones((), device=h.device),
+            )
+            continue
         grad_term = torch.autograd.grad(term, h, retain_graph=True)[0]
         scale = balance_scale(grad_term, grad_reference, kappa)
-        scaled.append(term * scale)
-        scales.append(scale)
+        scaled[index], scales[index] = term * scale, scale
     return reconstruction + scaled[0] + scaled[1], scales[0], scales[1]
 
 

@@ -348,6 +348,79 @@ def test_the_generator_gradient_is_clipped_when_asked(gan_factory, tmp_path):
     assert max(norms) <= 1.0e-3 * (1.0 + 1e-4)  # what reaches Adam is the clipped gradient
 
 
+def test_a_step_can_take_fewer_frames_from_each_clip():
+    from echocg_osc.train_gan import prepare_cycle_batch
+
+    generator = torch.Generator().manual_seed(0)
+    image = torch.arange(2 * 9 * 4 * 4, dtype=torch.float32).reshape(2, 9, 4, 4)
+    batch = {
+        "image": image,
+        "mask": torch.arange(1, 10).reshape(1, 9, 1, 1).expand(2, 9, 4, 4).contiguous(),
+        "angle_targets": torch.zeros(2, 8),
+    }
+    zero, unit, cpu = torch.zeros(3), torch.ones(3), torch.device("cpu")
+    whole = prepare_cycle_batch(batch, zero, unit, cpu, 4)
+    assert whole.x.shape == (18, 3, 4, 4) and whole.frames_per_clip == 9
+    assert whole.targets.shape == (2, 8) and whole.mask.shape == (18, 1, 4, 4)
+    state = generator.get_state().clone()
+    assert torch.equal(
+        prepare_cycle_batch(batch, zero, unit, cpu, 4, generator=generator).x, whole.x
+    )
+    assert torch.equal(generator.get_state(), state)  # the nine frames draw nothing
+    clips = whole.x.reshape(2, 9, 3, 4, 4)
+    masks = whole.mask.reshape(2, 9, 4, 4)
+    drawn = set()
+    for _ in range(12):
+        part = prepare_cycle_batch(batch, zero, unit, cpu, 4, 2, generator)
+        assert part.x.shape == (4, 3, 4, 4) and part.n_clips == 2 and part.frames_per_clip == 2
+        assert part.mask.shape == (4, 1, 4, 4) and part.targets.shape == (2, 8)
+        for clip in range(2):
+            for frame in range(2):
+                row = part.x.reshape(2, 2, 3, 4, 4)[clip, frame]
+                index = int(row[0, 0, 0]) // 16 - 9 * clip  # the first pixel names the frame
+                assert torch.equal(row, clips[clip, index])
+                assert torch.equal(part.mask.reshape(2, 2, 4, 4)[clip, frame], masks[clip, index])
+                drawn.add(index)
+    assert len(drawn) > 4  # the choice varies from draw to draw
+
+
+def test_a_run_with_two_frames_per_clip_has_no_cycle_term(gan_factory, tmp_path):
+    trainer = gan_factory(
+        tmp_path,
+        "gan-two-frames",
+        **{
+            "gan.frames_per_clip": 2,
+            "gan.batch_clips": 3,
+            "gan.lambda_cycle": 0.0,
+            "gan.balance_grads": 1.0,
+        },
+    )
+    active, widths = [False], []  # the frames of every encoder pass inside a training step
+    trainer.setup()
+    handle = trainer.encoder.register_forward_pre_hook(
+        lambda module, args: widths.append(args[0].shape[0]) if active[0] else None
+    )
+    step = trainer.train_step
+
+    def traced(batch, level, alpha, fetch_s=0.0):
+        active[0] = True
+        try:
+            return step(batch, level, alpha, fetch_s)
+        finally:
+            active[0] = False
+
+    trainer.train_step = traced
+    trainer.fit()
+    handle.remove()
+    assert widths and set(widths) == {6}  # three clips, two frames each, at every encoder pass
+    records = _lines(trainer.paths.metrics)
+    assert all(r["train_cycle"] is None and r["train_cycle_plane"] is None for r in records)
+    assert all(r["train_l_rec"] is not None and r["train_l_e"] is not None for r in records)
+    assert all(r["train_scale_cycle"] == 1.0 for r in records)
+    config = load_run_config(trainer.paths.root, "final.pt").gan
+    assert config.frames_per_clip == 2 and config.batch_clips == 3 and config.val_batch_clips == 16
+
+
 def test_env_and_log_report_the_data(gan_factory, tmp_path):
     trainer = gan_factory(tmp_path, "gan-env")
     trainer.fit()

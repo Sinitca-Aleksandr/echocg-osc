@@ -284,6 +284,23 @@ def test_hinge_losses_match_their_formulas_and_stop_at_the_margin():
         G.discriminator_loss(d_real, d_fake_z, "wgan")
 
 
+def test_the_encoder_losses_do_without_a_cycle_term():
+    rec, d_fake_h = torch.tensor(0.7), torch.tensor([-0.5, 1.5])
+    without = G.encoder_loss(rec, d_fake_h, None, 0.0)
+    assert float(without) == pytest.approx(0.7 + float(G.generator_term(d_fake_h)))
+    h = torch.randn(2, CYCLE_FRAMES, 8, requires_grad=True)
+    _, cycle = G.cycle_loss(2.0 * h + 1.0, torch.zeros(2, CYCLE_INTERVALS))
+    balanced, scale_adv, scale_cycle = G.balanced_encoder_loss(
+        (h**2).mean(), h.sum(dim=(1, 2)), None, 0.0, h, 0.5
+    )
+    whole, scale_adv_whole, scale_cycle_whole = G.balanced_encoder_loss(
+        (h**2).mean(), h.sum(dim=(1, 2)), cycle, 0.0, h, 0.5
+    )
+    assert float(scale_cycle) == 1.0 == float(scale_cycle_whole)  # a term of weight zero
+    assert float(balanced) == pytest.approx(float(whole))
+    assert float(scale_adv) == pytest.approx(float(scale_adv_whole))
+
+
 def test_adversarial_losses_match_their_formulas():
     d_real = torch.tensor([2.0, -1.0])
     d_fake_z = torch.tensor([0.5, 3.0])

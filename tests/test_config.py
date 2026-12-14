@@ -167,6 +167,19 @@ def test_default_gan_section_is_valid_and_checks_its_resolutions():
         Config.model_validate({"gan": {"default_heart_rate": 300.0}, "_env_file": None})
     with pytest.raises(pydantic.ValidationError, match="greater than or equal to 0"):
         Config.model_validate({"gan": {"lambda_l1": -1.0}, "_env_file": None})
+    # fewer than nine frames per clip only with the cycle loss off
+    assert (
+        Config.model_validate(
+            {"gan": {"lambda_cycle": 0.0, "frames_per_clip": 2}, "_env_file": None}
+        ).gan.frames_per_clip
+        == 2
+    )
+    with pytest.raises(pydantic.ValidationError, match="nine frames of a clip"):
+        Config.model_validate(
+            {"gan": {"lambda_cycle": 1.0, "frames_per_clip": 2}, "_env_file": None}
+        )
+    with pytest.raises(pydantic.ValidationError, match="less than or equal to 9"):
+        Config.model_validate({"gan": {"frames_per_clip": 10}, "_env_file": None})
     assert (
         Config.model_validate({"gan": {"lambda_l1": 1.5}, "_env_file": None}).gan.lambda_l1 == 1.5
     )
@@ -192,6 +205,7 @@ def test_shipped_gan_yaml_loads():
         16,
     )
     assert cfg.gan.batch_clips == 16 and cfg.gan.enc_gen_rounds == 2
+    assert cfg.gan.frames_per_clip == 9 and cfg.gan.val_batch_clips == 16  # nine frames each
     assert cfg.gan.steps_fade == 4000 and cfg.gan.steps_stab == 7000
     assert cfg.gan.lambda_cycle == 1.0 and cfg.gan.adam_betas == (0.5, 0.999)
     assert cfg.gan.lambda_l1 == 0.0 and cfg.gan.clip_non_mse is None

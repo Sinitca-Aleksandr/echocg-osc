@@ -91,7 +91,10 @@ which leaves the discriminator nothing to gain beyond one unit of margin),
 `gan.upsample_previous` (`nearest` or `bilinear`: how a fade-in doubles the image of the
 previous level), `gan.freeze_old_steps` (the generator's blocks of the previous levels stay
 frozen for the first that many steps of a level, from its fade-in on) and `gan.grad_clip_g`
-(the norm the generator's gradient is clipped at).
+(the norm the generator's gradient is clipped at). A training step takes nine cycle frames from
+each of `gan.batch_clips` clips; with the cycle loss off it may take `gan.frames_per_clip` of
+them at random and so hold more clips for the same number of frames (72 clips of 2 frames see
+4.5 times the scenes of 16 of 9); the validation keeps `gan.val_batch_clips` clips of nine.
 
 ## Datasets (MONAI)
 

@@ -38,6 +38,9 @@ every level (0 = it starts at the peak) and settles to gan.lr_generator over its
 frozen for the first N steps of every level, its fade-in and beyond it (gan.freeze_old_steps);
 -ClipG clips the generator's gradient at that norm (gan.grad_clip_g). Unspoken, all four
 stay off.
+-BatchClips N and -Frames N set the composition of a training step (gan.batch_clips,
+gan.frames_per_clip): N clips of N cycle frames each; fewer than nine frames only with the cycle
+loss off.
 
 .EXAMPLE
 .\scripts\run_gan.ps1 -Stage Pool
@@ -70,6 +73,8 @@ param(
     [ValidateSet('none', 'nearest', 'bilinear')] [string]$Upsample = 'none',
     [int]$FreezeSteps = 0,
     [double]$ClipG = 0,
+    [int]$BatchClips = 16,
+    [ValidateRange(1, 9)] [int]$Frames = 9,
     [switch]$Resume,
     [switch]$Force,
     [switch]$RefreshIndex,
@@ -165,6 +170,9 @@ try {
     if ($Upsample -ne 'none') { $transition += "gan.upsample_previous=$Upsample" }
     if ($FreezeSteps -gt 0) { $transition += "gan.freeze_old_steps=$FreezeSteps" }
     if ($ClipG -gt 0) { $transition += "gan.grad_clip_g=$(Format-Number $ClipG)" }
+    # the composition of a training step
+    if ($BatchClips -ne 16) { $transition += "gan.batch_clips=$BatchClips" }
+    if ($Frames -ne 9) { $transition += "gan.frames_per_clip=$Frames" }
 
     # ---- Stage Fast: the two sampling profiles ---------------------------------------------
     if ($Stage -eq 'Fast') {
