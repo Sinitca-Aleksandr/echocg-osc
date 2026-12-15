@@ -18,7 +18,6 @@ def export_setup(corpus, split_dir, tiny_backbone):
         frames_per_clip=3,
         windows_per_clip=4,
         seed=0,
-        num_workers=2,
         raw=raw,
     )
     encoder = Encoder(create_backbone("tiny"), latent_dim=8).eval()

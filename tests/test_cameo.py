@@ -5,8 +5,8 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
-from monai.data import CacheDataset
 
+from echocg_osc import transforms as T
 from echocg_osc.cameo import (
     VIEWS,
     CAMEODataset,
@@ -130,39 +130,40 @@ def test_raw_dataset(cameo):
     assert len(test) == 9 and test.skipped_missing == 1
 
 
-def test_build_dataset_val_is_fully_cached(cameo):
+def test_build_dataset_val_is_fully_cached(cameo, tmp_path):
     ds = build_dataset(
-        cameo["root"], cameo["split_csv"], split="test", frames_per_clip=3, image_size=224
+        cameo["root"],
+        cameo["split_csv"],
+        split="test",
+        frames_per_clip=3,
+        image_size=224,
+        cache_dir=tmp_path / "cache",
     )
-    assert isinstance(ds, CacheDataset) and len(ds) == 9
-    assert isinstance(ds._cache[0], tuple)
+    assert isinstance(ds, T.PersistentClipDataset) and len(ds) == 9
     clip, label = ds[0]
     assert clip.shape == (3, 224, 224) and clip.dtype == torch.float32
     assert 0.0 <= float(clip.min()) and float(clip.max()) <= 1.0
     labels = {int(ds[i][1]) for i in range(len(ds))}
     assert labels == set(range(9))  # the extra manifest row with the missing DICOM is skipped
-    a, b = ds[2], ds[2]
+    a, b = ds[2], ds[2]  # the second access is served by the cache file
     assert torch.equal(a[0], b[0]) and a[1] == b[1]
 
 
-def test_build_dataset_train_caches_whole_clip_and_samples_windows(cameo):
+def test_build_dataset_train_chain_random_windows(cameo, tmp_path):
     ds = build_dataset(
         cameo["root"],
         cameo["split_csv"],
         split="train",
         frames_per_clip=3,
         seed=3,
-        num_workers=2,
-    )
-    cached = ds._cache[0]
-    assert (
-        cached["image"].dtype == torch.uint8
-        and cached["image"].ndim == 3
-        and cached["image"].shape[1:] == (224, 224)
     )
     clip, label = ds[0]
     assert clip.shape == (3, 224, 224) and label == ds.data.datalist[0]["label"]
     assert 0.0 <= float(clip.min()) and float(clip.max()) <= 1.0
+    other = build_dataset(
+        cameo["root"], cameo["split_csv"], split="train", frames_per_clip=3, seed=3
+    )
+    assert torch.equal(other[0][0], clip)  # the same seed: the same first window
 
 
 def test_ybr_cine_becomes_grayscale_sector(cameo):

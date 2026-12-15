@@ -1,16 +1,17 @@
-"""Command line interface: split, inspect-masks, index, train, export-embeddings."""
+"""Command line interface: split, inspect-masks, index, train, train-embed, export-embeddings."""
 
 import functools
 import json
 import logging
 from pathlib import Path
-from typing import Annotated, NoReturn
+from typing import Annotated, Literal, NoReturn
 
 import typer
 import yaml
 
 from echocg_osc.config import (
     Config,
+    config_from_stored,
     describe_environment,
     find_repo_root,
     load_config,
@@ -33,6 +34,7 @@ from echocg_osc.splits import (
     role_counts,
 )
 from echocg_osc.train import Trainer, completed_run
+from echocg_osc.train_embed import STAGES, EmbedTrainer
 
 app = typer.Typer(add_completion=False, no_args_is_help=True)
 LOGGER = logging.getLogger("echocg_osc")
@@ -235,7 +237,7 @@ def train(
     ] = None,
     verbose: VerboseOption = False,
 ) -> None:
-    """Train regime (a): a VAE over the MIMIC-IV-ECHO clips (MONAI cache dataset)."""
+    """Train stage 1: the VAE over the MIMIC-IV-ECHO clips (persistent clip cache)."""
     _configure_logging(verbose)
     overrides = {
         k: v
@@ -263,6 +265,69 @@ def train(
     typer.echo(summary)
 
 
+@app.command("train-embed")
+@_refusals_only
+def train_embed_cmd(
+    vae_run: Annotated[
+        str,
+        typer.Option(
+            "--vae-run",
+            help="Name of the stage-1 VAE run whose encoder this stage trains on.",
+        ),
+    ] = "",
+    stage: Annotated[
+        Literal["head", "joint"],
+        typer.Option(
+            "--stage",
+            help="head: the embedding head on the frozen encoder; joint: encoder + head.",
+        ),
+    ] = "head",
+    from_run: Annotated[
+        str | None,
+        typer.Option(
+            "--from",
+            help="Parent run (defaults to --vae-run for head, <vae-run>-head for joint).",
+        ),
+    ] = None,
+    name: Annotated[
+        str | None, typer.Option("--name", help="Run name (defaults to <vae-run>-<stage>).")
+    ] = None,
+    config: ConfigOption = None,
+    device: DeviceOption = "cuda",
+    force: ForceOption = False,
+    set: Annotated[
+        list[str] | None, typer.Option("--set", help="Extra override key=value (repeatable).")
+    ] = None,
+    verbose: VerboseOption = False,
+) -> None:
+    """Train stage 2 (head) or stage 3 (joint): the L2 embedding over the VAE encoder."""
+    _configure_logging(verbose)
+    if stage not in STAGES:
+        _fail(ValueError(f"stage must be one of {STAGES}, got {stage!r}"))
+    if not vae_run:
+        _fail(ValueError("--vae-run is required: the stage-1 VAE run of this embedding"))
+    if stage == "head":
+        parent = from_run or vae_run
+        run_name = name or f"{vae_run}-head"
+    else:
+        parent = from_run or f"{vae_run}-head"
+        run_name = name or f"{vae_run}-joint"
+    cfg = load_config(_base_config(config, "base.yaml"), parse_set(set or []))
+    if _skip_if_trained(cfg, run_name):
+        return
+    root = load_settings().require("dataset_mimic_iv_echo_path")
+    summary = EmbedTrainer(
+        cfg,
+        run_name,
+        stage=stage,
+        from_run=parent,
+        data_root=root,
+        device=device,
+        force=force,
+    ).fit()
+    typer.echo(summary)
+
+
 @app.command("export-embeddings")
 @_refusals_only
 def export_embeddings_cmd(
@@ -283,10 +348,11 @@ def export_embeddings_cmd(
     out: Annotated[Path | None, typer.Option()] = None,
     verbose: VerboseOption = False,
 ) -> None:
-    """Export frame embeddings (posterior means) of a trained run for one split."""
+    """Export frame embeddings (posterior means, or the L2 head projections of stages 2-3)
+    of a trained run for one split."""
     _configure_logging(verbose)
     encoder, payload = load_encoder(run, checkpoint, device)
-    cfg = Config.model_validate(payload["config"])
+    cfg = config_from_stored(payload["config"])
     assert_manifest_disjoint(load_split_manifests(cfg.split_dir))
     root = load_settings().require("dataset_mimic_iv_echo_path")
     raw = MimicEchoDataset(

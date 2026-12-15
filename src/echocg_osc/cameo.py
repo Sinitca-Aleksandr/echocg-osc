@@ -4,11 +4,11 @@ Two layers, coherent with MONAI's dictionary-based pipelines:
 
 - :class:`CAMEODataset` -- raw, split-filtered access by index; each item is a
   ``{"image": <dicom path>, "label": int}`` dict.
-- :func:`build_dataset` -- composes one split's dataset: a MONAI cache dataset
-  consumes the :class:`CAMEODataset` with the FULL preprocessing chain as its
-  transform. It natively caches the outcomes before the first ``Randomizable``
-  transform and runs the rest per access, so items come out as ``(clip (K, H,
-  W) float32 tensor, label int)`` tuples.
+- :func:`build_dataset` -- composes one split's dataset: a MONAI dataset consumes the
+  :class:`CAMEODataset` with the FULL preprocessing chain as its transform. With a
+  ``cache_dir`` the chain runs on a persistent one-file-per-clip cache; without one, every
+  access runs the chain (lazy reader). Items come out as ``(clip (K, H, W) float32 tensor,
+  label int)`` tuples.
 
 Labels are the acquisition-protocol views carried by the dataset folder
 structure and the manifest; the class order is the one shared with
@@ -34,7 +34,7 @@ from torch.utils.data import Dataset
 
 from echocg_osc.config import SectorConfig
 from echocg_osc.taxonomy import VIEW9_NAMES
-from echocg_osc.transforms import compose_cached_dataset
+from echocg_osc.transforms import compose_dataset
 
 VIEWS: tuple[str, ...] = VIEW9_NAMES
 
@@ -324,37 +324,33 @@ def build_dataset(
     image_size: int = 224,
     seed: int = 42,
     frame_stride: int = 1,
-    cache_rate: float = 1.0,
     cache_dtype: str = "uint8",
     with_mask: bool = False,
     augment: bool | None = None,
     windows_per_clip: int = 1,
-    cache_num: int | None = None,
-    replace_rate: float = 0.0,
-    num_workers: int = 0,
-    num_replace_workers: int = 1,
     sector: SectorConfig | None = None,
     raw: CAMEODataset | None = None,
+    cache_dir: Path | str | None = None,
 ) -> Dataset:
-    """Build one split's CAMEO dataset (train/val/test subset).
+    """Build one split's CAMEO dataset (train/test subset).
 
-    A MONAI cache dataset consumes the raw :class:`CAMEODataset` with the full
-    preprocessing chain as its transform. It caches the outcomes before the
-    first Randomizable transform and runs the rest per access: for train the
-    cache holds the whole preprocessed clip ``(N, image_size, image_size)``
-    uint8 with frame selection + augmentation live per ``__getitem__`` (fresh
-    random start); for val/test nothing is random, so the entire chain is
-    cached and items come straight from the cache as ``(clip (K, H, W)
-    float32, label)``. ``with_mask=True`` keeps the sector mask and yields
-    ``{"image", "mask", "label"}`` dictionaries; ``windows_per_clip`` (val/test)
-    stacks that many evenly spaced windows of one clip. ``replace_rate > 0``
-    selects a ``SmartCacheDataset`` of ``cache_num`` whole clips instead of a
-    ``CacheDataset``. Pass ``raw`` to reuse an already built :class:`CAMEODataset`.
+    A MONAI dataset consumes the raw :class:`CAMEODataset` with the full preprocessing chain
+    as its transform. With ``cache_dir`` set, the chain runs on a
+    :class:`~monai.data.PersistentDataset` (one file per clip under
+    ``<cache_dir>/cameo/<split>-<fingerprint>/``): a clip is preprocessed on first use -- for
+    train everything before the random frame selection, for test the entire chain -- and read
+    back from disk on later uses. ``cache_dir=None`` selects no cache: a plain dataset whose
+    lazy reader decodes only the selected frames, per access.
+
+    ``with_mask=True`` keeps the sector mask and yields ``{"image", "mask", "label"}``
+    dictionaries; ``windows_per_clip`` (test) stacks that many evenly spaced windows of one
+    clip. Pass ``raw`` to reuse an already built :class:`CAMEODataset`.
     """
     if raw is None:
         raw = CAMEODataset(data_root, split_csv, split=split, views=views)
-    return compose_cached_dataset(
+    return compose_dataset(
         raw,
+        corpus="cameo",
         split=split,
         image_size=image_size,
         frames_per_clip=frames_per_clip,
@@ -364,11 +360,7 @@ def build_dataset(
         augment=augment,
         windows_per_clip=windows_per_clip,
         sector=sector,
-        cache_rate=cache_rate,
-        cache_num=cache_num,
-        replace_rate=replace_rate,
-        num_workers=num_workers,
-        num_replace_workers=num_replace_workers,
+        cache_dir=cache_dir,
         seed=seed,
     )
 

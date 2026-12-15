@@ -12,26 +12,37 @@ eval_windows_per_clip: 16   # export / offline evaluation
 #max_val_clips: 512         # fast/EDA: same for val; unchecking both keeps the full pipeline
 final_full_eval: false      # once after training: evaluate over the FULL val split (final_eval.json)
 decoder: D2                 # D1 | D2 | D3
-latent_dim: 128
+latent_dim: 256
 beta: 1.0e-3                # KL weight after warm-up (sweep 1e-4, 1e-3, 1e-2)
-kl_warmup_epochs: 5         # linear warm-up of beta
+kl_warmup_epochs: 5         # linear warm-up of beta (runs once, at the start of LR step 1)
 eta: 1.0                    # weight of the SSIM term
 ssim_window: 11             # Gaussian window, sigma 1.5
 batch_size: 64
-lr: 0.0001
+lr: 0.0001                  # base LR of step 1; step i runs at lr * lr_decay**i
 weight_decay: 0.0001
-max_epochs: 50
+lr_steps: 4                 # convergence steps: 1e-4 -> 1e-5 -> 1e-6 -> 1e-7 at the defaults
+lr_decay: 0.1               # LR multiplier from one step to the next
+patience: 5                 # validations without improvement that end a step
+min_delta: 0.001            # relative improvement that counts as progress
+max_step_epochs: 100        # cap on the length of one convergence step
+max_epochs: 400             # overall cap over all steps
 amp: true
 amp_dtype: bfloat16
-scheduler: cosine
-warmup_epochs: 5            # LR warm-up
+warmup_epochs: 5            # LR warm-up at the start of step 1 (runs once)
+cache_dir: data/persistent-cache  # one file per preprocessed clip on disk; null = no cache
 num_workers: 0              # DataLoader processes: must be 0 on Windows (spawn)
-cache_rate: 1.0             # CacheDataset: fraction of the clips held in memory (~45 GB at 1.0); 0 = no cache
-runtime_cache: false        # fill the cache in background threads (no blocking preflight; true = "threads")
-cache_num: 50000            # SmartCacheDataset: clips kept in memory (only if replace_rate > 0)
-replace_rate: 0.0           # > 0 selects SmartCacheDataset (swaps this share of the cache per epoch)
-num_init_workers: 16        # threads filling the cache
-num_replace_workers: 16
+embed:
+  head: linear              # linear | mlp (the L2 embedding head of stages 2-3)
+  #embed_dim: 256           # embedding size; null follows latent_dim
+  margin: 0.2               # cosine margin of the triplet loss
+  classes_per_batch: 16     # P of the PK sampler
+  samples_per_class: 4      # K of the PK sampler
+  #exclude_classes: []      # ECHOVIEW keys kept out of the embedding training (strict variant)
+  joint_epochs: 30          # fixed length of stage 3 under its OneCycleLR
+  onecycle_pct_start: 0.3
+  onecycle_div_factor: 25.0
+  onecycle_final_div_factor: 10000.0
+  #max_lr: null             # OneCycleLR peak; null follows lr * lr_decay (1e-5 at the defaults)
 output_root: runs
 sector:
   threshold: 0.02           # fallback mask: fraction of the [0, 1] range

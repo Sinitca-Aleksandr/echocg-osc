@@ -5,7 +5,8 @@ import numpy as np
 import pandas as pd
 import pytest
 import torch
-from monai.data import CacheDataset, SmartCacheDataset
+from monai.data import Dataset as MonaiDataset
+from monai.data import PersistentDataset
 
 from echocg_osc import mimic_echo
 from echocg_osc import transforms as T
@@ -15,12 +16,14 @@ from echocg_osc.mimic_echo import (
     build_dataset,
     build_mimic_datalist,
     default_index_path,
+    labelled_entries,
     load_checksums,
     load_subject_splits,
     parse_image_name,
     parse_sha256sums,
     scan_dicom_index,
     seeded_subset,
+    subset_of,
 )
 from echocg_osc.taxonomy import ECHOVIEW_KEYS, RESERVED_UNKNOWN, VIEW9, echoview_index, view_index
 from echocg_osc.train import prepare_batch_on_device
@@ -362,26 +365,48 @@ def test_invalid_split_is_rejected(corpus, split_dir):
         build_dataset(corpus["mimic_root"], split_dir, split="training")
 
 
-# ----- cache datasets --------------------------------------------------------------------------
-def test_build_dataset_train_caches_whole_clip_and_samples_windows(corpus, split_dir):
+# ----- datasets ---------------------------------------------------------------------------------
+def test_build_dataset_persistent_train_chain(corpus, split_dir, tmp_path):
     ds = build_dataset(
         corpus["mimic_root"],
         split_dir,
         split="train",
         frames_per_clip=3,
         seed=0,
-        num_workers=2,
         prob_threshold=None,
+        cache_dir=tmp_path / "cache",
     )
-    assert isinstance(ds, CacheDataset) and len(ds) == 18
-    cached = ds._cache[0]  # everything before the first random transform
-    assert cached["image"].dtype == torch.uint8 and cached["image"].shape[1:] == (224, 224)
-    assert cached["image"].shape[0] >= 3
+    assert isinstance(ds, T.PersistentClipDataset) and len(ds) == 18
     idx = _index(ds.data, "10000001_0001.dcm")  # the a4c clip of subject 10000001
     clip, label = ds[idx]
     assert clip.shape == (3, 224, 224) and clip.dtype == torch.float32
     assert 0.0 <= float(clip.min()) and float(clip.max()) <= 1.0
     assert label == view_index(ds.data.datalist[idx]["view"]) == view_index("a4c")
+    files = list((tmp_path / "cache").rglob("*.pt"))
+    assert 0 < len(files) < 18  # only the accessed clips are computed (filled on first use)
+
+
+def test_build_dataset_persistent_cache_serves_without_the_dicom(corpus, split_dir, tmp_path):
+    """A val item accessed once is served by the cache file even after the DICOM is gone."""
+    root = tmp_path / "mimic"
+    shutil.copytree(corpus["mimic_root"], root)
+    ds = build_dataset(
+        root,
+        split_dir,
+        split="val",
+        frames_per_clip=3,
+        with_mask=True,
+        windows_per_clip=2,
+        prob_threshold=None,
+        cache_dir=tmp_path / "cache",
+        refresh_index=True,  # the copied root has no index cache of its own
+    )
+    first = ds[0]
+    for entry in ds.data.datalist:
+        Path(entry["image"]).unlink()
+    again = ds[0]  # a cache hit, the DICOM is gone
+    assert torch.equal(again["image"], first["image"])
+    assert torch.equal(again["mask"], first["mask"]) and again["label"] == first["label"]
 
 
 def test_train_window_is_random_and_reproducible(corpus, split_dir):
@@ -415,7 +440,6 @@ def test_scale_on_device_hands_out_what_the_chain_computes(corpus, split_dir):
         with_mask=True,
         augment=False,
         seed=0,
-        num_workers=2,
         prob_threshold=None,
     )
     chain = build_dataset(corpus["mimic_root"], split_dir, **kwargs)
@@ -438,7 +462,7 @@ def test_scale_on_device_hands_out_what_the_chain_computes(corpus, split_dir):
         )
 
 
-def test_no_cache_chain_matches_the_cached_chain(corpus, split_dir):
+def test_no_cache_chain_matches_the_persistent_chain(corpus, split_dir, tmp_path):
     val_cached = build_dataset(
         corpus["mimic_root"],
         split_dir,
@@ -446,7 +470,7 @@ def test_no_cache_chain_matches_the_cached_chain(corpus, split_dir):
         frames_per_clip=3,
         with_mask=True,
         windows_per_clip=2,
-        cache_rate=1.0,
+        cache_dir=tmp_path / "cache",
     )
     val_nocache = build_dataset(
         corpus["mimic_root"],
@@ -455,7 +479,7 @@ def test_no_cache_chain_matches_the_cached_chain(corpus, split_dir):
         frames_per_clip=3,
         with_mask=True,
         windows_per_clip=2,
-        cache_rate=0.0,
+        cache_dir=None,
     )
     assert len(val_cached) == len(val_nocache) == 4
     for i in range(len(val_cached)):
@@ -472,6 +496,7 @@ def test_no_cache_chain_matches_the_cached_chain(corpus, split_dir):
         with_mask=True,
         augment=False,
         seed=0,
+        cache_dir=tmp_path / "cache",
     )
     train_nocache = build_dataset(
         corpus["mimic_root"],
@@ -481,45 +506,19 @@ def test_no_cache_chain_matches_the_cached_chain(corpus, split_dir):
         with_mask=True,
         augment=False,
         seed=0,
-        cache_rate=0.0,
+        cache_dir=None,
     )
     for i in range(0, len(train_cached), 5):
-        a, b = train_cached[i], train_nocache[i]
+        a, b = train_cached[i], train_nocache[i]  # both chains' first draws share the seed
         assert torch.equal(a["image"], b["image"])
         assert torch.equal(a["mask"], b["mask"])
 
 
-def test_runtime_cache_fills_in_the_background_with_the_same_items(corpus, split_dir):
-    rt = build_dataset(
-        corpus["mimic_root"],
-        split_dir,
-        split="val",
-        frames_per_clip=3,
-        with_mask=True,
-        windows_per_clip=2,
-        runtime_cache=True,
-    )
-    assert isinstance(rt, CacheDataset)
-    for i in range(len(rt)):
-        clip, mask, label = rt[i]["image"], rt[i]["mask"], rt[i]["label"]
-        ref = build_dataset(
-            corpus["mimic_root"],
-            split_dir,
-            split="val",
-            frames_per_clip=3,
-            with_mask=True,
-            windows_per_clip=2,
-        )[i]
-        assert torch.equal(clip, ref["image"]) and torch.equal(mask, ref["mask"])
-        assert label == ref["label"]
-
-
-def test_cache_rate_zero_selects_a_plain_dataset(corpus, split_dir):
+def test_cache_dir_none_selects_a_plain_dataset(corpus, split_dir):
     ds = build_dataset(
-        corpus["mimic_root"], split_dir, split="val", frames_per_clip=3, cache_rate=0.0
+        corpus["mimic_root"], split_dir, split="val", frames_per_clip=3, cache_dir=None
     )
-    assert not isinstance(ds, (CacheDataset, SmartCacheDataset))
-    assert not hasattr(ds, "_cache")
+    assert isinstance(ds, MonaiDataset) and not isinstance(ds, PersistentDataset)
     assert len(ds) == 4
     clip_a, label_a = ds[0]
     clip_b, label_b = ds[0]
@@ -527,24 +526,15 @@ def test_cache_rate_zero_selects_a_plain_dataset(corpus, split_dir):
     assert torch.equal(clip_a, clip_b) and label_a == label_b  # the val chain is deterministic
 
 
-def test_cache_rate_zero_rejects_replace_rate(corpus, split_dir):
+def test_val_is_fully_cached_and_keeps_none_labels(corpus, split_dir, tmp_path):
     ds = build_dataset(
         corpus["mimic_root"],
         split_dir,
-        split="train",
+        split="val",
         frames_per_clip=3,
-        cache_rate=0.0,
-        replace_rate=0.5,
-        augment=False,
+        cache_dir=tmp_path / "cache",
     )
-    assert not isinstance(ds, SmartCacheDataset)  # no cache wins over the smart cache
-    assert len(ds) == 18
-
-
-def test_val_is_fully_cached_and_keeps_none_labels(corpus, split_dir):
-    ds = build_dataset(corpus["mimic_root"], split_dir, split="val", frames_per_clip=3)
-    assert isinstance(ds._cache[0], tuple)  # nothing random: the whole chain is cached
-    clip_a, label_a = ds[0]
+    clip_a, label_a = ds[0]  # nothing random: the whole chain, adapter included, is cached
     clip_b, label_b = ds[0]
     assert clip_a.shape == (3, 224, 224) and clip_a.dtype == torch.float32
     assert torch.equal(clip_a, clip_b) and label_a == label_b
@@ -566,25 +556,19 @@ def test_windows_per_clip_stacks_evenly_spaced_windows(corpus, split_dir):
         )
 
 
-def test_smart_cache_swaps_clips_between_epochs(corpus, split_dir):
-    ds = build_dataset(
-        corpus["mimic_root"],
-        split_dir,
-        split="train",
-        frames_per_clip=3,
-        cache_num=6,
-        replace_rate=0.34,
-        num_workers=2,
-        num_replace_workers=2,
-        augment=False,
-    )
-    assert isinstance(ds, SmartCacheDataset) and len(ds) == 6
-    ds.start()
-    first = {it["image_meta_dict"]["filename_or_obj"] for it in ds._cache}
-    ds.update_cache()
-    second = {it["image_meta_dict"]["filename_or_obj"] for it in ds._cache}
-    ds.shutdown()
-    assert len(first) == 6 and first != second
+def test_subset_of_and_labelled_entries(corpus, split_dir):
+    raw = MimicEchoDataset(corpus["mimic_root"], split_dir, split="train", prob_threshold=None)
+    labelled = labelled_entries(raw)
+    assert len(labelled) == 8  # 2 reserved + 8 label-free clips stay out
+    assert all(entry["label"] is not None for entry in labelled)
+    without_a4c = labelled_entries(raw, exclude=("a4c",))
+    assert len(without_a4c) == len(labelled) - 1
+    assert all(entry["view"] != "a4c" for entry in without_a4c)
+    subset = subset_of(raw, labelled)
+    assert isinstance(subset, MimicEchoDataset) and len(subset) == len(labelled)
+    assert subset.datalist == labelled
+    assert subset.classes == raw.classes  # the classes and bookkeeping stay
+    assert len(raw) == 18  # the original is untouched
 
 
 def test_short_clips_are_tiled_to_k_frames(corpus, split_dir):

@@ -2,7 +2,7 @@
 
 Same skeleton as the EchoView reference chain: pydicom read of the full cine ->
 grayscale -> resize -> uint8 cast -> K-frame selection -> intensity scaling ->
-(train) flips + small affine -> tensor. Kept from this repository's design:
+(train) moderate Gaussian noise -> tensor. Kept from this repository's design:
 
 - :class:`DicomCineReader` (the reference's pydicom-backed ``ImageReader``) also resolves the
   clip's sector mask from the DICOM Ultrasound Region Calibration module (threshold on the
@@ -16,16 +16,21 @@ Verified MONAI 1.6 behaviour this module relies on (checked against the pinned i
 
 - the built-in ``PydicomReader`` mangles multiframe ultrasound DICOMs, hence the custom reader;
   the cine is kept as ``(N, H, W)`` frames-leading throughout, and ``Resized`` treats such an
-  array as a batch of frames (``img.ndim - 1`` spatial dims), as ``RandFlipd``/``RandAffined``
-  treat the K selected frames as channels of one 2-D image (one random transform per access);
-- ``CacheDataset`` caches outcomes BEFORE the first ``Randomizable`` transform and runs the
-  rest per access: for train the first random is the random-start frame selection (the cache
-  holds the whole preprocessed clip), for val/test nothing is random and the entire chain is
-  cached.
+  array as a batch of frames (``img.ndim - 1`` spatial dims), while the per-frame Gaussian
+  noise is element-wise and so frame-count independent;
+- :class:`~monai.data.PersistentDataset` (``PersistentClipDataset``) caches outcomes BEFORE the
+  first ``RandomizableTrait`` (or non-``Transform``) in one file per clip on disk, written on
+  first use by the calling process and read back with ``torch.load`` on later uses: for train
+  the first random is the random-start frame selection, so the cache file holds the whole
+  preprocessed clip and the selection + augmentation run fresh per access; for val/test nothing
+  is random and the entire chain -- through its output adapter -- is cached.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+from collections import Counter
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
 from io import BytesIO
@@ -37,20 +42,22 @@ import pydicom
 import pydicom.encaps
 import torch
 from monai.config.type_definitions import PathLike
-from monai.data import CacheDataset, ImageReader, MetaTensor, SmartCacheDataset
 from monai.data import Dataset as MonaiDataset
+from monai.data import ImageReader, MetaTensor, PersistentDataset
 from monai.transforms import (
     CastToTyped,
     Compose,
     Lambda,
+    Lambdad,
     LoadImaged,
     MapTransform,
-    RandAffined,
-    RandFlipd,
+    RandGaussianNoised,
     Randomizable,
+    RandomizableTrait,
     Resized,
     ScaleIntensityRanged,
     ToTensord,
+    Transform,
 )
 from monai.utils import MAX_SEED, ensure_tuple
 from PIL import Image
@@ -611,7 +618,7 @@ class SelectKFramesd(MapTransform):
 class RandSelectKFramesd(Randomizable, SelectKFramesd):
     """``SelectKFramesd`` with a fresh random start per access (train).
 
-    It is the first ``Randomizable`` of the train chain, so ``CacheDataset`` caches everything
+    It is the first ``Randomizable`` of the train chain, so a cache dataset caches everything
     before it (the whole clip) and runs the selection and the augmentation per ``__getitem__``.
     """
 
@@ -711,30 +718,34 @@ def build_transform_chain(
 ) -> list:
     """The ONE ordered preprocessing chain for a split (dicts in, dicts out).
 
-    Passed whole to a MONAI cache dataset, which natively caches outcomes
-    before the first ``Randomizable`` transform and runs the rest per access:
+    Passed whole to a cache dataset, which natively caches outcomes before the first
+    ``RandomizableTrait`` transform and runs the rest per access:
 
     - train: ``RandSelectKFramesd`` is the first random, so the cache holds the
       whole preprocessed clip ``(N, image_size, image_size)`` and frame selection
       + augmentation run fresh per ``__getitem__``;
     - val/test: nothing is random, so the entire chain -- through fixed-start
-      frame selection, the fixed 0..255 -> [0, 1] scaling and the to-float32-tensor
-      step -- is cached as ``(m*k, image_size, image_size)`` clips.
+      frame selection, the fixed 0..255 -> [0, 1] scaling, the to-float32-tensor
+      step and the output adapter -- is cached as ``(m*k, image_size, image_size)``
+      clips.
 
-    With ``select_early`` (no-cache runs, ``cache_rate == 0``) the frame selection
+    With ``select_early`` (no-cache runs, ``cache_dir=None``) the frame selection
     moves INTO the reader: the reader uses the selector of a ``SelectKFramesd`` /
     ``RandSelectKFramesd`` to obtain the indices it keeps and decodes only those
     frames of the (usually JPEG-compressed) cine, so an access costs K decodes
     instead of all ``NumberOfFrames``. Every step around it is per-frame, so the
     outputs are identical to the standard order; the RNG of the random train
     selector is seeded with *seed* here (the instance is not a Compose child, so
-    ``Compose.set_random_state`` does not reach it).
+    ``Compose.set_random_state`` does not reach it). A no-cache train chain has
+    NO ``RandomizableTrait`` left in the chain (the random selection lives in the
+    reader), so it must stay uncached: every cached access would repeat the
+    first access's window.
 
     MONAI transform order: pydicom read (full cine ``(N, H, W[, C])``) ->
     grayscale -> (sector mask) -> pad to a square -> per-frame ``Resize`` ->
-    uint8 cast -> K-frame selection -> intensity scale -> (train) flips + small
-    affine -> tensor; with ``select_early`` the selection happens inside the read,
-    so grayscale / padding / resize see the selected frames only.
+    uint8 cast -> K-frame selection -> intensity scale -> (train) moderate
+    Gaussian noise -> tensor; with ``select_early`` the selection happens inside
+    the read, so grayscale / padding / resize see the selected frames only.
     """
     if split not in ("train", "val", "test"):
         raise ValueError(f"split must be train, val or test, got {split!r}")
@@ -813,109 +824,192 @@ def build_transform_chain(
             keys="image", a_min=0.0, a_max=scale_max, b_min=0.0, b_max=1.0, clip=True
         )
     )
-    if split == "train" and augment and not with_mask:
-        chain += [
-            RandFlipd(keys="image", prob=0.5, spatial_axis=0),
-            RandFlipd(keys="image", prob=0.5, spatial_axis=1),
-            RandAffined(
-                keys="image",
-                prob=0.5,
-                rotate_range=0.05,
-                translate_range=0.05 * image_size,
-                scale_range=0.1,
-                mode="bilinear",
-                padding_mode="border",
-            ),
-        ]
+    if split == "train" and augment:
+        # moderate Gaussian noise on the image only (the mask stays exact); it acts after the
+        # cache boundary in the scaled [0, 1] domain, clamped back into it. NOT used on the
+        # scale-on-device path (uint8 clips cannot carry it): there the trainer's batch
+        # preparation adds the same noise on the GPU (see the constants above).
+        chain.append(
+            RandGaussianNoised(keys="image", prob=TRAIN_NOISE_PROB, mean=0.0, std=TRAIN_NOISE_STD)
+        )
+        chain.append(Lambdad(keys="image", func=_clamp_01))
     chain.append(ToTensord(keys=keys))
     return chain
 
 
-# ----- cache datasets ----------------------------------------------------------------------------
-def make_cached_dataset(
-    raw: Dataset,
-    chain: list,
-    cache_rate: float = 1.0,
-    cache_num: int | None = None,
-    replace_rate: float = 0.0,
-    num_workers: int = 0,
-    num_replace_workers: int = 1,
+# ----- persistent clip cache ---------------------------------------------------------------------
+#: Version of the preprocessing code that produced a cached clip. Bump whenever a change to the
+#: chain code alters what a cached clip holds (values, shapes, dtypes, metadata) -- the version
+#: is part of every chain fingerprint, so a bump moves every corpus to a fresh cache directory
+#: instead of serving stale pixels.
+PREPROCESSING_VERSION = "1"
+
+#: Order-of-magnitude constants of :func:`cache_disk_estimate`: one whole uint8 train clip at
+#: 224x224 (72 frames of the median MIMIC cine) and one val chain item (4 windows x 3 frames).
+TRAIN_CLIP_CACHE_BYTES = 4 * 1024 * 1024
+VAL_CLIP_CACHE_BYTES = 600_000
+
+
+#: Moderate Gaussian noise of the train augmentation, in the scaled [0, 1] domain. The standard
+#: chain applies it as ``RandGaussianNoised``; the scale-on-device path (uint8 clips) cannot
+#: carry it (MONAI converts the clip to float), so there
+#: :func:`echocg_osc.train.prepare_batch_on_device` applies the same noise on the GPU.
+TRAIN_NOISE_PROB = 0.5
+TRAIN_NOISE_STD = 0.01
+
+
+def _clamp_01(image: torch.Tensor) -> torch.Tensor:
+    """Clamp an image back into the scaled [0, 1] domain (after the train noise)."""
+    return torch.clamp(image, 0.0, 1.0)
+
+
+def _is_clamp_01(transform: Any) -> bool:
+    """Whether *transform* is the :func:`_clamp_01` ``Lambdad`` (its func is a 1-tuple)."""
+    func = getattr(transform, "func", None)
+    if isinstance(func, tuple):
+        func = func[0] if len(func) == 1 else None
+    return func is _clamp_01
+
+
+def cache_disk_estimate(n_train_clips: int, n_val_clips: int) -> int:
+    """Estimated size in bytes of the persistent cache of one split pair.
+
+    An order-of-magnitude lower bound used to refuse a ``cache_dir`` on a drive that cannot
+    hold the cache: ``TRAIN_CLIP_CACHE_BYTES`` per train clip (the whole preprocessed clip)
+    plus ``VAL_CLIP_CACHE_BYTES`` per val item (the fixed windows of the val chain).
+    """
+    return int(n_train_clips) * TRAIN_CLIP_CACHE_BYTES + int(n_val_clips) * VAL_CLIP_CACHE_BYTES
+
+
+def path_hash(item: dict) -> bytes:
+    """Cache key of a clip: the SHA-256 of its DICOM path.
+
+    The file name depends on the DICOM path only, so a changed label space, trust threshold or
+    metadata never re-decodes a clip; :meth:`PersistentClipDataset._transform` overlays the
+    current raw entry on a hit instead. A changed chain (sizes, windows, masks) changes the
+    *directory* through :func:`chain_fingerprint`, never the file names.
+    """
+    return hashlib.sha256(str(item["image"]).encode("utf-8")).hexdigest().encode("ascii")
+
+
+def chain_fingerprint(
+    corpus: str,
+    split: str,
+    *,
+    image_size: int,
+    k: int,
+    stride: int,
+    store_dtype: Any,
+    with_mask: bool,
+    windows_per_clip: int,
+    select_early: bool,
+    scale_on_device: bool,
+    sector: SectorConfig | None,
+) -> str:
+    """First 16 hex digits of the SHA-256 over the cached-content parameters.
+
+    Exactly the parameters that change what a cached clip holds (plus
+    :data:`PREPROCESSING_VERSION`): sizes, frame selection, storage dtype, masks, windows,
+    the lazy-reader mode and the sector-mask fallback. ``augment`` and ``seed`` act after the
+    cache boundary and are left out on purpose.
+    """
+    payload = {
+        "version": PREPROCESSING_VERSION,
+        "corpus": str(corpus),
+        "split": str(split),
+        "image_size": int(image_size),
+        "k": int(k),
+        "stride": int(stride),
+        "store_dtype": np.dtype(store_dtype).str,
+        "with_mask": bool(with_mask),
+        "windows_per_clip": int(windows_per_clip),
+        "select_early": bool(select_early),
+        "scale_on_device": bool(scale_on_device),
+        "sector": (sector.model_dump(mode="json") if hasattr(sector, "model_dump") else sector),
+    }
+    canonical = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()[:16]
+
+
+class PersistentClipDataset(PersistentDataset):
+    """:class:`~monai.data.PersistentDataset` over a raw clip dataset, one file per clip.
+
+    Files are keyed by :func:`path_hash` (the DICOM path) inside a per-chain directory chosen
+    by :func:`compose_dataset`, so the directory fingerprint -- not the file name -- carries
+    the chain parameters. Consequences the code relies on:
+
+    - a cache hit returns the metadata of the run that cached the clip; :meth:`_transform`
+      refreshes every key the cached item carries with the current raw entry after the cache
+      check and before the post-transform, so the output adapter always reads the current
+      label, view and confidence;
+    - the cached dict carries ``mask_source`` (before the adapter drops it);
+      :attr:`mask_sources` counts it for every item loaded or computed, and the trainer
+      reports the counts after the first epoch;
+    - never call ``set_data``: it wipes the cache directory.
+    """
+
+    def __init__(self, raw, transform, cache_dir, *, seed: int = 42) -> None:
+        super().__init__(data=raw, transform=transform, cache_dir=cache_dir, hash_func=path_hash)
+        self.seed = int(seed)
+        self.mask_sources: Counter[str] = Counter()
+
+    def _transform(self, index: int):
+        item = self._cachecheck(self.data[index])
+        if isinstance(item, dict):
+            # Cache files are keyed by the DICOM path only, so a hit carries the metadata of
+            # the run that cached the clip. Refresh every key the cached item already holds
+            # (the chain passes the raw entry through) with the CURRENT raw value -- the
+            # output adapter then reads the current label, view and confidence. Keys absent
+            # from the cached item are NOT added: an adapter output (a val chain caches
+            # through its adapter) must not grow raw metadata keys that break the collate.
+            current = self.data[index]
+            item.update({k: v for k, v in current.items() if k != "image" and k in item})
+            source = item.get("mask_source")
+            if source is not None:
+                self.mask_sources[str(source)] += 1
+        return self._post_transform(item)
+
+
+def make_persistent_dataset(
+    raw,
+    chain,
+    *,
+    cache_dir: Path | str | None,
     seed: int = 42,
-    runtime_cache: bool = False,
 ) -> Dataset:
-    """Wrap the raw dataset and its chain in MONAI's ``CacheDataset`` (``replace_rate == 0``)
-    or ``SmartCacheDataset`` (``replace_rate > 0``).
+    """Wrap the raw dataset and its chain in :class:`PersistentClipDataset`.
 
-    The cache dataset caches the outcomes before the first Randomizable transform and runs the
-    rest per access. ``SmartCacheDataset`` keeps ``cache_num`` whole preprocessed clips in
-    memory and swaps ``ceil(cache_num * replace_rate)`` of them per epoch (initial cache in a
-    seeded random order; drive it with ``start()`` / ``update_cache()`` / ``shutdown()``).
-    ``num_workers`` threads fill the cache. Nothing after the cache boundary mutates the
-    cached arrays, so ``copy_cache=False`` skips the per-access deep copy.
-
-    ``runtime_cache`` (MONAI option) fills the cache in background threads instead of
-    blocking in the constructor: the first batches are produced while the cache is still
-    being filled, so there is no long preflight between construction and training.
-
-    ``cache_rate <= 0`` selects NO cache: a plain ``Dataset`` that runs the whole chain per
-    access (demo / debug runs: instant start, no memory for cached clips, at the cost of
-    re-decoding every clip on every access).
+    ``cache_dir`` is the already resolved per-chain directory (or ``None``): ``None`` selects
+    a plain MONAI ``Dataset`` that runs the whole chain per access (the lazy-reader chain --
+    instant start, no disk, at the cost of re-decoding every clip on every access).
 
     ``chain`` may be a list of transforms or an already composed ``Compose``; it is never
     wrapped in a second ``Compose`` -- a nested one counts as ``Randomizable`` itself, which
-    would move the cache boundary in front of everything and re-run the whole chain per access.
+    would move the cache boundary in front of everything and cache the raw datalist entries.
+    The guard refuses that statically.
     """
     transform = chain if isinstance(chain, Compose) else Compose(chain)
-    if cache_rate <= 0:
-        dataset = MonaiDataset(data=raw, transform=transform)
-    elif replace_rate > 0:
-        order = np.random.default_rng(int(seed)).permutation(len(raw))
-        n_cache = min(int(cache_num if cache_num is not None else len(raw)), len(raw) - 1)
-        dataset = SmartCacheDataset(
-            data=[raw[i] for i in order],
-            transform=transform,
-            cache_num=n_cache,
-            replace_rate=float(replace_rate),
-            num_init_workers=max(1, int(num_workers)),
-            num_replace_workers=max(1, int(num_replace_workers)),
-            progress=False,
-            shuffle=False,
-            seed=int(seed),
-            copy_cache=False,
+    boundary = transform.get_index_of_first(
+        lambda t: isinstance(t, RandomizableTrait) or not isinstance(t, Transform)
+    )
+    if boundary == 0:
+        raise RuntimeError(
+            "the cache would hold raw datalist entries: every access would re-run the whole "
+            "chain (pass a flat chain whose first transform loads the image)"
         )
+    if cache_dir is None:
+        dataset: Dataset = MonaiDataset(data=raw, transform=transform)
     else:
-        dataset = CacheDataset(
-            data=raw,
-            transform=transform,
-            cache_rate=float(cache_rate),
-            num_workers=int(num_workers),
-            progress=False,
-            copy_cache=False,
-            runtime_cache=runtime_cache,
-        )
+        dataset = PersistentClipDataset(raw, transform, cache_dir)
     # Compose.__init__ re-randomizes its children, so seed the chain once after construction
     dataset.transform.set_random_state(seed=int(seed))
-    if getattr(dataset, "_cache", None) and dataset._cache[0] is not None:
-        # the cache must hold preprocessed clips, never raw datalist entries
-        first = dataset._cache[0]
-        cached = (
-            first.get("image")
-            if isinstance(first, dict)
-            else first[0]
-            if isinstance(first, tuple)
-            else first
-        )
-        if isinstance(cached, str):
-            raise RuntimeError(
-                "the cache holds raw datalist entries: every access would re-run the whole chain "
-                "(pass a flat chain whose first transform loads the image)"
-            )
     return dataset
 
 
-def compose_cached_dataset(
-    raw: Dataset,
+def compose_dataset(
+    raw,
     *,
+    corpus: str,
     split: str,
     image_size: int,
     frames_per_clip: int,
@@ -925,32 +1019,32 @@ def compose_cached_dataset(
     augment: bool | None = None,
     windows_per_clip: int = 1,
     sector: SectorConfig | None = None,
-    cache_rate: float = 1.0,
-    cache_num: int | None = None,
-    replace_rate: float = 0.0,
-    num_workers: int = 0,
-    num_replace_workers: int = 1,
+    cache_dir: Path | str | None = None,
     seed: int = 42,
-    runtime_cache: bool = False,
     scale_on_device: bool = False,
 ) -> Dataset:
-    """Compose one split's cached dataset: the full chain, the output adapter and the cache.
+    """Compose one split's dataset: the full chain, the output adapter and the cache.
 
     The ONE composition shared by the corpus loaders' ``build_dataset`` (MIMIC-IV-ECHO and
     CAMEO), so their preprocessing cannot drift apart: :func:`build_transform_chain` for the
     split, the ``clip_and_label`` / ``clip_mask_label`` output adapter and
-    :func:`make_cached_dataset` with the cache parameters.
+    :func:`make_persistent_dataset`.
 
-    ``cache_rate <= 0`` (no-cache mode) also switches the chain to ``select_early`` with the
-    lazy-frames reader: every access decodes only the selected K frames instead of the whole
-    cine. The outputs are identical to the cached chain (verified per-frame); only the decode
-    cost differs.
+    ``cache_dir`` is the corpus cache root; the per-chain directory
+    ``<cache_dir>/<corpus>/<split>-<fingerprint>/`` is derived from
+    :func:`chain_fingerprint` over exactly the cached-content parameters, so two builds that
+    differ only after the boundary (``augment``, ``seed``) share their cache files and a
+    changed chain starts a fresh directory. ``cache_dir=None`` (no cache) also switches the
+    chain to ``select_early`` with the lazy-frames reader: every access decodes only the
+    selected K frames instead of the whole cine. The outputs are identical to the cached
+    chain (verified per-frame); only the decode cost differs.
 
     ``scale_on_device`` (the train chain with masks) ends the chain at the frame selection and
     hands the uint8 window to :func:`echocg_osc.train.prepare_batch_on_device`, which scales it
     on the GPU: the same float32 values, without the per-item ``MetaTensor`` arithmetic on the
     training thread.
     """
+    select_early = cache_dir is None
     chain = build_transform_chain(
         split=split,
         image_size=int(image_size),
@@ -961,25 +1055,40 @@ def compose_cached_dataset(
         augment=augment,
         windows_per_clip=windows_per_clip,
         sector=sector,
-        select_early=cache_rate <= 0,
+        select_early=select_early,
         seed=int(seed),
     )
     if scale_on_device:
         if split != "train" or not with_mask:
             raise ValueError("scale_on_device is the train chain with masks")
-        # the selection stays where it is (a Compose child, or inside the lazy reader)
-        chain = [t for t in chain if not isinstance(t, (ScaleIntensityRanged, ToTensord))]
+        # the selection stays where it is (a Compose child, or inside the lazy reader); the
+        # Gaussian noise and its clamp are stripped as well -- uint8 clips cannot carry them,
+        # MONAI would convert the clip to float -- and the trainer's batch preparation applies
+        # the same noise on the GPU instead (train.py, same constants)
+        chain = [
+            t
+            for t in chain
+            if not isinstance(t, (ScaleIntensityRanged, ToTensord, RandGaussianNoised))
+            and not _is_clamp_01(t)
+        ]
         chain.append(Lambda(clip_mask_label_uint8))
     else:
         chain.append(Lambda(clip_mask_label if with_mask else clip_and_label))
-    return make_cached_dataset(
-        raw,
-        chain,
-        cache_rate=cache_rate,
-        cache_num=cache_num,
-        replace_rate=replace_rate,
-        num_workers=num_workers,
-        num_replace_workers=num_replace_workers,
-        seed=seed,
-        runtime_cache=runtime_cache,
-    )
+    if cache_dir is None:
+        chain_dir = None
+    else:
+        fingerprint = chain_fingerprint(
+            corpus,
+            split,
+            image_size=int(image_size),
+            k=int(frames_per_clip),
+            stride=max(1, int(frame_stride)),
+            store_dtype=np.dtype(cache_dtype),
+            with_mask=with_mask,
+            windows_per_clip=int(windows_per_clip),
+            select_early=select_early,
+            scale_on_device=bool(scale_on_device),
+            sector=sector,
+        )
+        chain_dir = Path(cache_dir) / corpus / f"{split}-{fingerprint}"
+    return make_persistent_dataset(raw, chain, cache_dir=chain_dir, seed=int(seed))

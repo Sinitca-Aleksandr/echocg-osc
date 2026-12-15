@@ -3,8 +3,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from monai.data import CacheDataset, SmartCacheDataset
-from monai.transforms import Compose, Lambda, LoadImaged, RandomizableTrait, Transform
+from monai.data import Dataset as MonaiDataset
+from monai.data import PersistentDataset
+from monai.transforms import Compose, Lambda, LoadImaged, RandomizableTrait
 from torch.utils.data import default_collate
 
 from echocg_osc import transforms as T
@@ -304,19 +305,29 @@ def test_adapters_keep_none_labels_and_masks():
 
 
 def test_chain_layout_per_split():
+    from monai.transforms import RandGaussianNoised
+
     train = T.build_transform_chain("train", image_size=224, k=3, stride=1)
     assert isinstance(train[0], LoadImaged)
     assert isinstance(train[1], T.ToGrayscaled)
     assert isinstance(train[-1], T.ToTensord)
-    assert sum(isinstance(t, RandomizableTrait) for t in train) == 4  # selection, 2 flips, affine
+    assert sum(isinstance(t, RandomizableTrait) for t in train) == 2  # selection + noise
+    noise = [t for t in train if isinstance(t, RandGaussianNoised)]
+    assert len(noise) == 1
+    # the dict wrapper gates the probability; the inner array transform holds mean/std
+    assert noise[0].prob == 0.5
+    assert noise[0].rand_gaussian_noise.mean == 0.0
+    assert noise[0].rand_gaussian_noise.std == pytest.approx(T.TRAIN_NOISE_STD)
     plain = T.build_transform_chain("train", 224, 3, 1, augment=False)
-    assert sum(isinstance(t, RandomizableTrait) for t in plain) == 1
+    assert sum(isinstance(t, RandomizableTrait) for t in plain) == 1  # only the selection
     masked = T.build_transform_chain("train", 224, 3, 1, with_mask=True)
-    assert sum(isinstance(t, RandomizableTrait) for t in masked) == 1  # no augmentation with a mask
+    assert sum(isinstance(t, RandomizableTrait) for t in masked) == 2  # the noise ignores the mask
     val = T.build_transform_chain("val", 224, 3, 1)
     assert isinstance(val[1], T.ToGrayscaled) and not any(
         isinstance(t, RandomizableTrait) for t in val
     )
+    test_chain = T.build_transform_chain("test", 224, 3, 1)
+    assert not any(isinstance(t, RandomizableTrait) for t in test_chain)
     with pytest.raises(ValueError, match="split must be"):
         T.build_transform_chain("training", 224, 3, 1)
     with pytest.raises(ValueError, match="only defined for val/test"):
@@ -334,44 +345,201 @@ def test_train_chain_picks_windows_and_scales_to_unit_range(paths):
     assert out["frame_indices"][1] == out["frame_indices"][0] + 1  # consecutive frames
 
 
-# ----- cache datasets --------------------------------------------------------------------------
-def test_make_cached_dataset_variants(paths):
+# ----- persistent clip cache ---------------------------------------------------------------------
+def _train_chain(paths, labels=None):
     names = ("10000001_0001.dcm", "10000001_0002.dcm", "10000004_0001.dcm", "10000007_0001.dcm")
-    raw = [_item(paths, name, label=i) for i, name in enumerate(names)]
+    labels = labels or list(range(len(names)))
+    raw = [_item(paths, name, label=label) for name, label in zip(names, labels, strict=False)]
     chain = T.build_transform_chain("train", 32, 3, 1, augment=False) + [Lambda(T.clip_and_label)]
-    ds = T.make_cached_dataset(raw, chain, num_workers=2, seed=0)
-    assert isinstance(ds, CacheDataset) and len(ds) == 4
+    return raw, chain
+
+
+def test_chain_fingerprint_changes_only_with_cached_content():
+    base = dict(
+        corpus="mimic-echo",
+        split="train",
+        image_size=224,
+        k=3,
+        stride=1,
+        store_dtype=np.uint8,
+        with_mask=True,
+        windows_per_clip=1,
+        select_early=False,
+        scale_on_device=True,
+        sector=None,
+    )
+    reference = T.chain_fingerprint(**base)
+    assert len(reference) == 16 and reference == T.chain_fingerprint(**base)
+    for key, value in (
+        ("image_size", 128),
+        ("k", 4),
+        ("stride", 2),
+        ("store_dtype", np.float32),
+        ("with_mask", False),
+        ("windows_per_clip", 4),
+        ("select_early", True),
+        ("scale_on_device", False),
+        ("sector", {"threshold": 0.05, "closing_radius": 3}),
+    ):
+        assert T.chain_fingerprint(**{**base, key: value}) != reference, key
+    assert T.chain_fingerprint(**{**base, "corpus": "cameo"}) != reference
+    assert T.chain_fingerprint(**{**base, "split": "val"}) != reference
+
+
+def test_make_persistent_dataset_caches_files_and_serves_without_the_dicom(tmp_path, paths):
+    """A second access reads the cache FILE: the DICOM can even be gone, and the file loads
+    with ``torch.load(weights_only=True)``. Runs on its own copies of the DICOMs (they get
+    deleted); the shared corpus fixture must stay intact for the other tests."""
+    import shutil
+
+    names = ("10000001_0001.dcm", "10000001_0002.dcm", "10000004_0001.dcm", "10000007_0001.dcm")
+    raw = []
+    for label, name in enumerate(names):
+        source = Path(_path(paths, name))
+        local = tmp_path / name
+        shutil.copy(source, local)
+        raw.append({"image": str(local), "label": label})
+    chain = T.build_transform_chain("train", 32, 3, 1, augment=False) + [Lambda(T.clip_and_label)]
+    cache_dir = tmp_path / "cache"
+    ds = T.make_persistent_dataset(raw, chain, cache_dir=cache_dir, seed=0)
+    assert isinstance(ds, T.PersistentClipDataset)
+    clip, label = ds[0]
+    assert clip.shape == (3, 32, 32) and label == 0 and clip.dtype == torch.float32
+    items = [ds[i] for i in range(len(ds))]  # every access past the first hits its file
+    files = sorted(cache_dir.glob("*.pt"))
+    assert len(files) == len(raw)  # one file per clip, written on first use
+    payload = torch.load(files[0], weights_only=True)  # numpy scalars would break here
+    assert torch.is_tensor(payload["image"])
+    # a fresh dataset over the RAW ENTRIES with the DICOMs removed: the cache serves it
+    ds2 = T.make_persistent_dataset(raw, chain, cache_dir=cache_dir, seed=0)
+    for entry in raw:
+        Path(entry["image"]).unlink()
+    served = [ds2[i] for i in range(len(ds2))]
+    assert [s[1] for s in served] == [b[1] for b in items]
+    assert torch.equal(served[0][0], clip)  # the same first draw, served from the file
+
+
+def test_persistent_cache_overlays_the_current_metadata(tmp_path, paths):
+    """Cache files are keyed by the DICOM path: a hit must carry the CURRENT label."""
+    raw, chain = _train_chain(paths, labels=[0, 1, 2, 3])
+    cache_dir = tmp_path / "cache"
+    first = T.make_persistent_dataset(raw, chain, cache_dir=cache_dir, seed=0)
+    clip, label = first[1]
+    assert label == 1
+    changed = [
+        _item(paths, name, label=7)
+        for name in (
+            "10000001_0001.dcm",
+            "10000001_0002.dcm",
+            "10000004_0001.dcm",
+            "10000007_0001.dcm",
+        )
+    ]
+    second = T.make_persistent_dataset(changed, chain, cache_dir=cache_dir, seed=0)
+    clip2, label2 = second[1]
+    assert label2 == 7  # the new label, not the cached one
+    assert torch.equal(clip2, clip)  # the same pixels
+
+
+def test_persistent_train_chain_counts_mask_sources(tmp_path, paths):
+    from monai.transforms import ScaleIntensityRanged, ToTensord
+
+    raw = [
+        _item(paths, name, label=label)
+        for label, name in enumerate(("10000001_0001.dcm", "10000001_0002.dcm"))
+    ]
+    chain = T.build_transform_chain("train", 32, 3, 1, augment=False, with_mask=True)
+    # the scale-on-device train chain: scaling and the to-tensor step move to the device
+    chain = [t for t in chain if not isinstance(t, (ScaleIntensityRanged, ToTensord))]
+    chain.append(Lambda(T.clip_mask_label_uint8))
+    ds = T.make_persistent_dataset(raw, chain, cache_dir=tmp_path / "cache", seed=0)
+    for i in range(len(ds)):
+        ds[i]
+    # sector masks come from the DICOM region or, for the rect fixtures, the threshold fallback
+    assert set(ds.mask_sources) <= {"dicom", "image"}
+    assert sum(ds.mask_sources.values()) == len(raw)
+
+
+def test_make_persistent_dataset_rejects_a_nested_compose(tmp_path, paths):
+    raw, chain = _train_chain(paths)
+    nested = Compose([Compose(chain)])
+    with pytest.raises(RuntimeError, match="raw datalist entries"):
+        T.make_persistent_dataset(raw, nested, cache_dir=tmp_path / "cache")
+
+
+def test_no_cache_selects_a_plain_dataset_and_the_lazy_reader(tmp_path, paths):
+    raw, chain = _train_chain(paths)
+    ds = T.make_persistent_dataset(raw, chain, cache_dir=None)
+    assert isinstance(ds, MonaiDataset) and not isinstance(ds, PersistentDataset)
     clip, label = ds[0]
     assert clip.shape == (3, 32, 32) and label == 0
 
-    smart = T.make_cached_dataset(
-        raw, chain, cache_num=3, replace_rate=0.34, num_workers=2, num_replace_workers=2, seed=0
+
+def test_compose_dataset_shares_a_cache_across_augment_and_seed(tmp_path, paths):
+    """The per-chain directory ignores ``augment``/``seed`` (post-boundary) but splits on
+    everything that changes the cached content."""
+    raw, _ = _train_chain(paths)
+    kwargs = dict(
+        corpus="mimic-echo",
+        split="train",
+        image_size=32,
+        frames_per_clip=3,
+        with_mask=True,
+        cache_dir=tmp_path / "cache",
+        scale_on_device=True,
     )
-    assert isinstance(smart, SmartCacheDataset) and len(smart) == 3
-    smart.start()
-    first = [it["image_meta_dict"]["filename_or_obj"] for it in smart._cache]
-    smart.update_cache()
-    second = [it["image_meta_dict"]["filename_or_obj"] for it in smart._cache]
-    smart.shutdown()
-    assert set(first) != set(second)
+    a = T.compose_dataset(raw, seed=1, augment=False, **kwargs)
+    b = T.compose_dataset(raw, seed=2, augment=False, **kwargs)
+    assert a.cache_dir == b.cache_dir
+    c = T.compose_dataset(raw, seed=1, augment=False, **{**kwargs, "image_size": 64})
+    assert c.cache_dir != a.cache_dir
+    d = T.compose_dataset(
+        raw,
+        seed=1,
+        augment=False,
+        cache_dir=None,
+        **{k: v for k, v in kwargs.items() if k != "cache_dir"},
+    )
+    assert not isinstance(d, T.PersistentClipDataset)
 
 
-def test_make_cached_dataset_accepts_a_compose_but_rejects_a_nested_one(paths):
-    names = ("10000001_0001.dcm", "10000001_0002.dcm")
-    raw = [_item(paths, name, label=i) for i, name in enumerate(names)]
-    flat = T.build_transform_chain("train", 32, 3, 1, augment=False) + [Lambda(T.clip_and_label)]
-    composed = T.make_cached_dataset(raw, Compose(flat), num_workers=2)
-    assert torch.is_tensor(composed._cache[0]["image"])  # the clip, not the path, is cached
+def test_cache_disk_estimate():
+    assert T.cache_disk_estimate(0, 0) == 0
+    assert T.cache_disk_estimate(1000, 100) == 1000 * 4 * 1024**2 + 100 * 600_000
 
-    nested = Compose([Compose(flat)])  # the inner Compose counts as Randomizable: boundary at 0
 
-    def is_random_or_no_transform(t) -> bool:
-        return isinstance(t, RandomizableTrait) or not isinstance(t, Transform)
+def test_scale_on_device_strips_the_noise(tmp_path, paths):
+    """uint8 clips cannot carry the Gaussian noise (MONAI converts to float): the
+    scale-on-device chain strips it, the trainer adds it on the GPU instead; the standard
+    chain keeps the MONAI transform in the scaled [0, 1] domain."""
+    from monai.transforms import RandGaussianNoised, ScaleIntensityRanged, ToTensord
 
-    assert nested.get_index_of_first(is_random_or_no_transform) == 0
-    assert Compose(flat).get_index_of_first(is_random_or_no_transform) > 0
-    with pytest.raises(RuntimeError, match="raw datalist entries"):
-        T.make_cached_dataset(raw, nested, num_workers=2)
+    raw = [
+        _item(paths, name, label=label)
+        for label, name in enumerate(("10000001_0001.dcm", "10000001_0002.dcm"))
+    ]
+    kwargs = dict(
+        corpus="mimic-echo",
+        split="train",
+        image_size=32,
+        frames_per_clip=3,
+        with_mask=True,
+        augment=True,
+        cache_dir=tmp_path / "cache",
+        scale_on_device=True,
+        seed=0,
+    )
+    scaled = T.compose_dataset(raw, **kwargs)
+    chain = scaled.transform.transforms
+    assert not any(isinstance(t, RandGaussianNoised) for t in chain)
+    assert not any(isinstance(t, (ScaleIntensityRanged, ToTensord)) for t in chain)
+    clip = scaled[0]["image"]
+    assert clip.dtype == torch.uint8
+    # the standard path keeps the transform in the scaled [0, 1] domain
+    float_chain = T.compose_dataset(raw, **{**kwargs, "scale_on_device": False, "cache_dir": None})
+    float_noise = [t for t in float_chain.transform.transforms if isinstance(t, RandGaussianNoised)]
+    assert len(float_noise) == 1
+    assert float_noise[0].rand_gaussian_noise.std == pytest.approx(T.TRAIN_NOISE_STD)
 
 
 def test_evenly_spaced():

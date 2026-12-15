@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 import torch
-from monai.data import SmartCacheDataset
+from monai.data import Dataset as MonaiDataset
 from monai.transforms import ScaleIntensityRanged
 from scipy.ndimage import binary_erosion
 
@@ -17,10 +17,10 @@ from echocg_osc.export import load_encoder, load_run_config
 from echocg_osc.mimic_echo import build_dataset
 from echocg_osc.models import VAE
 from echocg_osc.train import (
+    LrChain,
     Trainer,
     erode_mask,
     load_checkpoint,
-    lr_scale,
     plot_reconstructions,
     prepare_batch_on_device,
     prototype_accuracy,
@@ -52,26 +52,88 @@ def trainer_factory(corpus, split_dir, make_cfg, tiny_backbone):
 
 
 # ----- pure helpers -----------------------------------------------------------------------------
-def test_lr_scale_warms_up_then_decays():
-    assert lr_scale(0, 10, 100) == pytest.approx(0.1)
-    assert lr_scale(10, 10, 100) == pytest.approx(1.0)
-    assert lr_scale(100, 10, 100) == pytest.approx(0.0)
-    values = [lr_scale(step, 10, 100) for step in range(10, 101)]
-    assert all(a >= b for a, b in zip(values, values[1:], strict=False))
+def test_lr_chain_constant_inside_a_step_and_warms_up_in_step_1():
+    chain = LrChain(
+        steps=4,
+        decay=0.1,
+        patience=10,
+        min_delta=1e-3,
+        max_step_epochs=100,
+        base_lr=1e-4,
+        warmup_epochs=2,
+    )
+    assert chain.lr == pytest.approx(1e-4)
+    steps_per_epoch = 10
+    assert chain.lr_for(0, steps_per_epoch) == pytest.approx(5e-6)  # warm-up (0+1)/20
+    assert chain.lr_for(19, steps_per_epoch) == pytest.approx(1e-4)  # last warm-up step
+    assert chain.lr_for(20, steps_per_epoch) == pytest.approx(1e-4)  # warm-up done
+    assert chain.lr_for(200, steps_per_epoch) == pytest.approx(1e-4)  # still step 0
+    chain.step = 2
+    assert chain.lr == pytest.approx(1e-6)
+    assert chain.lr_for(0, steps_per_epoch) == pytest.approx(1e-6)  # warm-up only in step 1
 
 
-def test_lr_scale_shapes_and_make_scheduler(make_cfg):
-    assert lr_scale(55, 10, 100, "linear") == pytest.approx(0.5)
-    assert lr_scale(55, 10, 100, "constant") == pytest.approx(1.0)
-    assert lr_scale(55, 10, 100, "cosine") == pytest.approx(0.5) == lr_scale(55, 10, 100)
-    assert lr_scale(200, 10, 100, "linear") == 0.0  # clamped past the end
-    assert lr_scale(5, 10, 100, "constant") == pytest.approx(0.6)  # the warm-up still applies
-    for shape, middle in (("cosine", 0.5), ("linear", 0.5), ("constant", 1.0)):
-        cfg = make_cfg(scheduler=shape, warmup_epochs=0)
-        parameter = torch.nn.Parameter(torch.zeros(1))
-        scheduler = L.make_scheduler(torch.optim.SGD([parameter], lr=1.0), cfg, total_steps=100)
-        scale = scheduler.lr_lambdas[0]
-        assert scale(0) == 1.0 and scale(50) == pytest.approx(middle)
+def test_lr_chain_converges_by_patience_and_cap():
+    chain = LrChain(
+        steps=4, decay=0.1, patience=2, min_delta=0.01, max_step_epochs=100, base_lr=1e-4
+    )
+    assert chain.update(1.0, 1) is None  # first metric: always improvement
+    assert chain.update(1.0, 2) is None  # no improvement yet (bad 1)
+    assert chain.update(1.0, 3) == "converged"  # bad 2 == patience: the step ends
+    assert chain.step == 1 and chain.history[0]["epochs"] == 3 and chain.history[0]["lr"] == 1e-4
+    capped = LrChain(
+        steps=4, decay=0.1, patience=10, min_delta=0.01, max_step_epochs=3, base_lr=1e-4
+    )
+    assert capped.update(1.0, 1) is None
+    assert capped.update(1.0, 2) is None
+    assert capped.update(1.0, 3) == "capped"
+    assert capped.step == 1 and capped.history[0]["epochs"] == 3
+
+
+def test_lr_chain_improvement_threshold_and_mirror():
+    chain = LrChain(
+        steps=4, decay=0.1, patience=3, min_delta=0.1, max_step_epochs=100, base_lr=1e-4
+    )
+    assert chain.update(1.0, 1) is None
+    assert chain.update(0.995, 2) is None  # 0.5 % < 10 % min_delta: not an improvement
+    assert chain.update(0.99, 3) is None  # still not, and patience not yet reached
+    assert chain.update(0.89, 4) is None  # an 11 % improvement: the bad counter resets
+    assert chain.update(0.89, 5) is None
+    assert chain.update(0.89, 6) is None
+    assert chain.update(0.89, 7) == "converged"  # patience without progress ends the step
+    higher = LrChain(
+        steps=1,
+        decay=0.1,
+        patience=1,
+        min_delta=0.1,
+        max_step_epochs=4,
+        base_lr=1e-4,
+        lower_is_better=False,
+    )
+    assert higher.update(0.5, 1) is None
+    assert higher.update(0.9, 2) is None  # an 80 % gain: improvement, the step continues
+    assert higher.update(0.9, 3) == "done"  # patience ends the last step without progress
+
+
+def test_lr_chain_done_after_the_last_step_and_records_the_running_step():
+    chain = LrChain(
+        steps=2, decay=0.1, patience=1, min_delta=0.01, max_step_epochs=100, base_lr=1e-4
+    )
+    assert chain.update(1.0, 1) is None
+    assert chain.update(1.5, 2) == "converged"
+    assert chain.update(0.5, 3) is None  # step 1's first validation
+    assert chain.update(0.4, 4) is None  # an improvement inside step 1
+    assert chain.update(0.5, 5) == "done"  # patience reached after the LAST step
+    assert chain.done and len(chain.history) == 2
+    assert chain.record() == chain.history
+    running = LrChain(
+        steps=1, decay=0.1, patience=100, min_delta=0.01, max_step_epochs=3, base_lr=1e-4
+    )
+    running.update(1.0, 1)
+    running.update(1.0, 2)
+    assert running.record()[-1]["step"] == 0 and running.record()[-1]["epochs"] == 2
+    assert running.update(1.0, 3) == "done"  # capped by max_step_epochs on the last step
+    assert running.done and running.record() == running.history
 
 
 def test_select_recon_clips_picks_the_most_confident_clip_per_view():
@@ -107,13 +169,22 @@ def test_checkpoint_round_trip(tmp_path, make_cfg, tiny_backbone):
     model = VAE(cfg.backbone, cfg.latent_dim, cfg.decoder, cfg.pretrained, cfg.size)
     (tmp_path / "checkpoints").mkdir()
     path = tmp_path / "checkpoints" / "best.pt"
-    save_checkpoint(path, model, cfg, epoch=3, val_metrics={"val_elbo": 0.5})
+    save_checkpoint(
+        path,
+        model.encoder,
+        cfg,
+        epoch=3,
+        val_metrics={"val_elbo": 0.5},
+        decoder_state=model.decoder.state_dict(),
+    )
     payload = load_checkpoint(path)
     assert payload["epoch"] == 3 and payload["val_metrics"] == {"val_elbo": 0.5}
     assert payload["backbone"] == cfg.backbone and payload["latent_dim"] == cfg.latent_dim
+    assert payload["stage"] == "vae" and "decoder_state" in payload
+    assert "embed_head" not in payload and "parent" not in payload
     assert any(key.startswith("backbone.") for key in payload["encoder"])
     assert any(key.startswith("head.") for key in payload["encoder"])
-    assert "decoder_state" in payload and load_run_config(tmp_path) == cfg
+    assert load_run_config(tmp_path) == cfg
 
 
 def test_save_payload_is_atomic_and_loads(tmp_path):
@@ -208,6 +279,9 @@ def test_config_differences_and_completed_run(make_cfg):
         f"sector.threshold: {dumped['sector']['threshold']} -> 99.0",
     ]
     assert L.config_differences(dumped, {**dumped, "num_workers": 3}, L.EXECUTION_FIELDS) == []
+    assert (
+        L.config_differences(dumped, {**dumped, "cache_dir": "x"}, L.EXECUTION_FIELDS) == []
+    )  # cache_dir is an execution field
     assert L.completed_run(cfg, "never-trained") is None
     paths = L.RunPaths.create(cfg, "finished")
     paths.config.write_text(cfg.to_yaml(), encoding="utf-8")  # what setup() writes
@@ -216,6 +290,30 @@ def test_config_differences_and_completed_run(make_cfg):
     assert L.completed_run(make_cfg(num_workers=3), "finished") == {"run": "finished"}
     with pytest.raises(ValueError, match="another configuration.*lr"):
         L.completed_run(make_cfg(lr=cfg.lr * 2), "finished")
+
+
+def test_completed_run_tolerates_a_legacy_config_dump(make_cfg):
+    """A completed run of the retired SmartCacheDataset era stays comparable: its stored
+    config carries the retired fields, which are dropped before the leaf comparison."""
+    import yaml
+
+    cfg = make_cfg()
+    paths = L.RunPaths.create(cfg, "legacy")
+    stored = {
+        **cfg.model_dump(mode="json"),
+        "cache_rate": 1.0,
+        "scheduler": "cosine",
+        "cache_num": 50000,
+        "replace_rate": 0.0,
+        "num_init_workers": 16,
+        "num_replace_workers": 16,
+        "runtime_cache": False,
+    }
+    paths.config.write_text(yaml.safe_dump(stored), encoding="utf-8")
+    paths.complete.write_text('{"run": "legacy"}', encoding="utf-8")
+    assert L.completed_run(cfg, "legacy") == {"run": "legacy"}
+    with pytest.raises(ValueError, match="another configuration"):
+        L.completed_run(make_cfg(lr=cfg.lr * 2), "legacy")
 
 
 def test_logging_handlers_release_the_log_file(tmp_path):
@@ -230,7 +328,7 @@ def test_logging_handlers_release_the_log_file(tmp_path):
 
 
 # ----- training ---------------------------------------------------------------------------------
-def test_fit_runs_two_epochs_and_writes_the_run_directory(trainer_factory):
+def test_fit_runs_two_epochs_and_writes_the_run_directory(trainer_factory, make_cfg):
     trainer = trainer_factory("smoke")
     summary = trainer.fit()
     root = trainer.paths.root
@@ -238,39 +336,58 @@ def test_fit_runs_two_epochs_and_writes_the_run_directory(trainer_factory):
     for name in (
         "config.yaml",
         "metrics.jsonl",
-        "cache_hash.jsonl",
         "checkpoints/best.pt",
         "env.txt",
         "train.log",
     ):
         assert (root / name).is_file(), name
+    assert not (root / "cache_hash.jsonl").exists()  # no smart-cache bookkeeping any more
     # best.pt is the VAE run's checkpoint; nothing reads a per-epoch last.pt, so none is written
     assert not (root / "checkpoints/last.pt").exists()
-    assert json.loads((root / "COMPLETE").read_text(encoding="utf-8"))["git_commit"] == (
-        L.git_commit()
-    )
+    complete = json.loads((root / "COMPLETE").read_text(encoding="utf-8"))
+    assert complete["git_commit"] == L.git_commit()
+    assert complete["final_lr"] == pytest.approx(make_cfg().lr)
+    assert len(complete["steps"]) == 1  # the running step at a max_epochs stop
+    assert complete["steps"][0]["lr"] == pytest.approx(make_cfg().lr)
     assert (root / "recon").is_dir() and any((root / "recon").glob("*.png"))
     metrics = _lines(root / "metrics.jsonl")
     assert [m["epoch"] for m in metrics] == [1, 2]
     assert all(np.isfinite(m["val_elbo"]) for m in metrics)
+    assert all(m["step"] == 0 and m["step_epoch"] == e for e, m in enumerate(metrics, start=1))
     # 18 clips -> 18 windows per epoch, 4 batches of 4 with drop_last
     assert metrics[0]["train_windows"] == 16
     assert metrics[0]["val_frames"] == 4 * 2 * 3  # four val clips x 2 windows x 3 frames
     assert "val_active_dims" in metrics[0] and "val_proto_acc" not in metrics[0]  # no trusted val
-    assert metrics[1]["lr"] < metrics[0]["lr"]  # cosine decay after the one-epoch warm-up
-    cache = _lines(root / "cache_hash.jsonl")
-    assert [c["n_items"] for c in cache] == [18, 18]
-    assert cache[0]["n_new"] is None and cache[1]["n_new"] == 0
+    assert metrics[0]["lr"] == metrics[1]["lr"]  # constant inside a step (warm-up done)
+    assert metrics[1]["bad_epochs"] == metrics[0]["bad_epochs"] + 1  # ELBO got worse
     env = (root / "env.txt").read_text(encoding="utf-8")
-    assert "mask_source_train" in env and "dicom" in env
+    assert "mask_source_train" in env and "dicom" in env and "cache_dir" in env
+
+
+def test_persistent_cache_is_written_on_first_use_and_reused(trainer_factory, make_cfg):
+    cfg = make_cfg()
+    cache_root = cfg.cache_dir / "mimic-echo"
+    trainer = trainer_factory("cached")
+    trainer.fit()
+    files = list(cache_root.rglob("*.pt"))
+    assert files, "the first epoch must write the cache files"
+    train_dir = next(p for p in cache_root.iterdir() if p.name.startswith("train-"))
+    val_dir = next(p for p in cache_root.iterdir() if p.name.startswith("val-"))
+    n_train = len(list(train_dir.glob("*.pt")))
+    assert 0 < n_train <= 18 and len(list(val_dir.glob("*.pt"))) > 0
+    # a second trainer over the same cache directories: the items are served from the files
+    trainer2 = trainer_factory("cached-again")
+    trainer2.setup()
+    assert len(trainer2.train_dataset) == 18
+    item = trainer2.train_dataset[0]
+    assert item["image"].dtype == torch.uint8
+    trainer2.close()
 
 
 def test_limited_fast_run_trains_and_captures_validation_embeddings(trainer_factory):
-    trainer = trainer_factory("limited", max_train_clips=6, max_val_clips=4, cache_num=6)
+    trainer = trainer_factory("limited", max_train_clips=6, max_val_clips=4)
     trainer.fit()
     assert len(trainer.raw_train) == 6 and len(trainer.raw_val) == 4
-    cache = _lines(trainer.paths.cache_hash)
-    assert [c["n_items"] for c in cache] == [6, 6]
     metrics = _lines(trainer.paths.metrics)
     assert metrics[0]["train_windows"] == 4  # 6 clips -> 6 windows, one batch of 4 with drop_last
     assert metrics[0]["val_frames"] == 4 * 2 * 3
@@ -283,12 +400,11 @@ def test_limited_fast_run_trains_and_captures_validation_embeddings(trainer_fact
     ]
 
 
-def test_no_cache_run_fits_end_to_end_and_records_an_empty_cache(trainer_factory):
-    trainer = trainer_factory("nocache", cache_rate=0.0)
+def test_no_cache_run_fits_end_to_end(trainer_factory):
+    trainer = trainer_factory("nocache", cache_dir=None)
     trainer.fit()
-    assert not isinstance(trainer.cache_base, SmartCacheDataset)
-    cache = _lines(trainer.paths.cache_hash)
-    assert [c["n_items"] for c in cache] == [0, 0]  # nothing is held by a cache
+    assert isinstance(trainer.train_dataset, MonaiDataset)
+    assert not hasattr(trainer.train_dataset, "mask_sources")
     metrics = _lines(trainer.paths.metrics)
     # 18 clips -> 18 windows, 4 batches of 4 with drop_last
     assert metrics[0]["train_windows"] == 16
@@ -336,18 +452,6 @@ def test_best_checkpoint_loads_as_an_encoder(trainer_factory):
     assert payload["config"]["backbone"] == "tiny"
 
 
-def test_smart_cache_dataset_is_driven_by_the_trainer(trainer_factory):
-    trainer = trainer_factory("smart", replace_rate=0.34, cache_num=6)
-    trainer.fit()
-    assert isinstance(trainer.cache_base, SmartCacheDataset)
-    assert not trainer.cache_base.is_started()  # shut down at the end
-    cache = _lines(trainer.paths.cache_hash)
-    assert [c["n_items"] for c in cache] == [6, 6]
-    assert cache[1]["n_new"] == 3  # ceil(6 * 0.34) clips swapped after the first epoch
-    metrics = _lines(trainer.paths.metrics)
-    assert metrics[0]["train_windows"] == 4  # 6 cached clips, 1 batch of 4 with drop_last
-
-
 def test_validation_is_identical_across_accesses(trainer_factory):
     trainer = trainer_factory("val")
     trainer.setup()
@@ -366,7 +470,6 @@ def test_given_model_and_datasets_are_used(trainer_factory, corpus, split_dir, t
         with_mask=True,
         augment=False,
         seed=0,
-        num_workers=2,
     )
     val_dataset = build_dataset(
         corpus["mimic_root"],
@@ -376,7 +479,6 @@ def test_given_model_and_datasets_are_used(trainer_factory, corpus, split_dir, t
         with_mask=True,
         windows_per_clip=2,
         seed=0,
-        num_workers=2,
     )
     trainer = trainer_factory(
         "given", model=model, train_dataset=train_dataset, val_dataset=val_dataset
@@ -612,3 +714,25 @@ def test_prepare_batch_scales_a_uint8_batch_like_the_chain():
     got = prepare_batch_on_device(batch, *args, k=3)
     assert torch.equal(got.target, want.target) and torch.equal(got.x, want.x)
     assert torch.equal(got.mask, want.mask) and got.labels == want.labels
+
+
+def test_prepare_batch_noise_is_train_only_and_seeded():
+    """``noise=True`` adds the moderate Gaussian noise to the scaled frames before the
+    normalisation; the default keeps batches bit-identical (validation)."""
+    batch = _batch()
+    args = (torch.zeros(3), torch.ones(3), torch.device("cpu"), 3)
+    clean = prepare_batch_on_device(batch, *args, k=3, noise=True)  # prob gate: seeds differ
+    assert torch.isfinite(clean.x).all()
+
+    torch.manual_seed(0)
+    noisy_a = prepare_batch_on_device(batch, *args, k=3, noise=True)
+    torch.manual_seed(0)
+    noisy_b = prepare_batch_on_device(batch, *args, k=3, noise=True)
+    deterministic = prepare_batch_on_device(batch, *args, k=3)
+    assert torch.isfinite(noisy_a.x).all()
+    diff_a = (noisy_a.x - deterministic.x).abs().max().item()
+    diff_b = (noisy_b.x - deterministic.x).abs().max().item()
+    if diff_a > 0:  # the 0.5 probability gate fired for this seed
+        assert diff_a == diff_b  # the same seed draws the same noise
+        assert diff_a < 0.05 * 3  # moderate: well below the normalisation scale
+    assert noisy_a.labels == deterministic.labels and torch.equal(noisy_a.mask, deterministic.mask)

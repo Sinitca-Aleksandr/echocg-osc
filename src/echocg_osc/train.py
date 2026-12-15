@@ -1,14 +1,20 @@
-"""Training loop of regime (a): a VAE over MIMIC-IV-ECHO clips, its losses and batch preparation.
+"""Training loop of stage 1 (the VAE): its losses, batch preparation and the LR chain.
 
-Data comes from the MONAI cache datasets of :mod:`echocg_osc.mimic_echo` (``with_mask=True``).
-For train the cache holds whole preprocessed clips and every access draws a fresh random
-K-frame window, so one epoch presents one random window per clip. With ``replace_rate > 0``
-the train set is a ``SmartCacheDataset`` that swaps part of the cached clips between epochs.
-Validation draws ``val_windows_per_clip`` evenly spaced windows per validation clip; nothing
-is random there, so it is cached end to end and identical every epoch, with a fixed posterior
-sample (``torch.Generator`` seed 0). Validation reports the ELBO at the final beta so that
-epochs stay comparable across the KL warm-up; ``best.pt`` holds the epoch with the lowest
-validation ELBO.
+Data comes from the persistent clip datasets of :mod:`echocg_osc.mimic_echo`
+(``with_mask=True``): the train cache files hold whole preprocessed clips and every access
+draws a fresh random K-frame window, so one epoch presents one random window per clip over
+the ENTIRE datalist (the cache is filled on first use, epoch 1 pays the decodes). Validation
+draws ``val_windows_per_clip`` evenly spaced windows per validation clip; nothing is random
+there, so the whole chain is cached and identical every epoch, with a fixed posterior sample
+(``torch.Generator`` seed 0). Validation reports the ELBO at the final beta so that epochs
+stay comparable across the KL warm-up; ``best.pt`` holds the epoch with the lowest
+validation ELBO over all steps.
+
+The LR is a chain of ``lr_steps`` convergence steps at ``lr * lr_decay**i`` (constant inside
+a step; :class:`LrChain`): a step ends when ``val_elbo`` has not improved by
+``min_delta`` (relative) for ``patience`` epochs, or after ``max_step_epochs``; the run ends
+after the last step or at ``max_epochs``. The LR warm-up and the KL warm-up run once, at the
+start of step 1.
 
 The losses (masked L1, masked SSIM, KL) are computed in float32 even under bf16 autocast, and
 the encoder input, reconstruction target and eroded sector mask are built on the target device
@@ -17,7 +23,6 @@ so that no DataLoader worker has to do it.
 
 from __future__ import annotations
 
-import hashlib
 import json
 import logging
 import math
@@ -26,8 +31,9 @@ import platform
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
-from collections import Counter, defaultdict
+from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,13 +42,12 @@ from typing import Any, Self
 import numpy as np
 import torch
 import torch.nn.functional as F
-from monai.data import SmartCacheDataset
 from torch import nn
 from torch.utils.data import DataLoader
 
 from echocg_osc import mimic_echo
 from echocg_osc import models as B
-from echocg_osc.config import AmpDtype, Config, Scheduler, read_yaml_config
+from echocg_osc.config import AmpDtype, Config, anchor, config_from_stored, read_yaml_config
 from echocg_osc.models import VAE, count_parameters
 from echocg_osc.seeds import derive_seed, loader_generator, seed_everything, worker_init_fn
 from echocg_osc.splits import (
@@ -52,7 +57,12 @@ from echocg_osc.splits import (
     write_text_atomic,
 )
 from echocg_osc.taxonomy import VIEW9
-from echocg_osc.transforms import collate_cine_batches
+from echocg_osc.transforms import (
+    TRAIN_NOISE_PROB,
+    TRAIN_NOISE_STD,
+    cache_disk_estimate,
+    collate_cine_batches,
+)
 
 AMP_DTYPES: dict[AmpDtype, torch.dtype | None] = {
     AmpDtype.BFLOAT16: torch.bfloat16,
@@ -214,10 +224,6 @@ class RunPaths:
         return self.root / "final_eval.json"
 
     @property
-    def cache_hash(self) -> Path:
-        return self.root / "cache_hash.jsonl"
-
-    @property
     def checkpoints(self) -> Path:
         return self.root / "checkpoints"
 
@@ -252,9 +258,7 @@ class RunPaths:
 EXECUTION_FIELDS: frozenset[str] = frozenset(
     {
         "num_workers",
-        "num_init_workers",
-        "num_replace_workers",
-        "runtime_cache",
+        "cache_dir",
         "output_root",
     }
 )
@@ -311,14 +315,19 @@ def completed_run(cfg: Config, name: str) -> dict[str, Any] | None:
 
     ``None`` when no completed run exists. A completed run of another configuration is an
     error, never a skip: the leaf-by-leaf comparison (execution fields apart) catches a
-    request that differs in sampling, schedule, objective or data.
+    request that differs in sampling, schedule, objective or data. The stored configuration
+    goes through :func:`echocg_osc.config.config_from_stored` first, so the retired fields of
+    the old SmartCacheDataset runs are dropped and such a run is reported by its real
+    differences only (the absent ``lr_steps`` and friends).
     """
     root = _run_root(cfg, name)
     if not (root / "COMPLETE").is_file():
         return None
     stored_path = root / "config.yaml"
-    stored = read_yaml_config(stored_path) if stored_path.is_file() else {}
-    differences = config_differences(stored, cfg.model_dump(mode="json"), EXECUTION_FIELDS)
+    stored_raw = read_yaml_config(stored_path) if stored_path.is_file() else {}
+    stored = config_from_stored(stored_raw) if stored_raw else None
+    dumped_stored = stored.model_dump(mode="json") if stored is not None else {}
+    differences = config_differences(dumped_stored, cfg.model_dump(mode="json"), EXECUTION_FIELDS)
     if differences:
         shown = "; ".join(differences[:6])
         more = "" if len(differences) <= 6 else f"; ... and {len(differences) - 6} more"
@@ -419,34 +428,117 @@ def _json_default(value: Any) -> Any:
 
 
 # ----- optimisation ------------------------------------------------------------------------
-def lr_scale(
-    step: int, warmup_steps: int, total_steps: int, shape: Scheduler = Scheduler.COSINE
-) -> float:
-    """Linear warm-up to 1 over ``warmup_steps``, then *shape* from 1 to 0 at ``total_steps``:
-    cosine, linear, or constant 1 (``total_steps`` is then unused)."""
-    if warmup_steps > 0 and step < warmup_steps:
-        return (step + 1) / warmup_steps
-    progress = (step - warmup_steps) / max(1, total_steps - warmup_steps)
-    progress = min(1.0, max(0.0, progress))
-    if shape == Scheduler.CONSTANT:
-        return 1.0
-    if shape == Scheduler.LINEAR:
-        return 1.0 - progress
-    return 0.5 * (1.0 + math.cos(math.pi * progress))
+def warmup_factor(optimizer_step: int, warmup_steps: int) -> float:
+    """Linear LR warm-up from ``1/warmup_steps`` to 1 over ``warmup_steps`` optimizer steps."""
+    if warmup_steps > 0 and optimizer_step < warmup_steps:
+        return (optimizer_step + 1) / warmup_steps
+    return 1.0
+
+
+@dataclass
+class LrChain:
+    """The chain of ``steps`` convergence steps at ``base_lr * decay**i`` (constant inside a step).
+
+    Stage 1 (VAE) drives it with ``val_elbo`` (``lower_is_better=True``), stage 2 with
+    ``val_fewshot_acc`` (``lower_is_better=False``); stage 3 runs a fixed-length
+    ``OneCycleLR`` instead. A step ends when the validation metric has not improved by
+    ``min_delta`` (relative to ``|best|``) for ``patience`` validations, or after
+    ``max_step_epochs`` epochs; the LR drops by ``decay`` and the per-step counters reset.
+    :meth:`update` returns ``None`` while the current step continues, ``"converged"`` /
+    ``"capped"`` when a step ended (by patience / by the epoch cap) and ``"done"`` after the
+    last step: the caller stops the run then. Completed steps are recorded in
+    :attr:`history` as ``{step, lr, epochs, best_epoch, best_val}``.
+    """
+
+    steps: int
+    decay: float
+    patience: int
+    min_delta: float
+    max_step_epochs: int
+    base_lr: float
+    warmup_epochs: int = 0
+    lower_is_better: bool = True
+
+    step: int = 0  # index of the current convergence step (0-based); == steps when done
+    step_epoch: int = 0  # validations (== epochs) spent in the current step
+    bad: int = 0  # validations without enough improvement in the current step
+    best: float | None = None  # best metric of the current step
+    best_epoch: int = 0
+    history: list[dict[str, Any]] = field(default_factory=list)
+
+    @property
+    def lr(self) -> float:
+        """Constant LR of the current step."""
+        return self.base_lr * self.decay**self.step
+
+    @property
+    def done(self) -> bool:
+        return self.step >= self.steps
+
+    def lr_for(self, optimizer_step: int, steps_per_epoch: int) -> float:
+        """LR of one optimizer step: the step's constant LR; the linear warm-up applies in
+        step 1 only (per optimizer step over the first ``warmup_epochs`` epochs)."""
+        if self.step == 0:
+            warmup_steps = int(self.warmup_epochs * steps_per_epoch)
+            return self.lr * warmup_factor(optimizer_step, warmup_steps)
+        return self.lr
+
+    def update(self, metric: float, epoch: int) -> str | None:
+        """Feed one validation metric; see the class docstring for the return values."""
+        if self.done:
+            return "done"
+        self.step_epoch += 1
+        if self.best is None:
+            improved = True
+        else:
+            gain = (self.best - metric) if self.lower_is_better else (metric - self.best)
+            improved = gain >= self.min_delta * abs(self.best)
+        if improved:
+            self.best = float(metric)
+            self.best_epoch = int(epoch)
+            self.bad = 0
+        else:
+            self.bad += 1
+        if self.bad >= self.patience:
+            reason = "converged"
+        elif self.step_epoch >= self.max_step_epochs:
+            reason = "capped"
+        else:
+            return None
+        self.history.append(
+            {
+                "step": self.step,
+                "lr": self.lr,
+                "epochs": self.step_epoch,
+                "best_epoch": self.best_epoch,
+                "best_val": self.best,
+            }
+        )
+        self.step += 1
+        self.step_epoch = 0
+        self.bad = 0
+        self.best = None
+        self.best_epoch = 0
+        return "done" if self.done else reason
+
+    def record(self) -> list[dict[str, Any]]:
+        """Completed steps plus the running one (for ``COMPLETE`` at an ``max_epochs`` stop)."""
+        out = list(self.history)
+        if not self.done and self.step_epoch:
+            out.append(
+                {
+                    "step": self.step,
+                    "lr": self.lr,
+                    "epochs": self.step_epoch,
+                    "best_epoch": self.best_epoch,
+                    "best_val": self.best,
+                }
+            )
+        return out
 
 
 def make_optimizer(model: VAE, cfg: Config) -> torch.optim.Optimizer:
     return torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
-
-
-def make_scheduler(
-    optimizer: torch.optim.Optimizer, cfg: Config, total_steps: int
-) -> torch.optim.lr_scheduler.LambdaLR:
-    warmup_steps = int(round(cfg.warmup_epochs * total_steps / cfg.max_epochs))
-    shape = Scheduler(cfg.scheduler)
-    return torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lr_lambda=lambda step: lr_scale(step, warmup_steps, total_steps, shape)
-    )
 
 
 def autocast_context(device: torch.device, cfg: Config):
@@ -478,10 +570,6 @@ def prototype_accuracy(embeddings: np.ndarray, labels: list[str]) -> tuple[float
     dists = ((embeddings[:, None, :] - centres[None, :, :]) ** 2).sum(-1)
     pred = classes[dists.argmin(axis=1)]
     return float((pred == labels).mean()), {str(c): int(np.sum(labels == c)) for c in classes}
-
-
-def cache_hash(ids: Sequence[str]) -> str:
-    return hashlib.sha1("\n".join(sorted(ids)).encode("utf-8")).hexdigest()
 
 
 def plot_reconstructions(
@@ -540,31 +628,46 @@ def save_payload(path: Path | str, payload: dict[str, Any]) -> None:
 
 def save_checkpoint(
     path: Path,
-    model: VAE,
+    encoder: nn.Module,
     cfg: Config,
     epoch: int,
     val_metrics: dict[str, Any],
     *,
+    decoder_state: dict[str, torch.Tensor] | None = None,
+    embed_head: str | None = None,
+    stage: str = "vae",
+    parent: dict[str, Any] | None = None,
     git_commit: str | None = None,
 ) -> None:
     """Write a checkpoint atomically.
 
-    *git_commit* is the hash the trainer captured when the run started; without it the hash
-    of the moment is written, which misnames a run that outlived a commit.
+    The payload of every stage keeps the same keys (``backbone, latent_dim, decoder,
+    feature_dim, encoder, epoch, seed, val_metrics, git_commit, config``); ``decoder_state``
+    is written only for stage-1 VAE runs, ``embed_head``/``embed_dim`` only when an embedding
+    head is attached, ``parent`` ({run, checkpoint, sha256}) for stages 2-3. *git_commit* is
+    the hash the trainer captured when the run started; without it the hash of the moment is
+    written, which misnames a run that outlived a commit.
     """
-    payload = {
+    payload: dict[str, Any] = {
         "backbone": cfg.backbone,
         "latent_dim": cfg.latent_dim,
         "decoder": cfg.decoder,
-        "feature_dim": model.encoder.in_features,
-        "encoder": model.encoder.state_dict(),
-        "decoder_state": model.decoder.state_dict(),
+        "feature_dim": encoder.in_features,
+        "encoder": encoder.state_dict(),
         "epoch": int(epoch),
         "seed": cfg.seed,
         "val_metrics": val_metrics,
         "git_commit": git_commit if git_commit is not None else current_git_commit(),
         "config": cfg.model_dump(mode="json"),
+        "stage": stage,
     }
+    if decoder_state is not None:
+        payload["decoder_state"] = decoder_state
+    if embed_head is not None:
+        payload["embed_head"] = embed_head
+        payload["embed_dim"] = int(encoder.embed_dim)
+    if parent is not None:
+        payload["parent"] = parent
     save_payload(path, payload)
 
 
@@ -578,6 +681,47 @@ def current_git_commit() -> str | None:
 
 def load_checkpoint(path: Path | str, map_location="cpu") -> dict[str, Any]:
     return torch.load(path, map_location=map_location, weights_only=True)
+
+
+def reserve_cache_dir(cache_root: Path | None, n_train: int, n_val: int) -> str | None:
+    """Disk-space check for the persistent cache and the run's ``tempfile.tempdir`` switch.
+
+    Refuses a cache directory whose drive holds less free space than the estimate
+    (:func:`echocg_osc.transforms.cache_disk_estimate`) MINUS what the directory already
+    holds (a restart or a stage 2/3 keeps its cache and must not double-count it); otherwise
+    creates the directory and points ``tempfile.tempdir`` at ``<cache_dir>/.tmp``, so MONAI's
+    temporary cache file lands on the drive of the final file instead of being copied across
+    drives. Returns the previous ``tempfile.tempdir`` for :func:`restore_tempdir`.
+    """
+    if cache_root is None:
+        return None
+    estimate = cache_disk_estimate(n_train, n_val)
+    cache_root = Path(cache_root)
+    cache_root.mkdir(parents=True, exist_ok=True)
+    existing = 0
+    if any(cache_root.iterdir()):
+        existing = sum(path.stat().st_size for path in cache_root.rglob("*.pt") if path.is_file())
+    needed = max(0, estimate - existing)
+    free = shutil.disk_usage(cache_root).free
+    if free < needed:
+        raise ValueError(
+            f"{cache_root} has {free / 2**30:.1f} GiB free but the persistent cache needs "
+            f"about {needed / 2**30:.1f} GiB more for {n_train} train and {n_val} val clips "
+            f"(estimate {estimate / 2**30:.1f} GiB, {existing / 2**30:.1f} GiB already cached): "
+            "point --set cache_dir= at a drive with room, or set cache_dir=null to run "
+            "without the persistent cache"
+        )
+    tmp = cache_root / ".tmp"
+    tmp.mkdir(parents=True, exist_ok=True)
+    previous = tempfile.tempdir
+    tempfile.tempdir = str(tmp)
+    return previous
+
+
+def restore_tempdir(previous: str | None) -> None:
+    """Restore what :func:`reserve_cache_dir` changed (``None`` = the system default)."""
+    if previous is not None or tempfile.tempdir is not None:
+        tempfile.tempdir = previous
 
 
 # ----- trainer -----------------------------------------------------------------------------
@@ -609,6 +753,7 @@ class Trainer:
         self.data_root = Path(data_root)
         self.split_dir = Path(split_dir) if split_dir is not None else cfg.split_dir
         self.manifest = load_split_manifests(self.split_dir)
+        self.cache_root = anchor(cfg.cache_dir) if cfg.cache_dir is not None else None
         self.model = model
         self.train_dataset = train_dataset
         self.val_dataset = val_dataset
@@ -617,8 +762,17 @@ class Trainer:
         self.train_loader = None
         self.val_loader = None
         self.optimizer = None
-        self.scheduler = None
         self.scaler = None
+        self.chain = LrChain(
+            steps=cfg.lr_steps,
+            decay=cfg.lr_decay,
+            patience=cfg.patience,
+            min_delta=cfg.min_delta,
+            max_step_epochs=cfg.max_step_epochs,
+            base_lr=cfg.lr,
+            warmup_epochs=cfg.warmup_epochs,
+            lower_is_better=True,
+        )
         self.mean = self.std = None
         self.recon_indices: list[int] = []
         self.val_embeddings: np.ndarray | None = None
@@ -627,12 +781,8 @@ class Trainer:
         self.best_epoch = 0
         self._handlers: list[logging.Handler] = []
         self._setup_done = False
-        self._last_cache_record: dict[str, Any] = {}
-
-    @property
-    def cache_base(self):
-        """The MONAI cache dataset holding the train cache."""
-        return self.train_dataset
+        self._env: dict[str, Any] = {}
+        self._saved_tempdir: str | None = None
 
     # ----- setup ---------------------------------------------------------------------------
     def _configure_logging(self) -> None:
@@ -641,7 +791,21 @@ class Trainer:
     def close(self) -> None:
         release_handlers(self.logger, self._handlers)
         self._handlers = []
+        if self._saved_tempdir is not None or tempfile.tempdir is not None:
+            restore_tempdir(self._saved_tempdir)
+            self._saved_tempdir = None
         self._lock.release()
+
+    def _check_cache_disk(self) -> None:
+        """Refuse a cache_dir on a drive that cannot hold the persistent cache."""
+        self._saved_tempdir = reserve_cache_dir(
+            self.cache_root, len(self.raw_train), len(self.raw_val)
+        )
+
+    def _write_env(self) -> None:
+        self.paths.env.write_text(
+            "\n".join(f"{k}: {v}" for k, v in self._env.items()) + "\n", encoding="utf-8"
+        )
 
     def _build_train_dataset(self):
         cfg = self.cfg
@@ -653,17 +817,12 @@ class Trainer:
             frames_per_clip=cfg.k,
             image_size=cfg.size,
             seed=derive_seed(cfg.seed, "train-chain"),
-            cache_rate=cfg.cache_rate,
+            cache_dir=self.cache_root,
             with_mask=True,
-            augment=False,
-            cache_num=cfg.cache_num,
-            replace_rate=cfg.replace_rate,
-            num_workers=cfg.num_init_workers,
-            num_replace_workers=cfg.num_replace_workers,
+            augment=True,  # the train augmentation: moderate Gaussian noise on the image
             prob_threshold=cfg.prob_threshold,
             sector=cfg.sector,
             raw=self.raw_train,
-            runtime_cache=bool(cfg.runtime_cache) and cfg.cache_rate > 0,
             scale_on_device=True,  # uint8 windows, scaled in prepare_batch_on_device
         )
 
@@ -678,12 +837,10 @@ class Trainer:
             seed=derive_seed(cfg.seed, "val-chain"),
             with_mask=True,
             windows_per_clip=cfg.val_windows_per_clip,
-            cache_rate=cfg.cache_rate,
-            num_workers=cfg.num_init_workers,
+            cache_dir=self.cache_root,
             prob_threshold=cfg.prob_threshold,
             sector=cfg.sector,
             raw=self.raw_val,
-            runtime_cache=bool(cfg.runtime_cache) and cfg.cache_rate > 0,
         )
 
     def setup(self) -> None:
@@ -694,9 +851,9 @@ class Trainer:
         self.git_commit = git_commit()  # the code that runs: fixed here, not at the end
         env = environment_info(self.device)
         env["git_commit"] = self.git_commit
-        self.paths.env.write_text(
-            "\n".join(f"{k}: {v}" for k, v in env.items()) + "\n", encoding="utf-8"
-        )
+        env["cache_dir"] = str(self.cache_root) if self.cache_root is not None else None
+        self._env = env
+        self._write_env()
         self.logger.info("run %s -> %s", self.run_name, self.paths.root)
         self.logger.info("environment %s", env)
 
@@ -731,6 +888,7 @@ class Trainer:
                 raw.n_unlabelled,
                 raw.skipped_missing,
             )
+        self._check_cache_disk()
 
         if self.model is None:
             self.model = VAE(cfg.backbone, cfg.latent_dim, cfg.decoder, cfg.pretrained, cfg.size)
@@ -773,28 +931,18 @@ class Trainer:
             collate_fn=collate_cine_batches,
             pin_memory=pin,
         )
-        self.scheduler = make_scheduler(
-            self.optimizer, cfg, total_steps=cfg.max_epochs * len(self.train_loader)
-        )
         self.recon_indices = select_recon_clips(self.raw_val.datalist, self.raw_val.classes)
-        sources = Counter(
-            str(it.get("mask_source"))
-            for it in getattr(self.cache_base, "_cache", [])
-            if isinstance(it, dict)
-        )
-        env["mask_source_train"] = dict(sources)
-        self.paths.env.write_text(
-            "\n".join(f"{k}: {v}" for k, v in env.items()) + "\n", encoding="utf-8"
-        )
         self.logger.info(
-            "%s: %d clips; mask_source %s; steps per epoch %d; validation windows %d; "
-            "recon clips %d",
-            "cached train clips" if getattr(self.cache_base, "_cache", None) else "train clips",
-            len(self.cache_base),
-            dict(sources),
+            "%s: %d clips; steps per epoch %d; validation windows %d; recon clips %d; "
+            "LR chain %d steps from %.2e (decay %g)",
+            "persistent train cache" if self.cache_root is not None else "train (no cache)",
+            len(self.train_dataset),
             len(self.train_loader),
             len(self.raw_val) * cfg.val_windows_per_clip,
             len(self.recon_indices),
+            self.chain.steps,
+            self.chain.base_lr,
+            self.chain.decay,
         )
         self._setup_done = True
 
@@ -805,7 +953,7 @@ class Trainer:
         with autocast_context(self.device, self.cfg):
             return self.model(prepared.x, generator=generator)
 
-    def _train_epoch(self, epoch: int) -> dict[str, Any]:
+    def _train_epoch(self, epoch: int, first_step: int, steps_per_epoch: int) -> dict[str, Any]:
         cfg, model = self.cfg, self.model
         model.train()
         steps = len(self.train_loader)
@@ -816,15 +964,19 @@ class Trainer:
         n_frames = n_windows = 0
         data_s = gpu_s = 0.0
         amp = autocast_context(self.device, cfg)
+        lr = self.chain.base_lr
         it = iter(self.train_loader)
         for step in range(steps):
             t0 = time.perf_counter()
             batch = next(it)
             prepared = prepare_batch_on_device(
-                batch, self.mean, self.std, self.device, cfg.ssim_window, cfg.k
+                batch, self.mean, self.std, self.device, cfg.ssim_window, cfg.k, noise=True
             )
             t1 = time.perf_counter()
             data_s += t1 - t0
+            lr = self.chain.lr_for(first_step + step, steps_per_epoch)
+            for group in self.optimizer.param_groups:
+                group["lr"] = lr
             beta_t = beta_at((epoch - 1) + step / steps, cfg.beta, cfg.kl_warmup_epochs)
             with amp:
                 out = model(prepared.x)
@@ -851,7 +1003,6 @@ class Trainer:
                 total.backward()
                 nn.utils.clip_grad_norm_(params, cfg.grad_clip)
                 self.optimizer.step()
-            self.scheduler.step()
             gpu_s += time.perf_counter() - t1
             nf = int(prepared.target.shape[0])
             n_frames += nf
@@ -873,7 +1024,7 @@ class Trainer:
         metrics["train_data_s"] = round(data_s, 2)
         metrics["train_gpu_s"] = round(gpu_s, 2)
         metrics["train_data_wait_frac"] = round(data_s / epoch_s, 4) if epoch_s > 0 else 0.0
-        metrics["lr"] = self.optimizer.param_groups[0]["lr"]
+        metrics["lr"] = lr
         return metrics
 
     @torch.no_grad()
@@ -946,19 +1097,142 @@ class Trainer:
         self.val_labels = labels if len(labels) == len(emb) else None
         return metrics
 
-    def _cache_ids(self) -> list[str]:
-        """DICOM paths of the clips currently held by the train cache."""
-        return [
-            str(it.get("image_meta_dict", {}).get("filename_or_obj", ""))
-            for it in getattr(self.cache_base, "_cache", [])
-            if isinstance(it, dict)
-        ]
+    def _write_mask_sources(self) -> None:
+        """Record the mask sources of everything the train dataset has loaded so far."""
+        sources = getattr(self.train_dataset, "mask_sources", None)
+        if sources is None:
+            return
+        self._env["mask_source_train"] = dict(sources)
+        self._write_env()
+
+    # ----- public API -----------------------------------------------------------------------
+    def fit(self) -> dict[str, Any]:
+        if not self._setup_done:
+            self.setup()
+        cfg = self.cfg
+        final_metrics = None
+        steps_per_epoch = len(self.train_loader)
+        global_step = 0
+        epoch = 0
+        try:
+            while epoch < cfg.max_epochs and not self.chain.done:
+                epoch += 1
+                t_epoch = time.perf_counter()
+                train_m = self._train_epoch(epoch, global_step, steps_per_epoch)
+                global_step += steps_per_epoch
+                val_m = self._validate()
+                epoch_s = time.perf_counter() - t_epoch
+                signal = self.chain.update(val_m["val_elbo"], epoch)
+                is_best = val_m["val_elbo"] < self.best_elbo
+                if is_best:
+                    self.best_elbo = float(val_m["val_elbo"])
+                    self.best_epoch = epoch
+                metrics = {
+                    "epoch": epoch,
+                    "epoch_s": round(epoch_s, 1),
+                    "step": self.chain.step,
+                    "step_epoch": self.chain.step_epoch,
+                    "bad_epochs": self.chain.bad,
+                    **train_m,
+                    **val_m,
+                }
+                append_jsonl(self.paths.metrics, metrics)
+                self.logger.info(
+                    "epoch %3d  step %d/%d  train l1 %.4f ssim %.4f kl %.3f total %.4f | "
+                    "val l1 %.4f ssim %.4f kl %.3f elbo %.4f active %d | "
+                    "lr %.2e | data wait %.0f%% | bad %d | %.0fs",
+                    epoch,
+                    self.chain.step + 1,
+                    self.chain.steps,
+                    train_m["train_l1"],
+                    train_m["train_ssim"],
+                    train_m["train_kl"],
+                    train_m["train_total"],
+                    val_m["val_l1"],
+                    val_m["val_ssim"],
+                    val_m["val_kl"],
+                    val_m["val_elbo"],
+                    val_m["val_active_dims"],
+                    train_m["lr"],
+                    100 * train_m["train_data_wait_frac"],
+                    self.chain.bad,
+                    epoch_s,
+                )
+                if is_best:
+                    save_checkpoint(
+                        self.paths.best,
+                        self.model.encoder,
+                        cfg,
+                        epoch,
+                        val_m,
+                        decoder_state=self.model.decoder.state_dict(),
+                        git_commit=self.git_commit,
+                    )
+                    self._render_reconstructions(f"best_epoch{epoch:03d}")
+                if epoch % RECON_EVERY == 0:
+                    self._render_reconstructions(f"epoch{epoch:03d}")
+                if epoch == 1:
+                    self._write_mask_sources()
+                if signal is not None and not self.chain.done:
+                    self.logger.info(
+                        "LR step %d ended (%s) after %d epochs (best %.4f at epoch %d): "
+                        "next LR %.2e",
+                        self.chain.history[-1]["step"] + 1,
+                        signal,
+                        self.chain.history[-1]["epochs"],
+                        self.chain.history[-1]["best_val"],
+                        self.chain.history[-1]["best_epoch"],
+                        self.chain.lr,
+                    )
+            if cfg.final_full_eval:
+                final_metrics = self._full_val_eval()
+                write_text_atomic(
+                    self.paths.final_eval,
+                    json.dumps(final_metrics, default=_json_default, indent=2) + "\n",
+                )
+        finally:
+            self.close()
+        write_text_atomic(
+            self.paths.complete,
+            json.dumps(
+                {
+                    "run": self.run_name,
+                    "epochs": epoch,
+                    "steps": self.chain.record(),
+                    "final_lr": self.chain.lr,
+                    "best_epoch": self.best_epoch,
+                    "best_val_elbo": float(self.best_elbo),
+                    "final_full_val_elbo": (
+                        float(final_metrics["val_elbo"]) if final_metrics is not None else None
+                    ),
+                    "git_commit": self.git_commit,
+                },
+                indent=2,
+            )
+            + "\n",
+        )
+        summary = {
+            "run": self.run_name,
+            "root": str(self.paths.root),
+            "epochs": epoch,
+            "steps": self.chain.record(),
+            "final_lr": self.chain.lr,
+            "best_epoch": self.best_epoch,
+            "best_val_elbo": float(self.best_elbo),
+            "last_epoch": epoch,
+            "final_full_val_elbo": (
+                float(final_metrics["val_elbo"]) if final_metrics is not None else None
+            ),
+        }
+        self.logger.info("done: %s", summary)
+        return summary
 
     def _full_val_eval(self) -> dict[str, Any]:
         """Evaluate once over the FULL validation split, ignoring ``max_val_clips``.
 
         Training-time validation can be capped for speed (``max_val_clips``); this pass
-        recomputes the same metrics on every validation clip (one decode per clip, no cache).
+        recomputes the same metrics on every validation clip (the persistent val dataset
+        serves the clips the per-epoch validation already cached and decodes the rest once).
         The training-time datasets are restored afterwards, so callers keep their state.
         """
         cfg = self.cfg
@@ -979,7 +1253,7 @@ class Trainer:
             seed=derive_seed(cfg.seed, "val-chain"),
             with_mask=True,
             windows_per_clip=cfg.val_windows_per_clip,
-            cache_rate=0.0,
+            cache_dir=self.cache_root,  # the persistent val dataset: per-epoch hits stay hits
             prob_threshold=cfg.prob_threshold,
             sector=cfg.sector,
             raw=full_raw,
@@ -1019,122 +1293,6 @@ class Trainer:
         floats = {k: round(v, 4) for k, v in metrics.items() if isinstance(v, float)}
         self.logger.info("final full evaluation: %s", floats)
         return metrics
-
-    def _cache_record(self, epoch: int, previous: set[str] | None, wait_s: float) -> set[str]:
-        ids = self._cache_ids()
-        current = set(ids)
-        record = {
-            "epoch": epoch,
-            "n_items": len(ids),
-            "hash": cache_hash(ids),
-            "n_new": None if previous is None else len(current - previous),
-            "update_wait_s": round(wait_s, 3),
-        }
-        append_jsonl(self.paths.cache_hash, record)
-        self._last_cache_record = record
-        return current
-
-    # ----- public API -----------------------------------------------------------------------
-    def fit(self) -> dict[str, Any]:
-        if not self._setup_done:
-            self.setup()
-        cfg = self.cfg
-        smart = isinstance(self.cache_base, SmartCacheDataset)
-        if smart:
-            self.cache_base.start()
-        previous: set[str] | None = None
-        wait_s = 0.0
-        final_metrics = None
-        try:
-            for epoch in range(1, cfg.max_epochs + 1):
-                t_epoch = time.perf_counter()
-                previous = self._cache_record(epoch, previous, wait_s)
-                train_m = self._train_epoch(epoch)
-                val_m = self._validate()
-                epoch_s = time.perf_counter() - t_epoch
-                is_best = val_m["val_elbo"] < self.best_elbo
-                if is_best:
-                    self.best_elbo = float(val_m["val_elbo"])
-                    self.best_epoch = epoch
-                metrics = {
-                    "epoch": epoch,
-                    "epoch_s": round(epoch_s, 1),
-                    "cache": self._last_cache_record,
-                    **train_m,
-                    **val_m,
-                }
-                append_jsonl(self.paths.metrics, metrics)
-                self.logger.info(
-                    "epoch %3d/%d  train l1 %.4f ssim %.4f kl %.3f total %.4f | "
-                    "val l1 %.4f ssim %.4f kl %.3f elbo %.4f active %d | "
-                    "lr %.2e | data wait %.0f%% | %.0fs",
-                    epoch,
-                    cfg.max_epochs,
-                    train_m["train_l1"],
-                    train_m["train_ssim"],
-                    train_m["train_kl"],
-                    train_m["train_total"],
-                    val_m["val_l1"],
-                    val_m["val_ssim"],
-                    val_m["val_kl"],
-                    val_m["val_elbo"],
-                    val_m["val_active_dims"],
-                    train_m["lr"],
-                    100 * train_m["train_data_wait_frac"],
-                    epoch_s,
-                )
-                if is_best:
-                    save_checkpoint(
-                        self.paths.best, self.model, cfg, epoch, val_m, git_commit=self.git_commit
-                    )
-                    self._render_reconstructions(f"best_epoch{epoch:03d}")
-                if epoch % RECON_EVERY == 0:
-                    self._render_reconstructions(f"epoch{epoch:03d}")
-                if smart and epoch < cfg.max_epochs:
-                    t0 = time.perf_counter()
-                    self.cache_base.update_cache()
-                    wait_s = time.perf_counter() - t0
-                    if wait_s > 1.0:
-                        self.logger.info("cache update waited %.1fs for replacements", wait_s)
-            if cfg.final_full_eval:
-                final_metrics = self._full_val_eval()
-                write_text_atomic(
-                    self.paths.final_eval,
-                    json.dumps(final_metrics, default=_json_default, indent=2) + "\n",
-                )
-        finally:
-            if smart:
-                self.cache_base.shutdown()
-            self.close()
-        write_text_atomic(
-            self.paths.complete,
-            json.dumps(
-                {
-                    "run": self.run_name,
-                    "epochs": cfg.max_epochs,
-                    "best_epoch": self.best_epoch,
-                    "best_val_elbo": float(self.best_elbo),
-                    "final_full_val_elbo": (
-                        float(final_metrics["val_elbo"]) if final_metrics is not None else None
-                    ),
-                    "git_commit": self.git_commit,
-                },
-                indent=2,
-            )
-            + "\n",
-        )
-        summary = {
-            "run": self.run_name,
-            "root": str(self.paths.root),
-            "best_epoch": self.best_epoch,
-            "best_val_elbo": float(self.best_elbo),
-            "last_epoch": cfg.max_epochs,
-            "final_full_val_elbo": (
-                float(final_metrics["val_elbo"]) if final_metrics is not None else None
-            ),
-        }
-        self.logger.info("done: %s", summary)
-        return summary
 
     @torch.no_grad()
     def _render_reconstructions(self, tag: str) -> None:
@@ -1376,6 +1534,8 @@ def prepare_batch_on_device(
     device: torch.device,
     ssim_window: int,
     k: int,
+    *,
+    noise: bool = False,
 ) -> PreparedBatch:
     """Dataset batch -> encoder input, target, sector mask and its erosion.
 
@@ -1386,10 +1546,22 @@ def prepare_batch_on_device(
 
     A uint8 batch (the train chain built with ``scale_on_device``) is scaled here:
     ``(x - 0) / 255 * 1 + 0``, the float32 value of ``ScaleIntensityRanged``.
+
+    ``noise=True`` adds the train augmentation's moderate Gaussian noise to the scaled frames
+    BEFORE the normalisation (the same domain and constants as the chain's
+    ``RandGaussianNoised`` -- which the scale-on-device path strips, since uint8 clips cannot
+    carry it): with probability ``TRAIN_NOISE_PROB`` per batch, Gaussian noise with a spread
+    sampled from ``[0, TRAIN_NOISE_STD]``. Training batches only; validation stays
+    deterministic.
     """
     frames = batch["image"].to(device, non_blocking=True)
     if frames.dtype == torch.uint8:
         frames = frames.to(torch.float32) / 255.0
+    if noise:
+        if torch.rand((), device=frames.device) < TRAIN_NOISE_PROB:
+            spread = float(torch.empty((), device=frames.device).uniform_(0.0, TRAIN_NOISE_STD))
+            frames = frames + torch.randn(frames.shape, device=frames.device) * spread
+            frames = frames.clamp(0.0, 1.0)  # the chain clamps after its noise as well
     mask = batch["mask"].to(device, non_blocking=True).bool()
     b, t, size, _ = frames.shape
     if t % k:

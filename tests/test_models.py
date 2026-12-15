@@ -3,7 +3,16 @@ import torch
 from torch import nn
 
 from echocg_osc import models as B
-from echocg_osc.models import DECODERS, VAE, Decoder, Encoder, count_parameters, decoder_spec
+from echocg_osc.models import (
+    DECODERS,
+    VAE,
+    Decoder,
+    EmbedHead,
+    Encoder,
+    count_parameters,
+    create_backbone,
+    decoder_spec,
+)
 
 
 @pytest.mark.parametrize(
@@ -111,3 +120,31 @@ def test_registry_extension_is_removed_after_the_context():
     ):  # existing name is restored
         pass
     assert B.create_backbone("resnet18", pretrained=False).__class__.__name__ == "ResNet"
+
+
+# ----- embedding head ---------------------------------------------------------------------------
+def test_embed_head_linear_and_mlp_shapes_and_rejection():
+    x = torch.randn(4, 16)
+    linear = EmbedHead(16, 8, kind="linear")
+    assert linear(x).shape == (4, 8)
+    mlp = EmbedHead(16, 8, kind="mlp")
+    assert mlp.fc1.out_features == 16 and mlp.fc2.out_features == 8
+    assert mlp(x).shape == (4, 8)
+    with pytest.raises(ValueError, match="embed head"):
+        EmbedHead(16, 8, kind="conv")
+
+
+def test_encoder_embed_without_head_is_the_mu_and_with_head_is_unit_norm(tiny_backbone):
+    encoder = Encoder(create_backbone("tiny"), latent_dim=8)
+    x = torch.rand(2, 3, 32, 32)
+    mu, logvar = encoder(x)
+    assert torch.equal(encoder.embed(x), mu) and not encoder.l2
+    assert encoder.embed_dim == 8
+    assert torch.equal(encoder.project(mu), mu)
+    encoder.embed_head = EmbedHead(8, 16, kind="linear")
+    assert encoder.l2 and encoder.embed_dim == 16
+    embedding = encoder.embed(x)
+    assert embedding.shape == (2, 16)
+    assert embedding.norm(dim=-1).tolist() == pytest.approx([1.0, 1.0], abs=1e-6)
+    assert torch.equal(encoder.project(mu), embedding)
+    assert encoder(x)[0].shape == mu.shape  # forward keeps the posterior

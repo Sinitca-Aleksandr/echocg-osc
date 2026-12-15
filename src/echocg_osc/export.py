@@ -1,11 +1,12 @@
 """Inference utilities: load a trained encoder and export frame embeddings of a dataset.
 
-Export keeps every frame's posterior (``mu`` = embedding, ``logvar``) so that window and clip
-aggregations can be chosen later: ``{split}_mu.npy`` is ``[N, K, d]`` float32 for *N* windows
-of *K* frames (*m* evenly spaced windows per clip), ``{split}_logvar.npy`` the matching
-log-variances, and ``{split}_index.parquet`` maps windows to clips, subjects, views and labels.
-Inference runs in float32 with cuDNN autotuning disabled, so two exports of one run are
-identical.
+Export keeps every frame's embedding (the posterior mean ``mu`` of a VAE, its L2-normalised
+head projection for the embedding stages) and the posterior ``logvar`` so that window and
+clip aggregations can be chosen later: ``{split}_mu.npy`` is ``[N, K, d]`` float32 for *N*
+windows of *K* frames (*m* evenly spaced windows per clip), ``{split}_logvar.npy`` the
+matching log-variances, and ``{split}_index.parquet`` maps windows to clips, subjects, views
+and labels. Inference runs in float32 with cuDNN autotuning disabled, so two exports of one
+run are identical.
 """
 
 from __future__ import annotations
@@ -28,8 +29,8 @@ import torch
 from monai.transforms import Compose, ScaleIntensityRanged
 from torch.utils.data import DataLoader
 
-from echocg_osc.config import Config
-from echocg_osc.models import Encoder, backbone_stats, create_backbone, to_encoder_input
+from echocg_osc.config import Config, config_from_stored
+from echocg_osc.models import EmbedHead, Encoder, backbone_stats, create_backbone, to_encoder_input
 from echocg_osc.splits import write_parquet, write_text_atomic
 from echocg_osc.train import load_checkpoint
 from echocg_osc.transforms import build_transform_chain, collate_cine_batches
@@ -56,25 +57,33 @@ class ExportResult:
     windows_per_clip: int
     k: int
     latent_dim: int
+    embedding: str = "mu"
 
 
 def load_encoder(
     run_dir: Path | str, checkpoint: str = "best.pt", device: str | torch.device = "cpu"
 ) -> tuple[Encoder, dict]:
-    """Rebuild the encoder (backbone + latent head) of a run from one of its checkpoints."""
+    """Rebuild the encoder (backbone + latent head, plus the embedding head of stages 2-3)
+    of a run from one of its checkpoints."""
     run_dir = Path(run_dir)
     payload = load_checkpoint(run_dir / "checkpoints" / checkpoint)
     backbone = create_backbone(payload["backbone"], pretrained=False)
     size = int(payload["config"]["spatial_size"][0])
-    encoder = Encoder(backbone, int(payload["latent_dim"]), size)
+    embed_head = None
+    if payload.get("embed_head"):
+        embed_head = EmbedHead(
+            int(payload["latent_dim"]), int(payload["embed_dim"]), payload["embed_head"]
+        )
+    encoder = Encoder(backbone, int(payload["latent_dim"]), size, embed_head)
     encoder.load_state_dict(payload["encoder"])
     encoder.to(device).eval()
     return encoder, payload
 
 
 def load_run_config(run_dir: Path | str, checkpoint: str = "best.pt") -> Config:
+    """The configuration a stored run was trained with, retired fields of old runs dropped."""
     payload = load_checkpoint(Path(run_dir) / "checkpoints" / checkpoint)
-    return Config.model_validate(payload["config"])
+    return config_from_stored(payload["config"])
 
 
 def export_embeddings(
@@ -92,12 +101,18 @@ def export_embeddings(
     entries: Iterable[dict] | None = None,
     windows: Iterator[np.ndarray] | None = None,
 ) -> ExportResult:
-    """Export ``[N, K, d]`` posteriors for *windows_per_clip* evenly spaced windows per clip.
+    """Export ``[N, K, d]`` embeddings for *windows_per_clip* evenly spaced windows per clip.
+
+    Each window's frames go through ``encoder.embed``: the posterior mean for a VAE run
+    (``embedding == "mu"``), its L2-normalised head projection for the embedding stages
+    (``"l2"``). ``{split}_mu.npy`` holds the embeddings, ``{split}_logvar.npy`` the matching
+    log-variances of the raw forward pass (so the VAE posteriors stay exportable).
 
     *dataset* is a val/test-style dataset (one cached item per clip, ``(m*k, S, S)`` frames)
     whose ``data`` attribute is the raw dataset with the ``datalist``; the output order is the
     datalist order, each clip contributing its *m* windows in a row. ``export.json`` next to
-    the files records, per split, the *checkpoint* the export came from and its shapes.
+    the files records, per split, the *checkpoint* the export came from, its shapes and the
+    embedding kind.
 
     *windows* (from :func:`decode_windows`) replaces the loader: uint8 clips decoded apart
     from this process, scaled on the device to the chain's floats; *dataset* may then be
@@ -107,7 +122,7 @@ def export_embeddings(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     entries = list(entries) if entries is not None else list(dataset.data.datalist)
-    latent_dim = encoder.latent_dim
+    latent_dim = encoder.embed_dim if encoder.l2 else encoder.latent_dim
     mean, std = backbone_stats(encoder.backbone)
     if windows is None:
         loader = DataLoader(
@@ -121,6 +136,7 @@ def export_embeddings(
     else:
         batches = _batched(windows, batch_size)
 
+    embedding_kind = "l2" if encoder.l2 else "mu"
     mu_all = np.full((len(entries), windows_per_clip, k, latent_dim), np.nan, dtype=np.float32)
     logvar_all = np.full_like(mu_all, np.nan)
     cudnn_flags = (
@@ -142,7 +158,10 @@ def export_embeddings(
             m = t // k
             x = to_encoder_input(clips.reshape(b * t, 1, size, size), mean, std)
             mu, logvar = encoder(x)
-            mu_all[position : position + b, :m] = mu.float().view(b, m, k, latent_dim).cpu().numpy()
+            emb = encoder.project(mu)
+            mu_all[position : position + b, :m] = (
+                emb.float().view(b, m, k, latent_dim).cpu().numpy()
+            )
             logvar_all[position : position + b, :m] = (
                 logvar.float().view(b, m, k, latent_dim).cpu().numpy()
             )
@@ -202,6 +221,7 @@ def export_embeddings(
         "k": int(k),
         "latent_dim": int(latent_dim),
         "windows_per_clip": int(windows_per_clip),
+        "embedding": embedding_kind,
     }
     write_text_atomic(manifest_path, json.dumps(manifest, indent=2) + "\n")
     return ExportResult(
@@ -212,6 +232,7 @@ def export_embeddings(
         windows_per_clip,
         k,
         latent_dim,
+        embedding_kind,
     )
 
 

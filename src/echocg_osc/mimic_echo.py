@@ -4,11 +4,12 @@ Two layers, coherent with MONAI's dictionary-based pipelines:
 
 - :class:`MimicEchoDataset` -- raw, split-filtered access by index; each item is a
   ``{"image": <dicom path>, "label": int | None, ...}`` dict.
-- :func:`build_dataset` -- composes one split's dataset: a MONAI cache dataset
-  consumes the :class:`MimicEchoDataset` with the FULL preprocessing chain as
-  its transform. It natively caches the outcomes before the first
-  ``Randomizable`` transform and runs the rest per access, so items come out
-  as ``(clip (K, H, W) float32 tensor, label)`` tuples.
+- :func:`build_dataset` -- composes one split's dataset: a MONAI dataset consumes the
+  :class:`MimicEchoDataset` with the FULL preprocessing chain as its transform. With a
+  ``cache_dir`` the chain runs on a persistent one-file-per-clip cache that computes an item
+  on first use and reads the file on later uses; without one, every access runs the chain
+  (lazy reader, selected frames only). Items come out as ``(clip (K, H, W) float32 tensor,
+  label)`` tuples.
 
 The base of both is the LOCAL DATASET, not the annotations: :func:`scan_dicom_index`
 walks ``files/**/*.dcm`` under ``data_root`` (the download may be partial) and caches
@@ -38,6 +39,7 @@ clips are always kept.
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import re
 import sys
@@ -60,7 +62,7 @@ from echocg_osc.taxonomy import (
     view9_of,
     view_index,
 )
-from echocg_osc.transforms import compose_cached_dataset
+from echocg_osc.transforms import compose_dataset
 
 DEFAULT_PROB_THRESHOLD = 0.9
 
@@ -439,6 +441,33 @@ def seeded_subset(entries: list, limit: int | None, seed: int) -> list:
     return [entries[i] for i in order]
 
 
+def subset_of(raw: MimicEchoDataset, entries: Sequence[dict]) -> MimicEchoDataset:
+    """A copy of *raw* whose datalist is exactly *entries*, in that order, without a re-scan.
+
+    The few-shot notebooks' helper, promoted into the library: any datalist filter (trusted
+    labels only, an ``embed.exclude_classes`` drop) yields a dataset that keeps the raw
+    classes and bookkeeping while staying a subset of a disjoint split, so the leakage guards
+    and the ``raw datalist <-> cache dataset`` alignment are unaffected.
+    """
+    clone = copy.copy(raw)
+    clone.datalist = list(entries)
+    return clone
+
+
+def labelled_entries(raw: MimicEchoDataset, exclude: Sequence[str] = ()) -> list[dict]:
+    """Datalist entries of *raw* with a trusted label, excluding the classes named in *exclude*.
+
+    The trainer of the embedding stages consumes this through :func:`subset_of`; a class with
+    fewer clips than the sampler needs is logged there, not filtered here.
+    """
+    dropped = set(exclude)
+    return [
+        dict(entry)
+        for entry in raw.datalist
+        if entry["label"] is not None and entry.get("view") not in dropped
+    ]
+
+
 class MimicEchoDataset(Dataset):
     """Raw MIMIC-IV-ECHO clip dataset with dictionary items.
 
@@ -524,48 +553,35 @@ def build_dataset(
     image_size: int = 224,
     seed: int = 42,
     frame_stride: int = 1,
-    cache_rate: float = 1.0,
     cache_dtype: str = "uint8",
     with_mask: bool = False,
     augment: bool | None = None,
     windows_per_clip: int = 1,
-    cache_num: int | None = None,
-    replace_rate: float = 0.0,
-    num_workers: int = 0,
-    num_replace_workers: int = 1,
     prob_threshold: float | None = DEFAULT_PROB_THRESHOLD,
     label_space: LabelSpace = "view9",
     refresh_index: bool = False,
     sector: SectorConfig | None = None,
     raw: MimicEchoDataset | None = None,
-    runtime_cache: bool = False,
     scale_on_device: bool = False,
+    cache_dir: Path | str | None = None,
 ) -> Dataset:
     """Build one split's MIMIC-IV-ECHO dataset (train/val subset).
 
-    A MONAI cache dataset consumes the raw :class:`MimicEchoDataset` with the
-    full preprocessing chain as its transform. It caches the outcomes before
-    the first Randomizable transform and runs the rest per access: for train
-    the cache holds the whole preprocessed clip ``(N, image_size, image_size)``
-    uint8 with frame selection + augmentation live per ``__getitem__`` (fresh
-    random start); for val/test nothing is random, so the entire chain is
-    cached and items come straight from the cache as ``(clip (K, H, W)
-    float32, label)``. The label is ``None`` for clips without a trusted view
-    label. ``with_mask=True`` keeps the sector mask and yields
-    ``{"image", "mask", "label"}`` dictionaries instead; ``windows_per_clip``
-    (val/test) stacks that many evenly spaced windows of one clip.
+    A MONAI dataset consumes the raw :class:`MimicEchoDataset` with the full preprocessing
+    chain as its transform. With ``cache_dir`` set, the chain runs on a
+    :class:`~monai.data.PersistentDataset` (one file per clip under
+    ``<cache_dir>/mimic-echo/<split>-<fingerprint>/``): a clip is preprocessed on first use --
+    for train everything before the random frame selection (the whole uint8 clip), for
+    val/test the entire chain -- and read back from disk on later uses, so every epoch covers
+    the whole datalist and stages 2-3 share the files. ``cache_dir=None`` selects no cache: a
+    plain dataset whose lazy reader decodes only the selected frames, per access.
 
-    ``replace_rate > 0`` selects a ``SmartCacheDataset`` of ``cache_num`` whole
-    clips (swapped per epoch) instead of a ``CacheDataset``. Memory: the whole
-    train split is about 45 GB as uint8 clips at 224x224 (about 72 frames per
-    clip), so use the smart cache or a lower ``cache_rate`` on smaller machines.
-    ``num_workers`` is the number of threads MONAI uses to fill the cache.
-    ``runtime_cache`` fills the cache in background threads instead of blocking in the
-    constructor (no long preflight; early batches run while the cache is still filling).
+    The label is ``None`` for clips without a trusted view label. ``with_mask=True`` keeps
+    the sector mask and yields ``{"image", "mask", "label"}`` dictionaries instead;
+    ``windows_per_clip`` (val/test) stacks that many evenly spaced windows of one clip.
     ``scale_on_device`` (train with masks) hands uint8 windows to the trainer, which scales
-    them on the GPU.
-    Pass ``raw`` to reuse an already built :class:`MimicEchoDataset` (``views``,
-    ``label_space``, ``prob_threshold`` and ``refresh_index`` are then ignored).
+    them on the GPU. Pass ``raw`` to reuse an already built :class:`MimicEchoDataset`
+    (``views``, ``label_space``, ``prob_threshold`` and ``refresh_index`` are then ignored).
     """
     if raw is None:
         raw = MimicEchoDataset(
@@ -577,8 +593,9 @@ def build_dataset(
             label_space=label_space,
             refresh_index=refresh_index,
         )
-    return compose_cached_dataset(
+    return compose_dataset(
         raw,
+        corpus="mimic-echo",
         split=split,
         image_size=image_size,
         frames_per_clip=frames_per_clip,
@@ -588,13 +605,8 @@ def build_dataset(
         augment=augment,
         windows_per_clip=windows_per_clip,
         sector=sector,
-        cache_rate=cache_rate,
-        cache_num=cache_num,
-        replace_rate=replace_rate,
-        num_workers=num_workers,
-        num_replace_workers=num_replace_workers,
+        cache_dir=cache_dir,
         seed=seed,
-        runtime_cache=runtime_cache,
         scale_on_device=scale_on_device,
     )
 
@@ -609,10 +621,12 @@ __all__ = [
     "build_mimic_datalist",
     "default_checksums_path",
     "default_index_path",
+    "labelled_entries",
     "load_checksums",
     "load_subject_splits",
     "parse_image_name",
     "parse_sha256sums",
     "scan_dicom_index",
     "seeded_subset",
+    "subset_of",
 ]

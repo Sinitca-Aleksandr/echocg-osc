@@ -5,42 +5,125 @@ import pytest
 import yaml
 
 from echocg_osc.cli import parse_set
-from echocg_osc.config import Config, load_config, merge_overrides, read_yaml_config
+from echocg_osc.config import (
+    Config,
+    config_from_stored,
+    load_config,
+    merge_overrides,
+    read_yaml_config,
+)
 
 REPO = Path(__file__).resolve().parents[1]
 BASE_YAML = REPO / "configs" / "base.yaml"
+
+#: The retired fields of the SmartCacheDataset-era checkpoints.
+OLD_FIELDS = {
+    "cache_rate": 1.0,
+    "runtime_cache": False,
+    "cache_num": 50000,
+    "replace_rate": 0.0,
+    "num_init_workers": 16,
+    "num_replace_workers": 16,
+    "scheduler": "cosine",
+}
 
 
 def test_default_config_is_valid():
     cfg = Config.model_validate({"_env_file": None})
     assert cfg.backbone == "resnet18"
     assert cfg.k == 3 and cfg.prob_threshold == 0.9
-    assert cfg.decoder == "D2" and cfg.latent_dim == 128
+    assert cfg.decoder == "D2" and cfg.latent_dim == 256
     assert cfg.beta == 1.0e-3 and cfg.kl_warmup_epochs == 5 and cfg.eta == 1.0
     assert cfg.val_windows_per_clip == 4 and cfg.eval_windows_per_clip == 16
-    assert cfg.cache_rate == 1.0 and cfg.replace_rate == 0.0
-    assert cfg.amp_dtype == "bfloat16" and cfg.scheduler == "cosine"
+    assert cfg.lr_steps == 4 and cfg.lr_decay == 0.1
+    assert cfg.patience == 5 and cfg.min_delta == 1.0e-3
+    assert cfg.max_step_epochs == 100 and cfg.max_epochs == 400
+    assert cfg.cache_dir == Path("data/persistent-cache")
+    assert cfg.amp_dtype == "bfloat16"
+
+
+def test_default_embed_config():
+    cfg = Config.model_validate({"_env_file": None})
+    embed = cfg.embed
+    assert embed.head == "linear" and embed.embed_dim is None
+    assert embed.margin == 0.2
+    assert embed.classes_per_batch == 16 and embed.samples_per_class == 4
+    assert embed.exclude_classes == [] and embed.joint_epochs == 30
+    assert embed.onecycle_pct_start == 0.3
+    assert embed.onecycle_div_factor == 25.0
+    assert embed.onecycle_final_div_factor == 1.0e4
+    assert embed.max_lr is None
 
 
 def test_shipped_base_yaml_loads():
     data = read_yaml_config(BASE_YAML)
     assert "fold" not in data and "windows_per_clip" not in data and "stride_ms" not in data
+    assert "cache_rate" not in data and "scheduler" not in data
     assert "pools" not in data["paths"]
     cfg = load_config(BASE_YAML, env_file=None)
-    assert cfg.cache_num == 50000 and cfg.replace_rate == 0.0 and cfg.cache_rate == 1.0
+    assert cfg.lr_steps == 4 and cfg.cache_dir == Path("data/persistent-cache")
+    assert cfg.embed.head == "linear" and cfg.embed.classes_per_batch == 16
     assert cfg.sector.threshold == 0.02 and cfg.sector.closing_radius == 5
     assert cfg.paths.splits == Path("data/splits")
 
 
-def test_zero_cache_rate_is_allowed_for_no_cache_runs():
-    cfg = Config.model_validate({"cache_rate": 0.0, "_env_file": None})
-    assert cfg.cache_rate == 0.0
+def test_cache_dir_null_selects_no_cache():
+    cfg = Config.model_validate({"cache_dir": None, "_env_file": None})
+    assert cfg.cache_dir is None
+    absolute = Config.model_validate({"cache_dir": "D:/cache", "_env_file": None})
+    assert absolute.cache_dir == Path("D:/cache")
 
 
-def test_runtime_cache_defaults_to_false():
-    cfg = Config.model_validate({"_env_file": None})
-    assert cfg.runtime_cache is False
-    assert Config.model_validate({"runtime_cache": True, "_env_file": None}).runtime_cache is True
+def test_lr_chain_values_are_validated():
+    for key, value, message in (
+        ("lr_steps", 0, "lr_steps"),
+        ("lr_decay", 0.0, "lr_decay"),
+        ("lr_decay", 1.5, "lr_decay"),
+        ("patience", 0, "patience"),
+        ("max_step_epochs", 0, "max_step_epochs"),
+        ("min_delta", -1.0, "min_delta"),
+    ):
+        with pytest.raises(pydantic.ValidationError, match=message):
+            Config.model_validate({key: value, "_env_file": None})
+
+
+def test_embed_values_are_validated():
+    for overrides in (
+        {"embed": {"head": "nope"}},
+        {"embed": {"margin": 0.0}},
+        {"embed": {"classes_per_batch": 0}},
+        {"embed": {"joint_epochs": 0}},
+        {"embed": {"max_lr": 0.0}},
+        {"embed": {"unknown": 1}},
+    ):
+        with pytest.raises(pydantic.ValidationError):
+            Config.model_validate({**overrides, "_env_file": None})
+
+
+def test_config_from_stored_drops_the_retired_fields():
+    stored = {
+        **Config.model_validate(
+            {"latent_dim": 128, "max_epochs": 250, "_env_file": None}
+        ).model_dump(mode="json"),
+        **OLD_FIELDS,
+    }
+    cfg = config_from_stored(stored)
+    assert cfg.latent_dim == 128 and cfg.max_epochs == 250
+    assert not any(getattr(cfg, key, None) == value for key, value in OLD_FIELDS.items())
+    for key in OLD_FIELDS:
+        assert key not in cfg.model_dump()
+
+
+def test_config_from_stored_rejects_genuinely_unknown_keys():
+    stored = {**OLD_FIELDS, "totally_new": 1, "_env_file": None}
+    with pytest.raises(pydantic.ValidationError):
+        config_from_stored(stored)
+
+
+def test_retired_keys_are_rejected_as_unknown():
+    for key, value in OLD_FIELDS.items():
+        with pytest.raises(pydantic.ValidationError):
+            Config.model_validate({key: value, "_env_file": None})
 
 
 def test_unknown_key_is_rejected():
@@ -85,6 +168,13 @@ def test_nested_cli_override_keeps_other_keys(tmp_path):
     assert cfg.sector.threshold == 0.1 and cfg.sector.closing_radius == 3
     cfg = load_config(path, parse_set(["sector.threshold=0.1"]), env_file=None)
     assert cfg.sector.threshold == 0.1 and cfg.sector.closing_radius == 3
+
+
+def test_embed_is_a_nested_override_target(tmp_path):
+    overrides = parse_set(["embed.margin=0.35", "embed.joint_epochs=5"])
+    cfg = load_config(BASE_YAML, overrides, env_file=None)
+    assert cfg.embed.margin == 0.35 and cfg.embed.joint_epochs == 5
+    assert cfg.embed.head == "linear"  # siblings kept
 
 
 def test_env_variables_are_picked_up(tmp_path, monkeypatch):

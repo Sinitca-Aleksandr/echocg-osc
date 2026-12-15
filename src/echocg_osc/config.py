@@ -133,14 +133,6 @@ def describe_environment(settings: Settings) -> dict[str, str | None]:
 # ----- one training run: every hyperparameter (regime a) --------------------------------------
 
 
-class Scheduler(StrEnum):
-    """Shape of the learning rate of regime (a) after the warm-up (``make_scheduler``)."""
-
-    COSINE = "cosine"
-    LINEAR = "linear"
-    CONSTANT = "constant"
-
-
 class AmpDtype(StrEnum):
     BFLOAT16 = "bfloat16"
     FLOAT16 = "float16"
@@ -162,6 +154,36 @@ class PathsConfig(BaseModel):
     model_config = {"extra": "forbid"}
 
     splits: Path = Path("data/splits")
+
+
+class EmbedConfig(BaseModel):
+    """The L2 embedding head and its training knobs (stages 2-3, ``train_embed``).
+
+    The head maps the encoder's posterior mean to a unit-sphere embedding:
+    ``linear`` is one ``nn.Linear`` (L2-normalised), ``mlp`` is
+    ``Linear(in, 2*out) -> GELU -> Linear(2*out, out)``. ``embed_dim=None``
+    follows ``latent_dim``. The triplet batches draw ``classes_per_batch``
+    classes with ``samples_per_class`` clips each; ``margin`` is the cosine
+    margin of ``TripletMarginWithDistanceLoss``. ``joint_epochs`` is the fixed
+    length of stage 3 under its ``OneCycleLR`` (``onecycle_*`` parameters,
+    ``max_lr=None`` derives the peak from ``lr * lr_decay``).
+    ``exclude_classes`` drops ECHOVIEW keys from the training classes (a strict
+    open-set variant; no run in the current plan).
+    """
+
+    model_config = {"extra": "forbid"}
+
+    head: Literal["linear", "mlp"] = "linear"
+    embed_dim: int | None = Field(None, ge=1)
+    margin: float = Field(0.2, gt=0.0)
+    classes_per_batch: int = Field(16, ge=1)
+    samples_per_class: int = Field(4, ge=1)
+    exclude_classes: list[str] = Field(default_factory=list)
+    joint_epochs: int = Field(30, ge=1)
+    onecycle_pct_start: float = Field(0.3, gt=0.0, lt=1.0)
+    onecycle_div_factor: float = Field(25.0, ge=1.0)
+    onecycle_final_div_factor: float = Field(1.0e4, gt=0.0)
+    max_lr: float | None = Field(None, gt=0.0)
 
 
 class Config(DatasetPaths, BaseSettings):
@@ -195,7 +217,7 @@ class Config(DatasetPaths, BaseSettings):
 
     # model
     decoder: Decoders = "D2"
-    latent_dim: int = Field(128, ge=1)
+    latent_dim: int = Field(256, ge=1)
 
     # loss
     beta: float = Field(1.0e-3, ge=0.0)
@@ -203,25 +225,30 @@ class Config(DatasetPaths, BaseSettings):
     eta: float = Field(1.0, ge=0.0)
     ssim_window: int = Field(11, ge=3)
 
-    # optimisation
+    # optimisation: the LR chain of convergence steps (constant inside a step)
     batch_size: int = Field(64, ge=1)
     lr: float = Field(1.0e-4, gt=0.0)
     weight_decay: float = Field(1.0e-4, ge=0.0)
-    max_epochs: int = Field(50, ge=1)
+    lr_steps: int = Field(4, ge=1)  # convergence steps at lr * lr_decay**i, i = 0..lr_steps-1
+    lr_decay: float = Field(0.1, gt=0.0, le=1.0)  # LR multiplier from one step to the next
+    patience: int = Field(5, ge=1)  # validations without improvement that end a step
+    min_delta: float = Field(1.0e-3, ge=0.0)  # relative improvement that counts as progress
+    max_step_epochs: int = Field(100, ge=1)  # cap on the length of one convergence step
+    max_epochs: int = Field(400, ge=1)  # overall cap over all steps
     amp: bool = True
     amp_dtype: AmpDtype = AmpDtype.BFLOAT16
-    scheduler: Scheduler = Scheduler.COSINE
-    warmup_epochs: int = Field(5, ge=0)
+    warmup_epochs: int = Field(5, ge=0)  # LR warm-up at the start of step 1 (runs once)
     grad_clip: float = Field(1.0, gt=0.0)
 
-    # MONAI cache dataset / DataLoader (the cache holds whole preprocessed clips)
+    # persistent cache (one file per clip on disk); None = no cache (lazy reader, no decoding
+    # twice, every access re-decodes)
+    cache_dir: Path | None = Path("data/persistent-cache")
+
+    # embedding head (stages 2-3, trained by echocg train-embed)
+    embed: EmbedConfig = EmbedConfig()
+
+    # DataLoader
     num_workers: int = Field(0, ge=0)  # DataLoader processes: must be 0 on Windows (spawn)
-    cache_rate: float = Field(1.0, ge=0.0, le=1.0)  # CacheDataset fraction; 0 = no cache at all
-    runtime_cache: bool = Field(False)  # fill the cache in background threads (no preflight block)
-    cache_num: int = Field(50000, ge=1)  # SmartCacheDataset: clips kept in memory
-    replace_rate: float = Field(0.0, ge=0.0, le=1.0)  # > 0 selects SmartCacheDataset
-    num_init_workers: int = Field(16, ge=1)  # threads filling the cache
-    num_replace_workers: int = Field(16, ge=1)
 
     # sector / artefacts
     sector: SectorConfig = SectorConfig()
@@ -302,3 +329,30 @@ def load_config(
     return Config.model_validate(
         {**merge_overrides(base, overrides), **({"_env_file": env_file} if env_file else {})}
     )
+
+
+#: Fields of the retired configurations (the SmartCacheDataset runs and the removed LR shapes)
+#: that :func:`config_from_stored` drops before validating. The two executed few-shot notebooks
+#: read the checkpoints of those runs through ``load_run_config``, and ``completed_run`` compares
+#: a stored configuration against the current one -- both must tolerate the extra keys.
+RETIRED_CONFIG_KEYS: frozenset[str] = frozenset(
+    {
+        "cache_rate",
+        "runtime_cache",
+        "cache_num",
+        "replace_rate",
+        "num_init_workers",
+        "num_replace_workers",
+        "scheduler",
+    }
+)
+
+
+def config_from_stored(mapping: dict) -> Config:
+    """Validate a configuration stored in a checkpoint of an older run.
+
+    The keys of the retired fields are dropped first (they describe behaviour this
+    repository no longer has); anything else must still be valid, so a stored
+    configuration of a genuinely different run is rejected as it should be.
+    """
+    return Config.model_validate({k: v for k, v in mapping.items() if k not in RETIRED_CONFIG_KEYS})
