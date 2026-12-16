@@ -5,6 +5,7 @@ import json
 import math
 from pathlib import Path
 
+import numpy as np
 import pytest
 import torch
 
@@ -13,6 +14,7 @@ from echocg_osc.train import load_checkpoint
 from echocg_osc.train_embed import (
     EmbedTrainer,
     PKSampler,
+    _closed_accuracy,
     batch_hard_triplets,
     clip_embeddings,
     cosine_distance,
@@ -63,6 +65,32 @@ def test_pk_sampler_refuses_classes_without_enough_clips():
     assert list(sampler) == [[0, 1]]  # the DATASET indices of the eligible label's clips
 
 
+def test_pk_sampler_len_counts_the_round_robin_tail():
+    """The epoch ends with the LONGEST class queue running dry, not with the flat
+    ``ceil(total_chunks / P)``: here 4 + 1 chunks need 4 passes while the division claims 3,
+    and only the passes with >= 2 live class queues yield a minable triplet -- the steps the
+    optimizer and the OneCycleLR take on them (the stage-3 total_steps counts those)."""
+    labels = [0] * 8 + [1] * 2
+    sampler = PKSampler(
+        labels, classes_per_batch=2, samples_per_class=2, generator=torch.Generator().manual_seed(0)
+    )
+    assert len(sampler) == 4
+    assert sampler.minable_batches() == 1
+    batches = list(sampler)
+    assert len(batches) == 4 and sum(len(batch) for batch in batches) == 10
+
+
+def test_pk_sampler_minable_batches_is_the_second_longest_queue():
+    labels = [0] * 80 + [1] * 16
+    sampler = PKSampler(
+        labels, classes_per_batch=2, samples_per_class=4, generator=torch.Generator().manual_seed(0)
+    )
+    # chunks: 20 and 4 -> 20 passes, of which only the first 4 carry two classes
+    assert len(sampler) == 20
+    assert sampler.minable_batches() == 4
+    assert sum(len(batch) for batch in sampler) == 96  # every clip exactly once
+
+
 # ----- triplet mining ---------------------------------------------------------------------------
 def test_cosine_distance_matches_one_minus_similarity():
     a = torch.tensor([[1.0, 0.0], [0.0, 1.0]])
@@ -103,6 +131,31 @@ def test_batch_hard_triplets_drop_anchors_without_candidates():
     embeddings = torch.nn.functional.normalize(torch.randn(3, 4), dim=-1)
     anchors, _, _ = batch_hard_triplets(embeddings, [0, 1, 2], [5, 5, 5])
     assert anchors.numel() == 0  # one label, one clip: nothing to mine
+
+
+# ----- few-shot monitoring ------------------------------------------------------------------------
+def test_closed_accuracy_maps_a_filtered_support_back_to_class_values():
+    """The prototype rows follow the support order, not the class order: a 5-shot support over
+    the eligible classes only (here 7 and 9 of {5, 7, 9}) must be scored against class VALUES,
+    and the points of classes without a prototype are dropped from the scoring."""
+    X = np.asarray(
+        [
+            [1.0, 0.0],  # class 7
+            [0.0, 1.0],  # class 9
+            [0.0, 1.0],  # class 9, a second window
+            [1.0, 0.0],  # class 5: no prototype in the support -> not scored
+        ]
+    )
+    labels = np.asarray([7, 9, 9, 5])
+    support = {7: np.asarray([0]), 9: np.asarray([1, 2])}
+    assert _closed_accuracy(X, labels, support) == 1.0
+
+
+def test_closed_accuracy_full_support_scores_every_class():
+    X = np.asarray([[1.0, 0.0], [0.0, 1.0], [0.1, 0.995]])
+    labels = np.asarray([5, 9, 5])  # the third point sits in class 9's territory: misclassified
+    support = {5: np.asarray([0]), 9: np.asarray([1])}
+    assert _closed_accuracy(X, labels, support) == pytest.approx(2.0 / 3.0)
 
 
 # ----- schedules --------------------------------------------------------------------------------

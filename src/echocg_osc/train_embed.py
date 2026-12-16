@@ -176,9 +176,44 @@ class PKSampler:
                 yield batch
             queues = [queue for queue in queues if queue]
 
+    def _epoch_passes(self) -> tuple[int, int]:
+        """``(passes, minable)`` of one epoch, simulated with the exact :meth:`__iter__`
+        logic: a pass pops one chunk from each non-empty class queue in sorted class order
+        until ``P`` chunks (the ``P * K``-sample batch cap), and the epoch ends when every
+        queue is dry. A pass mines a triplet only while its batch carries >= 2 classes (a
+        single-class batch has no negative), so ``minable`` counts exactly the passes the
+        trainer steps the optimizer -- and the OneCycleLR -- on.
+
+        Neither number has a safe closed form: ``ceil(total_chunks / P)`` undercounts the
+        epoch badly on uneven corpora (77 vs 254 batches on MIMIC), and the second-longest
+        queue is not the minable count once ``P`` is below the number of classes (the tail
+        queues starve behind the batch cap), so both are simulated.
+        """
+        classes = sorted(self.by_class)
+        remaining = {c: math.ceil(len(self.by_class[c]) / self.K) for c in classes}
+        passes = minable = 0
+        while any(count > 0 for count in remaining.values()):
+            popped = 0
+            for c in classes:
+                if popped == self.P:
+                    break
+                if remaining[c] > 0:
+                    remaining[c] -= 1
+                    popped += 1
+            passes += 1
+            if popped >= 2:
+                minable += 1
+        return passes, minable
+
     def __len__(self) -> int:
-        total = sum(math.ceil(len(indices) / self.K) for indices in self.by_class.values())
-        return math.ceil(total / self.P)
+        """The exact number of batches of one epoch: the round-robin ends with the class
+        queues running dry, not with the flat ``total_chunks / P`` division."""
+        return self._epoch_passes()[0]
+
+    def minable_batches(self) -> int:
+        """The batches of one epoch that yield a triplet: the steps the optimizer and the
+        OneCycleLR actually take on them (single-class tail passes are skipped)."""
+        return self._epoch_passes()[1]
 
 
 class IndexedClips(Dataset):
@@ -213,15 +248,25 @@ def clip_embeddings(
     return F.normalize(emb.float().view(b, t, -1).mean(dim=1), dim=-1)
 
 
-def _closed_accuracy(
-    X: np.ndarray, labels: np.ndarray, classes: np.ndarray, support: dict[int, np.ndarray]
-) -> float:
-    """Nearest-prototype accuracy of all points against one support draw."""
+def _closed_accuracy(X: np.ndarray, labels: np.ndarray, support: dict[int, np.ndarray]) -> float:
+    """Nearest-prototype accuracy over the points whose class holds a support prototype.
+
+    ``pred`` indexes the prototype rows, which follow the ``support`` insertion order: they are
+    mapped back to class values before the comparison, so a filtered support (the eligible
+    classes of a few-shot draw) is scored against the right truths instead of being offset
+    against the full class list. Points whose class has no prototype are dropped -- the
+    closed-set protocol of :func:`echocg_osc.fewshot.evaluate` scores eligible classes only.
+    """
     protos = prototypes(X, support)
     pred, _accepted, _d = assign(X, protos)
-    truth = np.searchsorted(classes, labels)
-    known = truth < len(classes)
-    return float((pred[known] == truth[known]).mean())
+    support_classes = list(support.keys())
+    pred_classes = np.asarray(
+        [support_classes[p] if p >= 0 else -1 for p in pred.tolist()], dtype=np.int64
+    )
+    scored = np.isin(labels, support_classes)
+    if not scored.any():
+        return float("nan")
+    return float((pred_classes[scored] == labels[scored]).mean())
 
 
 # ----- trainer ------------------------------------------------------------------------------
@@ -485,20 +530,21 @@ class EmbedTrainer:
         self._load_parent_encoder()
         self.encoder.to(self.device)
         self.mean, self.std = B.backbone_stats(self.encoder.backbone)
-        trainable = sum(p.numel() for p in self.encoder.parameters() if p.requires_grad)
-        self.logger.info(
-            "encoder backbone=%s latent=%d params=%.2fM (trainable %.3fM)",
-            cfg.backbone,
-            cfg.latent_dim,
-            sum(p.numel() for p in self.encoder.parameters()) / 1e6,
-            trainable / 1e6,
-        )
         if self.stage == "latent":
             for name, parameter in self.encoder.named_parameters():
                 parameter.requires_grad_(name.startswith("head"))
         else:
             for parameter in self.encoder.parameters():
                 parameter.requires_grad_(True)
+        trainable = sum(p.numel() for p in self.encoder.parameters() if p.requires_grad)
+        self.logger.info(
+            "encoder backbone=%s latent=%d params=%.3fM trainable=%.3fM (%s)",
+            cfg.backbone,
+            cfg.latent_dim,
+            sum(p.numel() for p in self.encoder.parameters()) / 1e6,
+            trainable / 1e6,
+            "projection head only, backbone frozen" if self.stage == "latent" else "whole encoder",
+        )
         parameters = [p for p in self.encoder.parameters() if p.requires_grad]
         if not parameters:
             raise ValueError("no trainable parameters: refusing to run an empty optimisation")
@@ -640,23 +686,24 @@ class EmbedTrainer:
         # 5-shot few-shot accuracy over seeded support draws; a corpus too small for 5 clips
         # per class (tests, smoke runs) falls back to the largest feasible k
         shots = min(FEWSHOT_SHOTS, max((len(idx_by_class[c]) for c in classes), default=1))
+        eligible = [c for c in classes if len(idx_by_class[c]) >= shots]
         accs = []
         for repeat in range(FEWSHOT_REPEATS):
-            rng = np.random.default_rng(derive_seed(cfg.seed, "val-fewshot", epoch, repeat))
-            eligible = [c for c in classes if len(idx_by_class[c]) >= shots]
             if len(eligible) < 2:
                 break
+            rng = np.random.default_rng(derive_seed(cfg.seed, "val-fewshot", epoch, repeat))
             support = draw_support(idx_by_class, eligible, shots, rng)
-            accs.append(_closed_accuracy(X, y, classes, support))
+            accs.append(_closed_accuracy(X, y, support))
         metrics: dict[str, Any] = {
             "val_fewshot_acc": float(np.mean(accs)) if accs else float("nan"),
             "val_fewshot_k": int(shots),
+            "val_fewshot_classes": len(eligible),
             "val_fewshot_repeats": len(accs),
             "val_clips": int(len(y)),
         }
         # all-clip prototypes (the classic monitoring accuracy)
         support_all = {c: idx_by_class[c] for c in classes}
-        metrics["val_proto_acc"] = _closed_accuracy(X, y, classes, support_all)
+        metrics["val_proto_acc"] = _closed_accuracy(X, y, support_all)
         # batch-hard triplet loss over deterministic P-K batches of the clip embeddings
         losses = []
         try:
@@ -690,18 +737,22 @@ class EmbedTrainer:
         epochs = cfg.embed.joint_epochs if self.stage == "joint" else cfg.max_epochs
         if self.stage == "joint":
             max_lr = cfg.embed.max_lr if cfg.embed.max_lr is not None else cfg.lr * cfg.lr_decay
+            scheduler_steps = self.sampler.minable_batches()
             self.scheduler = torch.optim.lr_scheduler.OneCycleLR(
                 self.optimizer,
                 max_lr=max_lr,
-                total_steps=max(1, epochs * steps_per_epoch),
+                total_steps=max(1, epochs * scheduler_steps),
                 pct_start=cfg.embed.onecycle_pct_start,
                 anneal_strategy="cos",
                 div_factor=cfg.embed.onecycle_div_factor,
                 final_div_factor=cfg.embed.onecycle_final_div_factor,
             )
             self.logger.info(
-                "stage 3 (joint): %d epochs, OneCycleLR peak %.2e (start %.2e)",
+                "stage 3 (joint): %d epochs x %d minable batches of %d per epoch, "
+                "OneCycleLR peak %.2e (start %.2e)",
                 epochs,
+                scheduler_steps,
+                steps_per_epoch,
                 max_lr,
                 max_lr / cfg.embed.onecycle_div_factor,
             )
