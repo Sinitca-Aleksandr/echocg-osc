@@ -13,8 +13,6 @@ eval_windows_per_clip: 16   # export / offline evaluation
 final_full_eval: false      # once after training: evaluate over the FULL val split (final_eval.json)
 decoder: D2                 # D1 | D2 | D3
 latent_dim: 256
-beta: 1.0e-3                # KL weight after warm-up (sweep 1e-4, 1e-3, 1e-2)
-kl_warmup_epochs: 5         # linear warm-up of beta (runs once, at the start of LR step 1)
 eta: 1.0                    # weight of the SSIM term
 ssim_window: 11             # Gaussian window, sigma 1.5
 batch_size: 64
@@ -36,8 +34,6 @@ num_init_workers: 8           # threads filling the pool at startup
 num_replace_workers: 4        # threads preparing replacements per epoch
 num_workers: 0              # DataLoader processes: must be 0 on Windows (spawn)
 embed:
-  head: linear              # linear | mlp (the L2 embedding head of stages 2-3)
-  #embed_dim: 256           # embedding size; null follows latent_dim
   margin: 0.2               # cosine margin of the triplet loss
   classes_per_batch: 16     # P of the PK sampler
   samples_per_class: 4      # K of the PK sampler

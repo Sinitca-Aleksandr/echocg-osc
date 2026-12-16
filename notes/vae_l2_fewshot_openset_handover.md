@@ -4,7 +4,7 @@
 
 Run `notebooks/vae_l2_fewshot_openset.ipynb` top to bottom on the main computer after the
 three-stage pipeline has trained on real data (`scripts/run_pipeline.ps1 -Name <n>`: stage 1
-VAE, stage 2 head, stage 3 joint). The notebook exports the L2 embeddings of the two stage
+autoencoder, stage 2 latent projection, stage 3 joint). The notebook exports the L2 embeddings of the two stage
 runs once (manifest-guarded, restartable) and produces the five few-shot / open-set test
 tables and figures of the evaluation plan under `artifacts/paper/` (`vae_l2_*` prefix):
 
@@ -26,11 +26,12 @@ support distances.
 
 * The pipeline code exists and passes `uv run pytest` (234 tests; the baseline before this
   change was 192): persistent clip cache (`transform.PREPROCESSING_VERSION = "1"`),
-  `LrChain`, `EmbedHead`/`Encoder.embed`, `train_embed.py` (stages 2–3), `fewshot.py`,
+  `LrChain`, `Encoder.embed`, `train_embed.py` (stages 2–3), `fewshot.py`,
   `echocg train-embed`, `scripts/run_pipeline.ps1`.
 * `runs/vae-l2-fewshot-openset/embeddings/` does **not** exist yet: no stage run has trained
-  on real data. `runs/full-d3-*` are the OLD 128-dim VAE runs — they have no embedding head
-  and are NOT inputs of this notebook (they stay in the two older notebooks).
+  on real data. `runs/full-d3-*` are the OLD 128-dim VAE runs — they are NOT inputs of this
+  notebook (they were evaluated in the two older notebooks, now deleted with the VAE-era
+  migration).
 * The notebook exists with all code cells compiled (`compile()` checked); it has NOT been
   executed — it needs the stage runs first.
 
@@ -48,7 +49,7 @@ support distances.
   disagree on `k`, `spatial_size`, `prob_threshold` or `label_space`.
 * The export cache lives under `runs/vae-l2-fewshot-openset/embeddings/` (gitignored, like
   everything under `runs/`). Deleting it costs a full export pass (~2 x 10 805 clips x 2
-  encoders); the manifests make a restart cheap — never delete single `{part}_mu.npy` files
+  encoders); the manifests make a restart cheap — never delete single `{part}_emb.npy` files
   under a live manifest.
 
 ## 4. Step 1 — train the pipeline (once, before the notebook)
@@ -57,7 +58,7 @@ support distances.
 .\scripts\run_pipeline.ps1 -Name full-d4 -Backbone resnet18
 ```
 
-This runs `echocg index`, stage 1 (`runs/full-d4`), stage 2 (`runs/full-d4-head`), stage 3
+This runs `echocg index`, stage 1 (`runs/full-d4`), stage 2 (`runs/full-d4-latent`), stage 3
 (`runs/full-d4-joint`) and one export. The persistent clip cache is filled by stage 1's first
 epoch (~230 GB at the full split on the `cache_dir` drive — the trainer refuses a smaller
 drive; the smoke of 2026-12-15 measured the fill at about 2.5 clips/s on the RTX 5090).
@@ -70,7 +71,7 @@ A shorter real-data check of the whole chain (this exact sequence was executed o
 ## 5. Step 2 — notebook pre-flight (5 minutes)
 
 Set `STAGE1_RUN` in the notebook's section 2 to the pipeline's stage-1 name (default
-`full-d4`) and check `ENCODERS` resolves to `runs/<n>-head` and `runs/<n>-joint`. Then run
+`full-d4`) and check `ENCODERS` resolves to `runs/<n>-latent` and `runs/<n>-joint`. Then run
 cells 1–3 only (setup, configuration, data guards): they must print the environment, the two
 run configurations and the labelled-part counts (test 1 calibration ≈ 5,109 clips at the
 default `prob_threshold=0.9`, `psax_apical` printed as dropped).
@@ -112,16 +113,16 @@ and the head-vs-joint difference.
     (`{'dicom': 1501, 'image': 483}`) landed in `env.txt`, `COMPLETE` carried the step record
     and `final_lr` (the `lr_steps=1` + `max_step_epochs=1` smoke chain ended after epoch 1 as
     designed).
-  * stage 2 (`train-embed --stage head`, 80 labelled clips, `a3c` correctly excluded for
+  * stage 2 (`train-embed --stage latent`, 80 labelled clips, `a3c` correctly excluded for
     having one clip): first run exposed a real bug — two padded P-K chunks whose only distinct
     clip is one can meet in one batch, leaving the batch-hard mining without positives and the
     mean loss NaN. Fixed twice over: `_chunks` now pads a short chunk with DISTINCT clips of
     the class when it has them, and the epoch loop skips a batch without minable triplets (and
     asserts the loss is finite). Rerun (`runs/smoke-chain-head2`): `triplet 0.187`,
-    `active 1.00`, `val_proto_acc 0.96`, checkpoint `stage="head"` + parent sha256.
+    `active 1.00`, `val_proto_acc 0.96`, checkpoint `stage="latent"` + parent sha256.
   * stage 3 (`--stage joint`, parent = the head run): OneCycleLR peak 1e-5, `final_lr 9.9e-7`.
   * `export-embeddings runs/smoke-chain-joint val --processes 8`: 91,136 windows x 3 frames x
-    256 dims, unit-norm (mean 1.0), `export.json` records `"embedding": "l2"`. NOTE: `split`
+    256 dims, unit-norm (mean 1.0), `export.json` records `"embedding": "z"`. NOTE: `split`
     is a POSITIONAL argument (`... export-embeddings <run> val`), not `--split`.
 * The two older few-shot notebooks: one-line `cache_dir=None` change + full re-execution
   (baseline 2.7 min with one `[skip]`; CAMEO 0.8 min; both `failed=None`, `SUMMARY OK`).

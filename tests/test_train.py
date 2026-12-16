@@ -15,7 +15,7 @@ from scipy.ndimage import binary_erosion
 from echocg_osc import train as L
 from echocg_osc.export import load_encoder, load_run_config
 from echocg_osc.mimic_echo import build_dataset
-from echocg_osc.models import VAE
+from echocg_osc.models import Autoencoder
 from echocg_osc.train import (
     LrChain,
     Trainer,
@@ -166,7 +166,7 @@ def test_plot_reconstructions_writes_a_grid(tmp_path):
 
 def test_checkpoint_round_trip(tmp_path, make_cfg, tiny_backbone):
     cfg = make_cfg()
-    model = VAE(cfg.backbone, cfg.latent_dim, cfg.decoder, cfg.pretrained, cfg.size)
+    model = Autoencoder(cfg.backbone, cfg.latent_dim, cfg.decoder, cfg.pretrained, cfg.size)
     (tmp_path / "checkpoints").mkdir()
     path = tmp_path / "checkpoints" / "best.pt"
     save_checkpoint(
@@ -174,13 +174,13 @@ def test_checkpoint_round_trip(tmp_path, make_cfg, tiny_backbone):
         model.encoder,
         cfg,
         epoch=3,
-        val_metrics={"val_elbo": 0.5},
+        val_metrics={"val_rec": 0.5},
         decoder_state=model.decoder.state_dict(),
     )
     payload = load_checkpoint(path)
-    assert payload["epoch"] == 3 and payload["val_metrics"] == {"val_elbo": 0.5}
+    assert payload["epoch"] == 3 and payload["val_metrics"] == {"val_rec": 0.5}
     assert payload["backbone"] == cfg.backbone and payload["latent_dim"] == cfg.latent_dim
-    assert payload["stage"] == "vae" and "decoder_state" in payload
+    assert payload["stage"] == "ae" and "decoder_state" in payload
     assert "embed_head" not in payload and "parent" not in payload
     assert any(key.startswith("backbone.") for key in payload["encoder"])
     assert any(key.startswith("head.") for key in payload["encoder"])
@@ -336,7 +336,7 @@ def test_fit_runs_two_epochs_and_writes_the_run_directory(trainer_factory, make_
     trainer = trainer_factory("smoke")
     summary = trainer.fit()
     root = trainer.paths.root
-    assert summary["best_epoch"] in (1, 2) and np.isfinite(summary["best_val_elbo"])
+    assert summary["best_epoch"] in (1, 2) and np.isfinite(summary["best_val_rec"])
     for name in (
         "config.yaml",
         "metrics.jsonl",
@@ -357,14 +357,14 @@ def test_fit_runs_two_epochs_and_writes_the_run_directory(trainer_factory, make_
     assert (root / "recon").is_dir() and any((root / "recon").glob("*.png"))
     metrics = _lines(root / "metrics.jsonl")
     assert [m["epoch"] for m in metrics] == [1, 2]
-    assert all(np.isfinite(m["val_elbo"]) for m in metrics)
+    assert all(np.isfinite(m["val_rec"]) for m in metrics)
     assert all(m["step"] == 0 and m["step_epoch"] == e for e, m in enumerate(metrics, start=1))
     # 18 clips -> 18 windows per epoch, 4 batches of 4 with drop_last
     assert metrics[0]["train_windows"] == 16
     assert metrics[0]["val_frames"] == 4 * 2 * 3  # four val clips x 2 windows x 3 frames
-    assert "val_active_dims" in metrics[0] and "val_proto_acc" not in metrics[0]  # no trusted val
+    assert "val_proto_acc" not in metrics[0]  # no trusted val
     assert metrics[0]["lr"] == metrics[1]["lr"]  # constant inside a step (warm-up done)
-    assert metrics[1]["bad_epochs"] == metrics[0]["bad_epochs"] + 1  # ELBO got worse
+    assert summary["best_epoch"] == min(metrics, key=lambda m: m["val_rec"])["epoch"]
     env = (root / "env.txt").read_text(encoding="utf-8")
     assert "mask_source_train" in env and "dicom" in env and "cache_dir" in env
 
@@ -422,10 +422,10 @@ def test_tensorboard_flag_writes_the_epoch_scalars(trainer_factory):
     acc = event_accumulator.EventAccumulator(str(root / "tensorboard"))
     acc.Reload()
     tags = set(acc.Tags()["scalars"])
-    assert {"train/total", "train/data_wait_frac", "val/elbo", "val/active_dims", "lr"} <= tags
-    elbo = acc.Scalars("val/elbo")
-    assert [e.step for e in elbo] == [1, 2]  # against the epoch axis, one point per epoch
-    assert all(math.isfinite(e.value) for e in elbo)
+    assert {"train/total", "train/data_wait_frac", "val/rec", "lr"} <= tags
+    rec = acc.Scalars("val/rec")
+    assert [e.step for e in rec] == [1, 2]  # against the epoch axis, one point per epoch
+    assert all(math.isfinite(e.value) for e in rec)
 
 
 def test_limited_fast_run_trains_and_captures_validation_embeddings(trainer_factory):
@@ -478,10 +478,10 @@ def test_final_full_eval_covers_the_whole_val_split(trainer_factory):
     assert trainer.val_embeddings is not None  # the training-time state is restored
     final = json.loads(trainer.paths.final_eval.read_text(encoding="utf-8"))
     assert final["val_frames"] == 4 * 2 * 3  # the corpus's full val split (4 clips), k=3
-    assert np.isfinite(final["val_elbo"]) and "val_active_dims" in final
+    assert np.isfinite(final["val_rec"])
     complete = json.loads((trainer.paths.root / "COMPLETE").read_text(encoding="utf-8"))
-    assert complete["final_full_val_elbo"] == pytest.approx(final["val_elbo"])
-    assert summary["final_full_val_elbo"] == pytest.approx(final["val_elbo"])
+    assert complete["final_full_val_rec"] == pytest.approx(final["val_rec"])
+    assert summary["final_full_val_rec"] == pytest.approx(final["val_rec"])
     assert "final full evaluation" in (trainer.paths.root / "train.log").read_text(encoding="utf-8")
 
 
@@ -491,8 +491,8 @@ def test_best_checkpoint_loads_as_an_encoder(trainer_factory):
     encoder, payload = load_encoder(trainer.paths.root, device="cpu")
     assert not encoder.training and encoder.latent_dim == 8 and encoder.in_features == 16
     with torch.no_grad():
-        mu, logvar = encoder(torch.rand(2, 3, 224, 224))
-    assert mu.shape == logvar.shape == (2, 8)
+        z = encoder(torch.rand(2, 3, 224, 224))
+    assert z.shape == (2, 8)
     assert payload["config"]["backbone"] == "tiny"
 
 
@@ -505,7 +505,7 @@ def test_validation_is_identical_across_accesses(trainer_factory):
 
 
 def test_given_model_and_datasets_are_used(trainer_factory, corpus, split_dir, tiny_backbone):
-    model = VAE("tiny", 8, "D1", False, 224)
+    model = Autoencoder("tiny", 8, "D1", False, 224)
     train_dataset = build_dataset(
         corpus["mimic_root"],
         split_dir,
@@ -591,29 +591,6 @@ def test_masked_ssim_ignores_distortion_outside_the_mask():
     assert a.item() > 0.0  # the distortion inside the mask is still measured
 
 
-def test_kl_matches_a_monte_carlo_estimate():
-    generator = torch.Generator().manual_seed(2)
-    mu = torch.randn(16, 8, generator=generator)
-    logvar = 0.5 * torch.randn(16, 8, generator=generator)
-    closed = L.kl_gaussian(mu, logvar).item()
-    samples = 40000
-    z = mu[:, None] + torch.exp(0.5 * logvar)[:, None] * torch.randn(
-        16, samples, 8, generator=generator
-    )
-    diff = z - mu[:, None]
-    log_q = -0.5 * (diff**2 / torch.exp(logvar)[:, None]).sum(-1) - 0.5 * (
-        logvar.sum(-1)[:, None] + 8 * math.log(2 * math.pi)
-    )
-    log_p = -0.5 * (z**2).sum(-1) - 0.5 * 8 * math.log(2 * math.pi)
-    estimate = (log_q - log_p).mean().item()
-    assert closed == pytest.approx(estimate, abs=1e-2)
-    assert L.kl_gaussian(mu, logvar).item() == pytest.approx(
-        L.kl_per_dimension(mu, logvar).sum().item()
-    )
-    assert L.kl_per_dimension(mu, logvar).shape == (8,)
-    assert L.kl_gaussian(torch.zeros(4, 3), torch.zeros(4, 3)).item() == 0.0
-
-
 def test_masked_l1_ignores_errors_outside_the_mask_and_handles_empty_masks():
     generator = torch.Generator().manual_seed(3)
     x = torch.rand(3, 1, 8, 8, generator=generator)
@@ -629,63 +606,46 @@ def test_masked_l1_ignores_errors_outside_the_mask_and_handles_empty_masks():
     assert L.masked_l1(x, recon, empty).item() == 0.0
 
 
-def _model_output(n_frames: int = 6, size: int = 24, latent: int = 4):
+def _model_output(n_frames: int = 6, size: int = 24):
     generator = torch.Generator().manual_seed(4)
     target = torch.rand(n_frames, 1, size, size, generator=generator)
     recon = (target + 0.05 * torch.randn(target.shape, generator=generator)).clamp(0, 1)
     mask = torch.rand(n_frames, size, size, generator=generator) > 0.3
-    mu = torch.randn(n_frames, latent, generator=generator)
-    logvar = 0.3 * torch.randn(n_frames, latent, generator=generator)
-    return target, recon, mask, mu, logvar
+    return target, recon, mask
 
 
-def test_vae_loss_is_the_weighted_sum_of_its_terms():
-    target, recon, mask, mu, logvar = _model_output()
+def test_ae_loss_is_the_weighted_sum_of_its_terms():
+    target, recon, mask = _model_output()
     mask_eroded = erode_mask(mask, 11)
-    breakdown, total = L.vae_loss(
-        recon, target, mask, mask_eroded, mu, logvar, beta=1e-2, eta=0.5, ssim_window=11
-    )
-    l1, ssim, kl = float(breakdown.l1), float(breakdown.ssim), float(breakdown.kl)
-    assert total.item() == pytest.approx(l1 + 0.5 * ssim + 1e-2 * kl)
+    breakdown, total = L.ae_loss(recon, target, mask, mask_eroded, eta=0.5, ssim_window=11)
+    l1, ssim = float(breakdown.l1), float(breakdown.ssim)
+    assert total.item() == pytest.approx(l1 + 0.5 * ssim)
     assert float(breakdown.rec) == pytest.approx(l1 + 0.5 * ssim)
     assert float(breakdown.total) == pytest.approx(total.item()) and not bool(breakdown.mask_empty)
-    assert set(breakdown.as_dict()) == {"l1", "ssim", "kl", "rec", "total", "beta", "mask_empty"}
+    assert set(breakdown.as_dict()) == {"l1", "ssim", "rec", "total", "mask_empty"}
 
 
-def test_vae_loss_is_identical_under_autocast_and_handles_empty_masks():
-    target, recon, mask, mu, logvar = _model_output()
+def test_ae_loss_is_identical_under_autocast_and_handles_empty_masks():
+    target, recon, mask = _model_output()
     mask_eroded = erode_mask(mask, 11)
     with torch.autocast("cpu", dtype=torch.bfloat16):
-        under_autocast, _ = L.vae_loss(recon, target, mask, mask_eroded, mu, logvar, beta=1e-3)
-    plain, _ = L.vae_loss(recon, target, mask, mask_eroded, mu, logvar, beta=1e-3)
+        under_autocast, _ = L.ae_loss(recon, target, mask, mask_eroded)
+    plain, _ = L.ae_loss(recon, target, mask, mask_eroded)
     assert under_autocast == plain
     empty = torch.zeros_like(mask)
-    empty_breakdown, total = L.vae_loss(recon, target, empty, empty, mu, logvar, beta=1e-3)
+    empty_breakdown, total = L.ae_loss(recon, target, empty, empty)
     assert bool(empty_breakdown.mask_empty)
     assert float(empty_breakdown.l1) == float(empty_breakdown.ssim) == 0.0
-    assert total.item() == pytest.approx(1e-3 * float(empty_breakdown.kl))
-    with pytest.raises(ValueError, match="finite"):
-        L.vae_loss(recon, target, mask, mask_eroded, mu, logvar, beta=math.nan)
-
-
-def test_beta_schedule_and_active_dimensions():
-    assert L.beta_at(0.0, 1e-3, 5) == 0.0
-    assert L.beta_at(2.5, 1e-3, 5) == pytest.approx(5e-4)
-    assert L.beta_at(9.0, 1e-3, 5) == 1e-3
-    assert L.beta_at(0.0, 1e-3, 0) == 1e-3  # no warm-up
-    generator = torch.Generator().manual_seed(5)
-    assert L.active_dimensions(torch.randn(64, 8, generator=generator), torch.zeros(64, 8)) == 8
-    assert L.active_dimensions(torch.zeros(64, 8), torch.zeros(64, 8)) == 0  # collapsed posterior
+    assert total.item() == 0.0
 
 
 def test_gradient_flows_through_the_total():
-    target, recon, mask, mu, logvar = _model_output()
+    target, recon, mask = _model_output()
     recon.requires_grad_(True)
-    mu.requires_grad_(True)
     mask_eroded = erode_mask(mask, 11)
-    _, total = L.vae_loss(recon, target, mask, mask_eroded, mu, logvar, beta=1e-3)
+    _, total = L.ae_loss(recon, target, mask, mask_eroded)
     total.backward()
-    assert recon.grad is not None and mu.grad is not None and torch.isfinite(recon.grad).all()
+    assert recon.grad is not None and torch.isfinite(recon.grad).all()
 
 
 # ----- batch preparation -------------------------------------------------------------------------

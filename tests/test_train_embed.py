@@ -155,18 +155,18 @@ def test_clip_embeddings_are_unit_norm_and_uint8_scaled():
 
 # ----- the two stages ---------------------------------------------------------------------------
 @pytest.fixture(scope="module")
-def vae_run(embed_env, tiny_registered):
-    embed_env["train_vae"]("vae")
-    return "vae"
+def ae_run(embed_env, tiny_registered):
+    embed_env["train_ae"]("ae")
+    return "ae"
 
 
 @pytest.fixture(scope="module")
-def head_run(embed_env, vae_run):
+def latent_run(embed_env, ae_run):
     trainer = EmbedTrainer(
         embed_env["make_cfg"](),
-        "vae-head",
-        stage="head",
-        from_run="vae",
+        "ae-latent",
+        stage="latent",
+        from_run="ae",
         data_root=embed_env["root"],
         split_dir=embed_env["split_dir"],
         device="cpu",
@@ -175,18 +175,18 @@ def head_run(embed_env, vae_run):
     return trainer
 
 
-def test_stage_head_trains_only_the_head(vae_run, head_run):
-    payload = load_checkpoint(head_run.paths.best)
-    assert payload["stage"] == "head" and payload["embed_head"] == "linear"
-    assert payload["embed_dim"] == 8 and "decoder_state" not in payload
-    assert payload["parent"]["run"] == "vae" and payload["parent"]["sha256"]
-    parent = load_checkpoint(head_run.paths.root.parent / "vae" / "checkpoints" / "best.pt")
-    # the frozen encoder kept the parent's weights (only embed_head.* was trained)
+def test_stage_latent_trains_only_the_projection(latent_run):
+    payload = load_checkpoint(latent_run.paths.best)
+    assert payload["stage"] == "latent" and "embed_head" not in payload
+    assert "decoder_state" not in payload
+    assert payload["parent"]["run"] == "ae" and payload["parent"]["sha256"]
+    parent = load_checkpoint(latent_run.paths.root.parent / "ae" / "checkpoints" / "best.pt")
+    # the frozen backbone kept the parent's weights (only head.* was trained)
     for key in payload["encoder"]:
-        if key.startswith("embed_head"):
+        if key.startswith("head."):
             continue
         assert torch.equal(payload["encoder"][key], parent["encoder"][key]), key
-    metrics = _lines(head_run.paths.metrics)
+    metrics = _lines(latent_run.paths.metrics)
     assert {"train_triplet", "train_dist_pos", "train_dist_neg", "train_frac_active"} <= set(
         metrics[0]
     )
@@ -194,22 +194,22 @@ def test_stage_head_trains_only_the_head(vae_run, head_run):
     # max_step_epochs=1 caps every step at one epoch: the counters reset when the cap hits
     assert metrics[0]["step_epoch"] == 0 and metrics[0]["bad_epochs"] == 0
     assert metrics[0]["step"] == 1 and metrics[0]["lr"] == pytest.approx(1e-4)
-    env = head_run.paths.env.read_text(encoding="utf-8")
-    assert "stage: head" in env and "parent_run: vae" in env
-    complete = json.loads(head_run.paths.complete.read_text(encoding="utf-8"))
+    env = latent_run.paths.env.read_text(encoding="utf-8")
+    assert "stage: latent" in env and "parent_run: ae" in env
+    complete = json.loads(latent_run.paths.complete.read_text(encoding="utf-8"))
     assert complete["steps"] and complete["final_lr"] > 0
 
 
-def test_stage_head_writes_tensorboard_scalars(embed_env, vae_run):
-    """Stages 2-3 share the logger: tensorboard=true writes the epoch scalars of the head
+def test_stage_latent_writes_tensorboard_scalars(embed_env, ae_run):
+    """Stages 2-3 share the logger: tensorboard=true writes the epoch scalars of the latent
     stage next to metrics.jsonl."""
     from tensorboard.backend.event_processing import event_accumulator
 
     trainer = EmbedTrainer(
         embed_env["make_cfg"](tensorboard=True),
-        "vae-head-tb",
-        stage="head",
-        from_run="vae",
+        "ae-latent-tb",
+        stage="latent",
+        from_run="ae",
         data_root=embed_env["root"],
         split_dir=embed_env["split_dir"],
         device="cpu",
@@ -224,12 +224,12 @@ def test_stage_head_writes_tensorboard_scalars(embed_env, vae_run):
 
 
 @pytest.fixture(scope="module")
-def joint_run(embed_env, head_run):
+def joint_run(embed_env, latent_run):
     trainer = EmbedTrainer(
         embed_env["make_cfg"](),
-        "vae-joint",
+        "ae-joint",
         stage="joint",
-        from_run="vae-head",
+        from_run="ae-latent",
         data_root=embed_env["root"],
         split_dir=embed_env["split_dir"],
         device="cpu",
@@ -238,21 +238,21 @@ def joint_run(embed_env, head_run):
     return trainer
 
 
-def test_stage_joint_loads_the_head_and_runs_onecycle(joint_run):
+def test_stage_joint_loads_the_projection_and_runs_onecycle(joint_run):
     summary = joint_run.fit()
-    assert summary["stage"] == "joint" and summary["parent"]["run"] == "vae-head"
+    assert summary["stage"] == "joint" and summary["parent"]["run"] == "ae-latent"
     assert summary["epochs"] == 1
     payload = load_checkpoint(joint_run.paths.best)
-    assert payload["stage"] == "joint" and payload["embed_head"] == "linear"
+    assert payload["stage"] == "joint" and "embed_head" not in payload
     metrics = _lines(joint_run.paths.metrics)
     assert metrics[0]["lr"] > 0  # the OneCycleLR stepped
     complete = json.loads(joint_run.paths.complete.read_text(encoding="utf-8"))
     assert complete["steps"] is None and complete["epochs"] == 1
 
 
-def test_encoder_of_an_embed_run_loads_with_a_unit_norm_head(joint_run):
+def test_encoder_of_an_embed_run_loads_with_a_unit_norm_latent(joint_run):
     encoder, payload = load_encoder(joint_run.paths.root, device="cpu")
-    assert encoder.l2 and encoder.embed_dim == 8 and not encoder.training
+    assert not encoder.training
     with torch.no_grad():
         emb = encoder.embed(torch.rand(3, 3, 32, 32))
     assert emb.shape == (3, 8)
@@ -260,12 +260,12 @@ def test_encoder_of_an_embed_run_loads_with_a_unit_norm_head(joint_run):
     assert payload["config"]["backbone"] == "tiny"
 
 
-def test_a_stage_refuses_a_parent_of_another_latent_dim(embed_env, vae_run):
+def test_a_stage_refuses_a_parent_of_another_latent_dim(embed_env, ae_run):
     trainer = EmbedTrainer(
         embed_env["make_cfg"](latent_dim=16),
         "wrong-latent",
-        stage="head",
-        from_run="vae",
+        stage="latent",
+        from_run="ae",
         data_root=embed_env["root"],
         split_dir=embed_env["split_dir"],
         device="cpu",
@@ -278,7 +278,7 @@ def test_a_stage_refuses_a_missing_parent(embed_env):
     trainer = EmbedTrainer(
         embed_env["make_cfg"](),
         "no-parent",
-        stage="head",
+        stage="latent",
         from_run="never-trained",
         data_root=embed_env["root"],
         split_dir=embed_env["split_dir"],
@@ -288,13 +288,13 @@ def test_a_stage_refuses_a_missing_parent(embed_env):
         trainer.fit()
 
 
-def test_stage_head_validates_the_stage_argument(embed_env):
+def test_a_stage_validates_the_stage_argument(embed_env):
     with pytest.raises(ValueError, match="stage"):
         EmbedTrainer(
             embed_env["make_cfg"](),
             "bad-stage",
             stage="both",
-            from_run="vae",
+            from_run="ae",
             data_root=embed_env["root"],
             split_dir=embed_env["split_dir"],
             device="cpu",

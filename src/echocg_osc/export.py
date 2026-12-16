@@ -1,12 +1,10 @@
 """Inference utilities: load a trained encoder and export frame embeddings of a dataset.
 
-Export keeps every frame's embedding (the posterior mean ``mu`` of a VAE, its L2-normalised
-head projection for the embedding stages) and the posterior ``logvar`` so that window and
-clip aggregations can be chosen later: ``{split}_mu.npy`` is ``[N, K, d]`` float32 for *N*
-windows of *K* frames (*m* evenly spaced windows per clip), ``{split}_logvar.npy`` the
-matching log-variances, and ``{split}_index.parquet`` maps windows to clips, subjects, views
-and labels. Inference runs in float32 with cuDNN autotuning disabled, so two exports of one
-run are identical.
+Export keeps every frame's embedding: the unit-sphere latent ``z`` of the autoencoder, so
+``{split}_emb.npy`` is ``[N, K, D]`` float32 for *N* windows of *K* frames (*m* evenly spaced
+windows per clip) and ``{split}_index.parquet`` maps windows to clips, subjects, views and
+labels. Inference runs in float32 with cuDNN autotuning disabled, so two exports of one run
+are identical.
 """
 
 from __future__ import annotations
@@ -30,7 +28,7 @@ from monai.transforms import Compose, ScaleIntensityRanged
 from torch.utils.data import DataLoader
 
 from echocg_osc.config import Config, config_from_stored
-from echocg_osc.models import EmbedHead, Encoder, backbone_stats, create_backbone, to_encoder_input
+from echocg_osc.models import Encoder, backbone_stats, create_backbone, to_encoder_input
 from echocg_osc.splits import write_parquet, write_text_atomic
 from echocg_osc.train import load_checkpoint
 from echocg_osc.transforms import build_transform_chain, collate_cine_batches
@@ -50,31 +48,24 @@ INDEX_SCHEMA = pa.schema(
 
 @dataclass(frozen=True)
 class ExportResult:
-    mu_path: Path
-    logvar_path: Path
+    emb_path: Path
     index_path: Path
     n_windows: int
     windows_per_clip: int
     k: int
     latent_dim: int
-    embedding: str = "mu"
+    embedding: str = "z"
 
 
 def load_encoder(
     run_dir: Path | str, checkpoint: str = "best.pt", device: str | torch.device = "cpu"
 ) -> tuple[Encoder, dict]:
-    """Rebuild the encoder (backbone + latent head, plus the embedding head of stages 2-3)
-    of a run from one of its checkpoints."""
+    """Rebuild the encoder (backbone + latent projection) of a run from one of its checkpoints."""
     run_dir = Path(run_dir)
     payload = load_checkpoint(run_dir / "checkpoints" / checkpoint)
     backbone = create_backbone(payload["backbone"], pretrained=False)
     size = int(payload["config"]["spatial_size"][0])
-    embed_head = None
-    if payload.get("embed_head"):
-        embed_head = EmbedHead(
-            int(payload["latent_dim"]), int(payload["embed_dim"]), payload["embed_head"]
-        )
-    encoder = Encoder(backbone, int(payload["latent_dim"]), size, embed_head)
+    encoder = Encoder(backbone, int(payload["latent_dim"]), size)
     encoder.load_state_dict(payload["encoder"])
     encoder.to(device).eval()
     return encoder, payload
@@ -101,12 +92,10 @@ def export_embeddings(
     entries: Iterable[dict] | None = None,
     windows: Iterator[np.ndarray] | None = None,
 ) -> ExportResult:
-    """Export ``[N, K, d]`` embeddings for *windows_per_clip* evenly spaced windows per clip.
+    """Export ``[N, K, D]`` embeddings for *windows_per_clip* evenly spaced windows per clip.
 
-    Each window's frames go through ``encoder.embed``: the posterior mean for a VAE run
-    (``embedding == "mu"``), its L2-normalised head projection for the embedding stages
-    (``"l2"``). ``{split}_mu.npy`` holds the embeddings, ``{split}_logvar.npy`` the matching
-    log-variances of the raw forward pass (so the VAE posteriors stay exportable).
+    Each window's frames go through ``encoder.embed``: the unit-sphere latent ``z`` of every
+    stage (``embedding == "z"``). ``{split}_emb.npy`` holds the embeddings.
 
     *dataset* is a val/test-style dataset (one cached item per clip, ``(m*k, S, S)`` frames)
     whose ``data`` attribute is the raw dataset with the ``datalist``; the output order is the
@@ -122,7 +111,7 @@ def export_embeddings(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     entries = list(entries) if entries is not None else list(dataset.data.datalist)
-    latent_dim = encoder.embed_dim if encoder.l2 else encoder.latent_dim
+    latent_dim = encoder.latent_dim
     mean, std = backbone_stats(encoder.backbone)
     if windows is None:
         loader = DataLoader(
@@ -136,9 +125,7 @@ def export_embeddings(
     else:
         batches = _batched(windows, batch_size)
 
-    embedding_kind = "l2" if encoder.l2 else "mu"
-    mu_all = np.full((len(entries), windows_per_clip, k, latent_dim), np.nan, dtype=np.float32)
-    logvar_all = np.full_like(mu_all, np.nan)
+    emb_all = np.full((len(entries), windows_per_clip, k, latent_dim), np.nan, dtype=np.float32)
     cudnn_flags = (
         torch.backends.cudnn.flags(benchmark=False, deterministic=True)
         if device.type == "cuda"
@@ -157,13 +144,9 @@ def export_embeddings(
             b, t, size, _ = clips.shape
             m = t // k
             x = to_encoder_input(clips.reshape(b * t, 1, size, size), mean, std)
-            mu, logvar = encoder(x)
-            emb = encoder.project(mu)
-            mu_all[position : position + b, :m] = (
+            emb = encoder.embed(x)
+            emb_all[position : position + b, :m] = (
                 emb.float().view(b, m, k, latent_dim).cpu().numpy()
-            )
-            logvar_all[position : position + b, :m] = (
-                logvar.float().view(b, m, k, latent_dim).cpu().numpy()
             )
             position += b
     encoder.train(was_training)
@@ -193,21 +176,18 @@ def export_embeddings(
             "window": [j for _ in entries for j in range(windows_per_clip)],
         }
     )
-    mu_path = out_dir / f"{split}_mu.npy"
-    logvar_path = out_dir / f"{split}_logvar.npy"
+    emb_path = out_dir / f"{split}_emb.npy"
     index_path = out_dir / f"{split}_index.parquet"
-    flat_mu = mu_all.reshape(len(entries) * windows_per_clip, k, latent_dim)
-    flat_logvar = logvar_all.reshape(flat_mu.shape)
+    flat_emb = emb_all.reshape(len(entries) * windows_per_clip, k, latent_dim)
     table = pa.Table.from_pandas(index, schema=INDEX_SCHEMA, preserve_index=False)
-    # the three files are written whole next to the target, then swapped in within milliseconds:
+    # the files are written whole next to the target, then swapped in within milliseconds:
     # an interrupted export never leaves a half-written file behind
     staging = out_dir / ".staging"
     staging.mkdir(exist_ok=True)
     try:
-        np.save(staging / mu_path.name, flat_mu)
-        np.save(staging / logvar_path.name, flat_logvar)
+        np.save(staging / emb_path.name, flat_emb)
         write_parquet(table, staging / index_path.name)
-        for name in (mu_path.name, logvar_path.name, index_path.name):
+        for name in (emb_path.name, index_path.name):
             os.replace(staging / name, out_dir / name)
     finally:
         shutil.rmtree(staging, ignore_errors=True)
@@ -217,22 +197,21 @@ def export_embeddings(
     )
     manifest[split] = {
         "checkpoint": checkpoint,
-        "n_windows": int(flat_mu.shape[0]),
+        "n_windows": int(flat_emb.shape[0]),
         "k": int(k),
         "latent_dim": int(latent_dim),
         "windows_per_clip": int(windows_per_clip),
-        "embedding": embedding_kind,
+        "embedding": "z",
     }
     write_text_atomic(manifest_path, json.dumps(manifest, indent=2) + "\n")
     return ExportResult(
-        mu_path,
-        logvar_path,
+        emb_path,
         index_path,
         len(entries) * windows_per_clip,
         windows_per_clip,
         k,
         latent_dim,
-        embedding_kind,
+        "z",
     )
 
 
@@ -323,15 +302,14 @@ def decode_windows(
         yield from pool.map(_decode, list(entries), chunksize=2)
 
 
-def load_embeddings(out_dir: Path | str, split: str) -> tuple[np.ndarray, np.ndarray, pd.DataFrame]:
-    """The export of one split; three files that do not belong together are an error."""
+def load_embeddings(out_dir: Path | str, split: str) -> tuple[np.ndarray, pd.DataFrame]:
+    """The export of one split; the files that do not belong together are an error."""
     out_dir = Path(out_dir)
-    mu = np.load(out_dir / f"{split}_mu.npy")
-    logvar = np.load(out_dir / f"{split}_logvar.npy")
+    emb = np.load(out_dir / f"{split}_emb.npy")
     index = pd.read_parquet(out_dir / f"{split}_index.parquet")
-    if mu.ndim != 3 or logvar.shape != mu.shape or len(index) != mu.shape[0]:
+    if emb.ndim != 3 or len(index) != emb.shape[0]:
         raise ValueError(
-            f"the export of {split} in {out_dir} is mixed: mu {mu.shape}, logvar "
-            f"{logvar.shape}, {len(index)} index rows; export the split again"
+            f"the export of {split} in {out_dir} is mixed: emb {emb.shape}, "
+            f"{len(index)} index rows; export the split again"
         )
-    return mu, logvar, index
+    return emb, index

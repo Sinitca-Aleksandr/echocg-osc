@@ -1,11 +1,12 @@
 # echocg-osc
 
 Code for the article on reliability-aware open-set echocardiographic view classification.
-The pipeline trains a variational autoencoder (ImageNet backbone + latent head, shared
-convolutional decoder) over the locally available MIMIC-IV-ECHO clips on masked L1 + SSIM +
-KL (stage 1), then an L2 embedding head on the frozen encoder with a batch-hard triplet loss
-(stage 2) and finally the whole encoder + head under a OneCycleLR (stage 3). The resulting
-unit-sphere embeddings are evaluated few-shot and open-set on MIMIC-IV-ECHO and CAMEO.
+The pipeline trains a deterministic autoencoder whose latent lives on the unit sphere
+(ImageNet backbone + latent projection, shared convolutional decoder) over the locally
+available MIMIC-IV-ECHO clips on masked L1 + SSIM (stage 1), then the latent projection on
+the frozen backbone with a batch-hard triplet loss (stage 2) and finally the whole encoder
+under a OneCycleLR (stage 3). The resulting unit-sphere embeddings are evaluated few-shot
+and open-set on MIMIC-IV-ECHO and CAMEO.
 
 ## Installation
 
@@ -33,12 +34,11 @@ and the persistent clip cache) and `runs/` (training runs).
 uv run echocg split                                   # patient-level 80/20 manifests -> data/splits/mimic-echoview
 uv run echocg index                                   # DICOM index of the local mirror (a full SHA-256 pass the first time)
 uv run echocg inspect-masks --split val --n 50        # PNG overlays for visual QA of the sector masks
-uv run echocg train --backbone resnet18 --name full-d4                        # stage 1: the VAE
-uv run echocg train-embed --vae-run full-d4 --stage head                      # stage 2: the L2 head
-uv run echocg train-embed --vae-run full-d4 --stage joint                     # stage 3: encoder + head
-uv run echocg export-embeddings runs/full-d4-joint val --processes 8   # L2 embeddings (mu for a VAE run)
+uv run echocg train --backbone resnet18 --name full-d4                        # stage 1: the autoencoder
+uv run echocg train-embed --run full-d4 --stage latent                        # stage 2: the projection
+uv run echocg train-embed --run full-d4 --stage joint                         # stage 3: the whole encoder
+uv run echocg export-embeddings runs/full-d4-joint val --processes 8   # the unit-sphere z
 .\scripts\run_pipeline.ps1 -Name full-d4              # the four commands above in order
-.\scripts\run_grid.ps1 -Stage All                     # beta / decoder / backbone grid (tables in artifacts/paper/tables)
 ```
 
 `configs/base.yaml` is the base of every command even when `--config` is not given; CLI flags and
@@ -55,16 +55,16 @@ fields of old runs do not matter). The DICOM index is rebuilt only by `echocg in
 `--set refresh_index=true`: every other command reads the cached one and stops with a message
 when it is missing.
 
-## Stage 1: the VAE (training)
+## Stage 1: the autoencoder (training)
 
 Stage 1's LR is a chain of `lr_steps` convergence steps at `lr * lr_decay**i`, constant inside a
-step (`LrChain`): a step ends when `val_elbo` has not improved by `min_delta` (relative) for
-`patience` validations or after `max_step_epochs`; the run ends after the last step or at
-`max_epochs`. The LR and KL warm-ups run once, at the start of step 1. Validation reports the
-ELBO at the final beta so epochs stay comparable across the KL warm-up; `best.pt` holds the
-lowest validation ELBO over all steps, and `COMPLETE` records the per-step summary
-(`{step, lr, epochs, best_epoch, best_val}`) and the final LR. Stage 2 drives the same chain
-from the 5-shot few-shot accuracy (higher is better); stage 3 runs a fixed-length OneCycleLR
+step (`LrChain`): a step ends when `val_rec` (the masked reconstruction `l1 + eta*ssim`) has
+not improved by `min_delta` (relative) for `patience` validations or after `max_step_epochs`;
+the run ends after the last step or at `max_epochs`. The LR warm-up runs once, at the start of
+step 1. `best.pt` holds the lowest validation `val_rec` over all steps, and `COMPLETE` records
+the per-step summary (`{step, lr, epochs, best_epoch, best_val}`) and the final LR
+(`best_val_rec` / `final_full_val_rec`). Stage 2 drives the same chain from the 5-shot few-shot
+accuracy (higher is better); stage 3 runs a fixed-length OneCycleLR
 (`embed.onecycle_*`, peak `embed.max_lr` or `lr * lr_decay`).
 
 ## Datasets (MONAI)
@@ -114,7 +114,7 @@ test = cameo.build_dataset(data_root, "configs/cameo/split.csv", split="test", f
   its subject's split (`echocg split` manifests, patient-level 80/20 over all annotated
   subjects); clips without any annotation stay in `train` only, with `label=None`, for
   label-free training. `label_space` selects the supervised classes: the nine designated views
-  (`view9`) or the 23 raw ECHOVIEW keys (`echoview`, the VAE default; the reserved unknowns
+   (`view9`) or the 23 raw ECHOVIEW keys (`echoview`, the default; the reserved unknowns
   `a5c`/`rvinf`/`suprasternal`/`other` never receive a supervised label). `label` is `None`
   when the ECHOVIEW confidence is not above `prob_threshold` (default 0.9) or the clip is
   unannotated; such clips stay in the dataset for label-free training. Batch such datasets
@@ -149,13 +149,13 @@ test = cameo.build_dataset(data_root, "configs/cameo/split.csv", split="test", f
   startup). `cache_num=0` disables the layer and restores the plain persistent dataset exactly;
   `cache_num` at or above the split size warns and does the same. Stages 2-3 and validation keep
   the plain persistent dataset (the PK sampler needs stable class-conditional indices).
-* **Embedding stages.** Stage 2 trains only the `embed.head` (linear or MLP) on the frozen
-  encoder with a batch-hard triplet loss over P-K batches (`embed.classes_per_batch` classes x
-  `embed.samples_per_class` clips, one random window per clip); classes with fewer than two
-  labelled clips (at the defaults `a2c_lvocc_s`, `a3c_lvocc_s`) are not trained and logged.
-  Stage 3 unfreezes the encoder under a fixed-length OneCycleLR. Both monitor the 5-shot
-  prototype accuracy on the labelled val clips; `best.pt` holds the best few-shot accuracy.
-  The few-shot / open-set evaluation itself lives in `echocg_osc.fewshot` and the notebook.
+* **Embedding stages.** Stage 2 trains only the latent projection (`head`) on the frozen
+   backbone with a batch-hard triplet loss over P-K batches (`embed.classes_per_batch` classes x
+   `embed.samples_per_class` clips, one random window per clip); classes with fewer than two
+   labelled clips are not trained and logged. Stage 3 unfreezes the whole encoder under a
+   fixed-length OneCycleLR. Both monitor the 5-shot
+   prototype accuracy on the labelled val clips; `best.pt` holds the best few-shot accuracy.
+   The few-shot / open-set evaluation itself lives in `echocg_osc.fewshot` and the notebook.
 * **TensorBoard.** On by default (`configs/base.yaml`; `tensorboard: false` or
   `--set tensorboard=false` to turn off): every epoch's scalars of stages 1-3 are written to
   `<run>/tensorboard/`: `train_*` metrics under `train/`, `val_*` under `val/`, the rest (`lr`,

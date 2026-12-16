@@ -157,24 +157,20 @@ class PathsConfig(BaseModel):
 
 
 class EmbedConfig(BaseModel):
-    """The L2 embedding head and its training knobs (stages 2-3, ``train_embed``).
+    """The embedding stages' training knobs (stages 2-3, ``train_embed``).
 
-    The head maps the encoder's posterior mean to a unit-sphere embedding:
-    ``linear`` is one ``nn.Linear`` (L2-normalised), ``mlp`` is
-    ``Linear(in, 2*out) -> GELU -> Linear(2*out, out)``. ``embed_dim=None``
-    follows ``latent_dim``. The triplet batches draw ``classes_per_batch``
-    classes with ``samples_per_class`` clips each; ``margin`` is the cosine
-    margin of ``TripletMarginWithDistanceLoss``. ``joint_epochs`` is the fixed
-    length of stage 3 under its ``OneCycleLR`` (``onecycle_*`` parameters,
-    ``max_lr=None`` derives the peak from ``lr * lr_decay``).
-    ``exclude_classes`` drops ECHOVIEW keys from the training classes (a strict
-    open-set variant; no run in the current plan).
+    Stage ``latent`` trains the encoder's latent projection on the frozen backbone;
+    stage ``joint`` unfreezes the whole encoder. The triplet batches draw
+    ``classes_per_batch`` classes with ``samples_per_class`` clips each; ``margin``
+    is the cosine margin of ``TripletMarginWithDistanceLoss``. ``joint_epochs`` is
+    the fixed length of stage 3 under its ``OneCycleLR`` (``onecycle_*`` parameters,
+    ``max_lr=None`` derives the peak from ``lr * lr_decay``). ``exclude_classes``
+    drops ECHOVIEW keys from the training classes (a strict open-set variant; no
+    run in the current plan).
     """
 
     model_config = {"extra": "forbid"}
 
-    head: Literal["linear", "mlp"] = "linear"
-    embed_dim: int | None = Field(None, ge=1)
     margin: float = Field(0.2, gt=0.0)
     classes_per_batch: int = Field(16, ge=1)
     samples_per_class: int = Field(4, ge=1)
@@ -187,7 +183,7 @@ class EmbedConfig(BaseModel):
 
 
 class Config(DatasetPaths, BaseSettings):
-    """All hyperparameters of one training run (regime a: plain VAE)."""
+    """All hyperparameters of one training run (the deterministic autoencoder)."""
 
     model_config = SettingsConfigDict(
         env_file=None,
@@ -220,8 +216,6 @@ class Config(DatasetPaths, BaseSettings):
     latent_dim: int = Field(256, ge=1)
 
     # loss
-    beta: float = Field(1.0e-3, ge=0.0)
-    kl_warmup_epochs: int = Field(5, ge=0)
     eta: float = Field(1.0, ge=0.0)
     ssim_window: int = Field(11, ge=3)
 
@@ -251,7 +245,7 @@ class Config(DatasetPaths, BaseSettings):
     num_init_workers: int = Field(8, ge=1)  # threads filling the pool at startup
     num_replace_workers: int = Field(4, ge=1)  # threads preparing replacements per epoch
 
-    # embedding head (stages 2-3, trained by echocg train-embed)
+    # embedding stages (stages 2-3, trained by echocg train-embed)
     embed: EmbedConfig = EmbedConfig()
 
     # DataLoader

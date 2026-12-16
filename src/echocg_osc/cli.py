@@ -216,14 +216,11 @@ def index_cmd(
 def train(
     name: Annotated[
         str,
-        typer.Option(
-            "--name", help="Run name; defaults to <backbone>-<decoder>-beta<beta>-seed<seed>."
-        ),
+        typer.Option("--name", help="Run name; defaults to <backbone>-<decoder>-seed<seed>."),
     ] = "",
     config: ConfigOption = None,
     backbone: Annotated[str | None, typer.Option()] = None,
     decoder: Annotated[str | None, typer.Option()] = None,
-    beta: Annotated[float | None, typer.Option(min=0.0)] = None,
     max_epochs: Annotated[int | None, typer.Option(min=1)] = None,
     seed: Annotated[int | None, typer.Option(min=0)] = None,
     latent_dim: Annotated[int | None, typer.Option(min=1)] = None,
@@ -237,14 +234,13 @@ def train(
     ] = None,
     verbose: VerboseOption = False,
 ) -> None:
-    """Train stage 1: the VAE over the MIMIC-IV-ECHO clips (persistent clip cache)."""
+    """Train stage 1: the autoencoder over the MIMIC-IV-ECHO clips (persistent clip cache)."""
     _configure_logging(verbose)
     overrides = {
         k: v
         for k, v in (
             ("backbone", backbone),
             ("decoder", decoder),
-            ("beta", beta),
             ("max_epochs", max_epochs),
             ("seed", seed),
             ("latent_dim", latent_dim),
@@ -257,7 +253,7 @@ def train(
     cfg = load_config(
         _base_config(config, "base.yaml"), merge_overrides(overrides, parse_set(set or []))
     )
-    run_name = name or f"{cfg.backbone}-{cfg.decoder}-beta{cfg.beta:g}-seed{cfg.seed}"
+    run_name = name or f"{cfg.backbone}-{cfg.decoder}-seed{cfg.seed}"
     if _skip_if_trained(cfg, run_name):
         return
     root = load_settings().require("dataset_mimic_iv_echo_path")
@@ -268,29 +264,29 @@ def train(
 @app.command("train-embed")
 @_refusals_only
 def train_embed_cmd(
-    vae_run: Annotated[
+    run: Annotated[
         str,
         typer.Option(
-            "--vae-run",
-            help="Name of the stage-1 VAE run whose encoder this stage trains on.",
+            "--run",
+            help="Name of the stage-1 autoencoder run whose encoder this stage trains on.",
         ),
     ] = "",
     stage: Annotated[
-        Literal["head", "joint"],
+        Literal["latent", "joint"],
         typer.Option(
             "--stage",
-            help="head: the embedding head on the frozen encoder; joint: encoder + head.",
+            help="latent: the projection on the frozen backbone; joint: the whole encoder.",
         ),
-    ] = "head",
+    ] = "latent",
     from_run: Annotated[
         str | None,
         typer.Option(
             "--from",
-            help="Parent run (defaults to --vae-run for head, <vae-run>-head for joint).",
+            help="Parent run (defaults to --run for latent, <run>-latent for joint).",
         ),
     ] = None,
     name: Annotated[
-        str | None, typer.Option("--name", help="Run name (defaults to <vae-run>-<stage>).")
+        str | None, typer.Option("--name", help="Run name (defaults to <run>-<stage>).")
     ] = None,
     config: ConfigOption = None,
     device: DeviceOption = "cuda",
@@ -300,18 +296,18 @@ def train_embed_cmd(
     ] = None,
     verbose: VerboseOption = False,
 ) -> None:
-    """Train stage 2 (head) or stage 3 (joint): the L2 embedding over the VAE encoder."""
+    """Train stage 2 (latent) or stage 3 (joint): the L2 embedding over the autoencoder."""
     _configure_logging(verbose)
     if stage not in STAGES:
         _fail(ValueError(f"stage must be one of {STAGES}, got {stage!r}"))
-    if not vae_run:
-        _fail(ValueError("--vae-run is required: the stage-1 VAE run of this embedding"))
-    if stage == "head":
-        parent = from_run or vae_run
-        run_name = name or f"{vae_run}-head"
+    if not run:
+        _fail(ValueError("--run is required: the stage-1 autoencoder run of this embedding"))
+    if stage == "latent":
+        parent = from_run or run
+        run_name = name or f"{run}-latent"
     else:
-        parent = from_run or f"{vae_run}-head"
-        run_name = name or f"{vae_run}-joint"
+        parent = from_run or f"{run}-latent"
+        run_name = name or f"{run}-joint"
     cfg = load_config(_base_config(config, "base.yaml"), parse_set(set or []))
     if _skip_if_trained(cfg, run_name):
         return
@@ -348,8 +344,8 @@ def export_embeddings_cmd(
     out: Annotated[Path | None, typer.Option()] = None,
     verbose: VerboseOption = False,
 ) -> None:
-    """Export frame embeddings (posterior means, or the L2 head projections of stages 2-3)
-    of a trained run for one split."""
+    """Export frame embeddings (the autoencoder's unit-sphere ``z``) of a trained run for
+    one split."""
     _configure_logging(verbose)
     encoder, payload = load_encoder(run, checkpoint, device)
     cfg = config_from_stored(payload["config"])
@@ -388,7 +384,7 @@ def export_embeddings_cmd(
     )
     typer.echo(
         f"{result.n_windows} windows x {result.k} frames x {result.latent_dim} dims "
-        f"-> {result.mu_path}"
+        f"-> {result.emb_path}"
     )
 
 

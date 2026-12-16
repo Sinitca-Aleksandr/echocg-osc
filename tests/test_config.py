@@ -39,7 +39,7 @@ def test_default_config_is_valid():
     assert cfg.backbone == "resnet18"
     assert cfg.k == 3 and cfg.prob_threshold == 0.9
     assert cfg.decoder == "D2" and cfg.latent_dim == 256
-    assert cfg.beta == 1.0e-3 and cfg.kl_warmup_epochs == 5 and cfg.eta == 1.0
+    assert cfg.eta == 1.0 and cfg.ssim_window == 11
     assert cfg.val_windows_per_clip == 4 and cfg.eval_windows_per_clip == 16
     assert cfg.lr_steps == 4 and cfg.lr_decay == 0.1
     assert cfg.patience == 5 and cfg.min_delta == 1.0e-3
@@ -54,7 +54,6 @@ def test_default_config_is_valid():
 def test_default_embed_config():
     cfg = Config.model_validate({"_env_file": None})
     embed = cfg.embed
-    assert embed.head == "linear" and embed.embed_dim is None
     assert embed.margin == 0.2
     assert embed.classes_per_batch == 16 and embed.samples_per_class == 4
     assert embed.exclude_classes == [] and embed.joint_epochs == 30
@@ -72,7 +71,7 @@ def test_shipped_base_yaml_loads():
     assert "pools" not in data["paths"]
     cfg = load_config(BASE_YAML, env_file=None)
     assert cfg.lr_steps == 4 and cfg.cache_dir == Path("data/persistent-cache")
-    assert cfg.embed.head == "linear" and cfg.embed.classes_per_batch == 16
+    assert cfg.embed.classes_per_batch == 16
     assert cfg.sector.threshold == 0.02 and cfg.sector.closing_radius == 5
     assert cfg.paths.splits == Path("data/splits")
 
@@ -99,7 +98,6 @@ def test_lr_chain_values_are_validated():
 
 def test_embed_values_are_validated():
     for overrides in (
-        {"embed": {"head": "nope"}},
         {"embed": {"margin": 0.0}},
         {"embed": {"classes_per_batch": 0}},
         {"embed": {"joint_epochs": 0}},
@@ -180,9 +178,9 @@ def test_invalid_values_are_rejected():
 
 def test_cli_override_wins_over_yaml(tmp_path):
     path = tmp_path / "c.yaml"
-    path.write_text(yaml.safe_dump({"beta": 0.25, "sector": {"threshold": 0.05}}), encoding="utf-8")
-    cfg = load_config(path, {"beta": 0.5, "decoder": "D3"}, env_file=None)
-    assert cfg.beta == 0.5 and cfg.decoder == "D3"
+    path.write_text(yaml.safe_dump({"eta": 0.25, "sector": {"threshold": 0.05}}), encoding="utf-8")
+    cfg = load_config(path, {"eta": 0.5, "decoder": "D3"}, env_file=None)
+    assert cfg.eta == 0.5 and cfg.decoder == "D3"
     assert cfg.sector.threshold == 0.05
 
 
@@ -201,7 +199,7 @@ def test_embed_is_a_nested_override_target(tmp_path):
     overrides = parse_set(["embed.margin=0.35", "embed.joint_epochs=5"])
     cfg = load_config(BASE_YAML, overrides, env_file=None)
     assert cfg.embed.margin == 0.35 and cfg.embed.joint_epochs == 5
-    assert cfg.embed.head == "linear"  # siblings kept
+    assert cfg.embed.samples_per_class == 4  # siblings kept
 
 
 def test_env_variables_are_picked_up(tmp_path, monkeypatch):
@@ -221,17 +219,17 @@ def test_env_file_is_read_and_process_env_wins(tmp_path):
 
 
 def test_parse_set():
-    assert parse_set(["beta=1e-2", "pretrained=false", "backbone=efficientnet_b0"]) == {
-        "beta": 1e-2,
+    assert parse_set(["eta=0.5", "pretrained=false", "backbone=efficientnet_b0"]) == {
+        "eta": 0.5,
         "pretrained": False,
         "backbone": "efficientnet_b0",
     }
     assert parse_set(["sector.threshold=0.03"]) == {"sector": {"threshold": 0.03}}
     with pytest.raises(Exception, match="key=value"):
-        parse_set(["beta"])
+        parse_set(["eta"])
 
 
 def test_to_yaml_round_trip():
-    cfg = Config.model_validate({"beta": 0.5, "_env_file": None})
+    cfg = Config.model_validate({"eta": 0.5, "_env_file": None})
     again = Config.model_validate({**yaml.safe_load(cfg.to_yaml()), "_env_file": None})
     assert again == cfg

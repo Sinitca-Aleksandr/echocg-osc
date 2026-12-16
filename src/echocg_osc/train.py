@@ -1,22 +1,20 @@
-"""Training loop of stage 1 (the VAE): its losses, batch preparation and the LR chain.
+"""Training loop of stage 1 (the autoencoder): its losses, batch preparation and the LR chain.
 
 Data comes from the persistent clip datasets of :mod:`echocg_osc.mimic_echo`
 (``with_mask=True``): the train cache files hold whole preprocessed clips and every access
 draws a fresh random K-frame window, so one epoch presents one random window per clip over
 the ENTIRE datalist (the cache is filled on first use, epoch 1 pays the decodes). Validation
 draws ``val_windows_per_clip`` evenly spaced windows per validation clip; nothing is random
-there, so the whole chain is cached and identical every epoch, with a fixed posterior sample
-(``torch.Generator`` seed 0). Validation reports the ELBO at the final beta so that epochs
-stay comparable across the KL warm-up; ``best.pt`` holds the epoch with the lowest
-validation ELBO over all steps.
+there, so the whole chain is cached and identical every epoch. The objective is the masked
+reconstruction ``l1 + eta * ssim`` (``val_rec``); ``best.pt`` holds the epoch with the lowest
+validation ``val_rec`` over all steps.
 
 The LR is a chain of ``lr_steps`` convergence steps at ``lr * lr_decay**i`` (constant inside
-a step; :class:`LrChain`): a step ends when ``val_elbo`` has not improved by
-``min_delta`` (relative) for ``patience`` epochs, or after ``max_step_epochs``; the run ends
-after the last step or at ``max_epochs``. The LR warm-up and the KL warm-up run once, at the
-start of step 1.
+a step; :class:`LrChain`): a step ends when ``val_rec`` has not improved by ``min_delta``
+(relative) for ``patience`` epochs, or after ``max_step_epochs``; the run ends after the
+last step or at ``max_epochs``. The LR warm-up runs once, at the start of step 1.
 
-The losses (masked L1, masked SSIM, KL) are computed in float32 even under bf16 autocast, and
+The losses (masked L1, masked SSIM) are computed in float32 even under bf16 autocast, and
 the encoder input, reconstruction target and eroded sector mask are built on the target device
 so that no DataLoader worker has to do it.
 """
@@ -48,7 +46,7 @@ from torch.utils.data import DataLoader
 from echocg_osc import mimic_echo
 from echocg_osc import models as B
 from echocg_osc.config import AmpDtype, Config, anchor, config_from_stored, read_yaml_config
-from echocg_osc.models import VAE, count_parameters
+from echocg_osc.models import Autoencoder, count_parameters
 from echocg_osc.seeds import derive_seed, loader_generator, seed_everything, worker_init_fn
 from echocg_osc.splits import (
     assert_datasets_disjoint,
@@ -72,7 +70,6 @@ AMP_DTYPES: dict[AmpDtype, torch.dtype | None] = {
     AmpDtype.FLOAT32: None,
 }
 RECON_EVERY = 10
-VAL_GENERATOR_SEED = 0
 
 
 # ----- run directory -----------------------------------------------------------------------
@@ -479,8 +476,8 @@ def warmup_factor(optimizer_step: int, warmup_steps: int) -> float:
 class LrChain:
     """The chain of ``steps`` convergence steps at ``base_lr * decay**i`` (constant inside a step).
 
-    Stage 1 (VAE) drives it with ``val_elbo`` (``lower_is_better=True``), stage 2 with
-    ``val_fewshot_acc`` (``lower_is_better=False``); stage 3 runs a fixed-length
+    Stage 1 (the autoencoder) drives it with ``val_rec`` (``lower_is_better=True``), stage 2
+    with ``val_fewshot_acc`` (``lower_is_better=False``); stage 3 runs a fixed-length
     ``OneCycleLR`` instead. A step ends when the validation metric has not improved by
     ``min_delta`` (relative to ``|best|``) for ``patience`` validations, or after
     ``max_step_epochs`` epochs; the LR drops by ``decay`` and the per-step counters reset.
@@ -577,7 +574,7 @@ class LrChain:
         return out
 
 
-def make_optimizer(model: VAE, cfg: Config) -> torch.optim.Optimizer:
+def make_optimizer(model: Autoencoder, cfg: Config) -> torch.optim.Optimizer:
     return torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
 
 
@@ -674,8 +671,7 @@ def save_checkpoint(
     val_metrics: dict[str, Any],
     *,
     decoder_state: dict[str, torch.Tensor] | None = None,
-    embed_head: str | None = None,
-    stage: str = "vae",
+    stage: str = "ae",
     parent: dict[str, Any] | None = None,
     git_commit: str | None = None,
 ) -> None:
@@ -683,10 +679,9 @@ def save_checkpoint(
 
     The payload of every stage keeps the same keys (``backbone, latent_dim, decoder,
     feature_dim, encoder, epoch, seed, val_metrics, git_commit, config``); ``decoder_state``
-    is written only for stage-1 VAE runs, ``embed_head``/``embed_dim`` only when an embedding
-    head is attached, ``parent`` ({run, checkpoint, sha256}) for stages 2-3. *git_commit* is
-    the hash the trainer captured when the run started; without it the hash of the moment is
-    written, which misnames a run that outlived a commit.
+    is written only for stage-1 autoencoder runs, ``parent`` ({run, checkpoint, sha256}) for
+    stages 2-3. *git_commit* is the hash the trainer captured when the run started; without
+    it the hash of the moment is written, which misnames a run that outlived a commit.
     """
     payload: dict[str, Any] = {
         "backbone": cfg.backbone,
@@ -703,9 +698,6 @@ def save_checkpoint(
     }
     if decoder_state is not None:
         payload["decoder_state"] = decoder_state
-    if embed_head is not None:
-        payload["embed_head"] = embed_head
-        payload["embed_dim"] = int(encoder.embed_dim)
     if parent is not None:
         payload["parent"] = parent
     save_payload(path, payload)
@@ -774,7 +766,7 @@ class Trainer:
         data_root: Path | str,
         split_dir: Path | str | None = None,
         device: torch.device | str | None = None,
-        model: VAE | None = None,
+        model: Autoencoder | None = None,
         train_dataset=None,
         val_dataset=None,
         force: bool = False,
@@ -817,7 +809,7 @@ class Trainer:
         self.recon_indices: list[int] = []
         self.val_embeddings: np.ndarray | None = None
         self.val_labels: list[str | None] | None = None
-        self.best_elbo = math.inf
+        self.best_rec = math.inf
         self.best_epoch = 0
         self._handlers: list[logging.Handler] = []
         self._setup_done = False
@@ -947,7 +939,9 @@ class Trainer:
         self._check_cache_disk()
 
         if self.model is None:
-            self.model = VAE(cfg.backbone, cfg.latent_dim, cfg.decoder, cfg.pretrained, cfg.size)
+            self.model = Autoencoder(
+                cfg.backbone, cfg.latent_dim, cfg.decoder, cfg.pretrained, cfg.size
+            )
         self.model.to(self.device)
         self.mean, self.std = B.backbone_stats(self.model.encoder.backbone)
         self.logger.info(
@@ -1018,11 +1012,9 @@ class Trainer:
         self._setup_done = True
 
     # ----- epochs ---------------------------------------------------------------------------
-    def _run_model(
-        self, prepared: PreparedBatch, generator: torch.Generator
-    ) -> dict[str, torch.Tensor]:
+    def _run_model(self, prepared: PreparedBatch) -> dict[str, torch.Tensor]:
         with autocast_context(self.device, self.cfg):
-            return self.model(prepared.x, generator=generator)
+            return self.model(prepared.x)
 
     def _train_epoch(self, epoch: int, first_step: int, steps_per_epoch: int) -> dict[str, Any]:
         cfg, model = self.cfg, self.model
@@ -1030,7 +1022,6 @@ class Trainer:
         steps = len(self.train_loader)
         # loss terms accumulate on the device: float() per step would sync the GPU every step
         sums: dict[str, torch.Tensor] = defaultdict(lambda: torch.zeros((), device=self.device))
-        beta_sum = 0.0
         mask_empty_any: torch.Tensor | None = None
         n_frames = n_windows = 0
         data_s = gpu_s = 0.0
@@ -1048,17 +1039,13 @@ class Trainer:
             lr = self.chain.lr_for(first_step + step, steps_per_epoch)
             for group in self.optimizer.param_groups:
                 group["lr"] = lr
-            beta_t = beta_at((epoch - 1) + step / steps, cfg.beta, cfg.kl_warmup_epochs)
             with amp:
                 out = model(prepared.x)
-            breakdown, total = vae_loss(
+            breakdown, total = ae_loss(
                 out["recon"],
                 prepared.target,
                 prepared.mask_frames,
                 prepared.mask_eroded_frames,
-                out["mu"],
-                out["logvar"],
-                beta=beta_t,
                 eta=cfg.eta,
                 ssim_window=cfg.ssim_window,
             )
@@ -1078,17 +1065,14 @@ class Trainer:
             nf = int(prepared.target.shape[0])
             n_frames += nf
             n_windows += prepared.n_windows
-            for key in ("l1", "ssim", "kl", "rec", "total"):
+            for key in ("l1", "ssim", "rec", "total"):
                 sums[key] += getattr(breakdown, key) * nf
-            beta_sum += beta_t
             flag = breakdown.mask_empty
             mask_empty_any = flag if mask_empty_any is None else mask_empty_any | flag
         epoch_s = data_s + gpu_s
         metrics = {
-            f"train_{k}": float(sums[k]) / max(1, n_frames)
-            for k in ("l1", "ssim", "kl", "rec", "total")
+            f"train_{k}": float(sums[k]) / max(1, n_frames) for k in ("l1", "ssim", "rec", "total")
         }
-        metrics["train_beta_mean"] = beta_sum / max(1, steps)
         if mask_empty_any is not None and bool(mask_empty_any):
             logger.warning("empty sector mask in some train batches: reconstruction terms set to 0")
         metrics["train_windows"] = n_windows
@@ -1102,11 +1086,10 @@ class Trainer:
     def _validate(self) -> dict[str, Any]:
         cfg, model = self.cfg, self.model
         model.eval()
-        generator = torch.Generator(device=self.device).manual_seed(VAL_GENERATOR_SEED)
         sums: dict[str, torch.Tensor] = defaultdict(lambda: torch.zeros((), device=self.device))
         mask_empty_any: torch.Tensor | None = None
         n_frames = 0
-        mus, logvars, labels = [], [], []
+        zs, labels = [], []
         views = [
             entry["view"] if entry["label"] is not None else None for entry in self.raw_val.datalist
         ]
@@ -1115,46 +1098,37 @@ class Trainer:
             prepared = prepare_batch_on_device(
                 batch, self.mean, self.std, self.device, cfg.ssim_window, cfg.k
             )
-            out = self._run_model(prepared, generator)
-            breakdown, _ = vae_loss(
+            out = self._run_model(prepared)
+            breakdown, _ = ae_loss(
                 out["recon"],
                 prepared.target,
                 prepared.mask_frames,
                 prepared.mask_eroded_frames,
-                out["mu"],
-                out["logvar"],
-                beta=cfg.beta,
                 eta=cfg.eta,
                 ssim_window=cfg.ssim_window,
             )
             nf = int(prepared.target.shape[0])
             n_frames += nf
-            for key in ("l1", "ssim", "kl", "rec", "total"):
+            for key in ("l1", "ssim", "rec", "total"):
                 sums[key] += getattr(breakdown, key) * nf
             flag = breakdown.mask_empty
             mask_empty_any = flag if mask_empty_any is None else mask_empty_any | flag
-            mus.append(out["mu"].detach().float().cpu())
-            logvars.append(out["logvar"].detach().float().cpu())
+            zs.append(out["z"].detach().float().cpu())
             per_clip = prepared.n_windows // max(1, prepared.n_clips)
             labels.extend(
                 views[i] for i in range(offset, offset + prepared.n_clips) for _ in range(per_clip)
             )
             offset += prepared.n_clips
-        mu = torch.cat(mus)
-        logvar = torch.cat(logvars)
+        z = torch.cat(zs)
         metrics = {
-            f"val_{k}": float(sums[k]) / max(1, n_frames)
-            for k in ("l1", "ssim", "kl", "rec", "total")
+            f"val_{k}": float(sums[k]) / max(1, n_frames) for k in ("l1", "ssim", "rec", "total")
         }
         if mask_empty_any is not None and bool(mask_empty_any):
             logger.warning(
                 "empty sector mask in some validation batches: reconstruction terms set to 0"
             )
-        # Comparable across the KL warm-up: reconstruction plus KL at the final beta.
-        metrics["val_elbo"] = metrics["val_rec"] + cfg.beta * metrics["val_kl"]
         metrics["val_frames"] = n_frames
-        metrics["val_active_dims"] = active_dimensions(mu, logvar)
-        emb = mu.view(-1, cfg.k, cfg.latent_dim).mean(dim=1).numpy()
+        emb = z.view(-1, cfg.k, cfg.latent_dim).mean(dim=1).numpy()
         if len(labels) == len(emb):
             named = [(e, lbl) for e, lbl in zip(emb, labels, strict=True) if lbl is not None]
             if len(named) > 1 and len({lbl for _, lbl in named}) > 1:
@@ -1195,10 +1169,10 @@ class Trainer:
                 global_step += steps_per_epoch
                 val_m = self._validate()
                 epoch_s = time.perf_counter() - t_epoch
-                signal = self.chain.update(val_m["val_elbo"], epoch)
-                is_best = val_m["val_elbo"] < self.best_elbo
+                signal = self.chain.update(val_m["val_rec"], epoch)
+                is_best = val_m["val_rec"] < self.best_rec
                 if is_best:
-                    self.best_elbo = float(val_m["val_elbo"])
+                    self.best_rec = float(val_m["val_rec"])
                     self.best_epoch = epoch
                 metrics = {
                     "epoch": epoch,
@@ -1212,21 +1186,18 @@ class Trainer:
                 append_jsonl(self.paths.metrics, metrics)
                 log_tensorboard(self._tb, metrics, epoch)
                 self.logger.info(
-                    "epoch %3d  step %d/%d  train l1 %.4f ssim %.4f kl %.3f total %.4f | "
-                    "val l1 %.4f ssim %.4f kl %.3f elbo %.4f active %d | "
+                    "epoch %3d  step %d/%d  train l1 %.4f ssim %.4f total %.4f | "
+                    "val l1 %.4f ssim %.4f rec %.4f | "
                     "lr %.2e | data wait %.0f%% | bad %d | %.0fs",
                     epoch,
                     self.chain.step + 1,
                     self.chain.steps,
                     train_m["train_l1"],
                     train_m["train_ssim"],
-                    train_m["train_kl"],
                     train_m["train_total"],
                     val_m["val_l1"],
                     val_m["val_ssim"],
-                    val_m["val_kl"],
-                    val_m["val_elbo"],
-                    val_m["val_active_dims"],
+                    val_m["val_rec"],
                     train_m["lr"],
                     100 * train_m["train_data_wait_frac"],
                     self.chain.bad,
@@ -1277,9 +1248,9 @@ class Trainer:
                     "steps": self.chain.record(),
                     "final_lr": self.chain.lr,
                     "best_epoch": self.best_epoch,
-                    "best_val_elbo": float(self.best_elbo),
-                    "final_full_val_elbo": (
-                        float(final_metrics["val_elbo"]) if final_metrics is not None else None
+                    "best_val_rec": float(self.best_rec),
+                    "final_full_val_rec": (
+                        float(final_metrics["val_rec"]) if final_metrics is not None else None
                     ),
                     "git_commit": self.git_commit,
                 },
@@ -1294,10 +1265,10 @@ class Trainer:
             "steps": self.chain.record(),
             "final_lr": self.chain.lr,
             "best_epoch": self.best_epoch,
-            "best_val_elbo": float(self.best_elbo),
+            "best_val_rec": float(self.best_rec),
             "last_epoch": epoch,
-            "final_full_val_elbo": (
-                float(final_metrics["val_elbo"]) if final_metrics is not None else None
+            "final_full_val_rec": (
+                float(final_metrics["val_rec"]) if final_metrics is not None else None
             ),
         }
         self.logger.info("done: %s", summary)
@@ -1385,7 +1356,7 @@ class Trainer:
         prepared = prepare_batch_on_device(
             batch, self.mean, self.std, self.device, cfg.ssim_window, cfg.k
         )
-        out = self._run_model(prepared, torch.Generator(device=self.device).manual_seed(0))
+        out = self._run_model(prepared)
         recon_entries = [self.raw_val.datalist[i] for i in self.recon_indices]
         titles = [f"{e.get('view') or ''}\n{Path(e['image']).stem}" for e in recon_entries]
         plot_reconstructions(
@@ -1398,13 +1369,12 @@ class Trainer:
         model.train(was_training)
 
 
-# ----- VAE losses (all computed in float32, even under autocast) -------------------------------
+# ----- autoencoder losses (all computed in float32, even under autocast) ------------------------
 logger = logging.getLogger(__name__)
 
 SSIM_C1 = 0.01**2
 SSIM_C2 = 0.03**2
 SSIM_SIGMA = 1.5
-ACTIVE_DIM_NATS = 0.01
 
 
 def no_autocast(device_type: str):
@@ -1473,31 +1443,6 @@ def masked_ssim(
     return 1.0 - _masked_mean(smap, _as_4d(mask_eroded).float())
 
 
-def kl_per_dimension(mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
-    """KL(q || N(0, I)) per latent dimension, averaged over the batch: ``[D]``."""
-    mu, logvar = mu.float(), logvar.float()
-    return 0.5 * (mu * mu + torch.exp(logvar) - 1.0 - logvar).mean(dim=0)
-
-
-def kl_gaussian(mu: torch.Tensor, logvar: torch.Tensor) -> torch.Tensor:
-    """KL summed over the latent dimensions and averaged over the batch (nats per sample)."""
-    return kl_per_dimension(mu, logvar).sum()
-
-
-def active_dimensions(
-    mu: torch.Tensor, logvar: torch.Tensor, threshold: float = ACTIVE_DIM_NATS
-) -> int:
-    """Number of latent dimensions carrying more than *threshold* nats (collapse diagnostic)."""
-    return int((kl_per_dimension(mu, logvar) > threshold).sum())
-
-
-def beta_at(epoch_frac: float, beta: float, warmup_epochs: float) -> float:
-    """Linear warm-up: 0 at the start, ``beta`` once ``epoch_frac >= warmup_epochs``."""
-    if warmup_epochs <= 0:
-        return float(beta)
-    return float(beta) * min(1.0, max(0.0, epoch_frac / warmup_epochs))
-
-
 @dataclass
 class LossBreakdown:
     """Per-term losses of one batch as detached fp32 0-dim tensors (``total`` stays graphed).
@@ -1509,40 +1454,31 @@ class LossBreakdown:
 
     l1: torch.Tensor
     ssim: torch.Tensor
-    kl: torch.Tensor
     rec: torch.Tensor
     total: torch.Tensor
-    beta: float
     mask_empty: torch.Tensor
 
     def as_dict(self) -> dict[str, float | bool]:
         return {
             "l1": float(self.l1),
             "ssim": float(self.ssim),
-            "kl": float(self.kl),
             "rec": float(self.rec),
             "total": float(self.total),
-            "beta": self.beta,
             "mask_empty": bool(self.mask_empty),
         }
 
 
-def vae_loss(
+def ae_loss(
     recon: torch.Tensor,
     target: torch.Tensor,
     mask: torch.Tensor,
     mask_eroded: torch.Tensor,
-    mu: torch.Tensor,
-    logvar: torch.Tensor,
     *,
-    beta: float,
     eta: float = 1.0,
     ssim_window: int = 11,
     sigma: float = SSIM_SIGMA,
 ) -> tuple[LossBreakdown, torch.Tensor]:
-    """Return the breakdown and the differentiable total ``l1 + eta * ssim + beta * kl`` (fp32)."""
-    if not math.isfinite(beta):
-        raise ValueError(f"beta must be finite, got {beta}")
+    """Return the breakdown and the differentiable total ``l1 + eta * ssim`` (fp32)."""
     with no_autocast(recon.device.type):
         mask4 = _as_4d(mask)
         mask_empty = (mask4.sum() == 0).all()
@@ -1552,16 +1488,13 @@ def vae_loss(
         # returns 0); the warning is raised once per epoch by the training/validation loops
         l1 = torch.where(mask_empty, l1.detach() * 0.0, l1)
         ssim = torch.where(mask_empty, ssim * 0.0, ssim)
-        kl = kl_gaussian(mu, logvar)
         rec = l1 + eta * ssim
-        total = rec + beta * kl
+        total = rec
     breakdown = LossBreakdown(
         l1.detach(),
         ssim.detach(),
-        kl.detach(),
         rec.detach(),
         total.detach(),
-        float(beta),
         mask_empty,
     )
     return breakdown, total

@@ -83,7 +83,6 @@ def make_config(tmp_path: Path, splits: Path, **overrides) -> Config:
         "num_workers": 0,
         "max_epochs": 2,
         "warmup_epochs": 1,
-        "kl_warmup_epochs": 1,
         "decoder": "D1",
         "latent_dim": 8,
         "val_windows_per_clip": 2,
@@ -191,7 +190,6 @@ def embed_env(embed_corpus, embed_split_dir, tmp_path_factory: pytest.TempPathFa
             "num_workers": 0,
             "max_epochs": 2,
             "warmup_epochs": 0,
-            "kl_warmup_epochs": 0,
             "decoder": "D1",
             "latent_dim": 8,
             "val_windows_per_clip": 2,
@@ -199,8 +197,6 @@ def embed_env(embed_corpus, embed_split_dir, tmp_path_factory: pytest.TempPathFa
             "patience": 1,
             "max_step_epochs": 1,
             "embed": {
-                "head": "linear",
-                "embed_dim": 8,
                 "margin": 0.2,
                 "classes_per_batch": 2,
                 "samples_per_class": 2,
@@ -211,7 +207,7 @@ def embed_env(embed_corpus, embed_split_dir, tmp_path_factory: pytest.TempPathFa
         base.update(overrides)
         return Config.model_validate(base)
 
-    def train_vae(name: str, **overrides):
+    def train_ae(name: str, **overrides):
         from echocg_osc.train import Trainer
 
         trainer = Trainer(
@@ -226,7 +222,7 @@ def embed_env(embed_corpus, embed_split_dir, tmp_path_factory: pytest.TempPathFa
 
     return {
         "make_cfg": make_cfg,
-        "train_vae": train_vae,
+        "train_ae": train_ae,
         "out_root": out_root,
         "root": embed_corpus["mimic_root"],
         "split_dir": embed_split_dir,

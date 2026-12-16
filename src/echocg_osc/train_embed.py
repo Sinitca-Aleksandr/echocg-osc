@@ -1,15 +1,15 @@
-"""Stages 2-3: the L2 embedding head over the VAE encoder (triplet loss, two schedules).
+"""Stages 2-3: the L2 embedding of the autoencoder (triplet loss, two schedules).
 
-Stage 2 (``head``): the encoder of a stage-1 VAE run is frozen; a fresh :class:`~echocg_osc.
-models.EmbedHead` maps the posterior mean to a unit-sphere embedding, trained with a
-batch-hard triplet loss on the labelled MIMIC train clips (P classes x K clips per batch, one
-random window per clip) under the same LR chain of convergence steps as stage 1, driven by
-the 5-shot few-shot accuracy on the labelled val clips. Classes with fewer than two labelled
-clips (and the classes named in ``embed.exclude_classes``) are not trained.
+Stage 2 (``latent``): the backbone of a stage-1 autoencoder run is frozen; the encoder's
+latent projection (``head``) is trained with a batch-hard triplet loss on the labelled MIMIC
+train clips (P classes x K clips per batch, one random window per clip) under the same LR
+chain of convergence steps as stage 1, driven by the 5-shot few-shot accuracy on the labelled
+val clips. Classes with fewer than two labelled clips (and the classes named in
+``embed.exclude_classes``) are not trained.
 
-Stage 3 (``joint``): the whole encoder + head is trained with the same loss under a
-``OneCycleLR`` (``anneal_strategy="cos"``, peak ``embed.max_lr`` or ``lr * lr_decay``) of a
-fixed ``embed.joint_epochs``, starting from the stage-2 run's best checkpoint.
+Stage 3 (``joint``): the whole encoder is trained with the same loss under a ``OneCycleLR``
+(``anneal_strategy="cos"``, peak ``embed.max_lr`` or ``lr * lr_decay``) of a fixed
+``embed.joint_epochs``, starting from the stage-2 run's best checkpoint.
 
 Both stages consume the SAME persistent clip caches as stage 1 (train chain with masks and
 scale-on-device, val chain with ``val_windows_per_clip``), so nothing is re-decoded: the
@@ -39,7 +39,7 @@ from echocg_osc import mimic_echo
 from echocg_osc import models as B
 from echocg_osc.config import Config, anchor
 from echocg_osc.fewshot import assign, draw_support, prototypes
-from echocg_osc.models import EmbedHead, Encoder
+from echocg_osc.models import Encoder
 from echocg_osc.seeds import derive_seed, loader_generator, seed_everything
 from echocg_osc.splits import assert_manifest_disjoint, load_split_manifests, write_text_atomic
 from echocg_osc.train import (
@@ -62,7 +62,7 @@ from echocg_osc.train import (
 )
 from echocg_osc.transforms import collate_cine_batches
 
-STAGES: tuple[str, ...] = ("head", "joint")
+STAGES: tuple[str, ...] = ("latent", "joint")
 PARENT_CHECKPOINT = "best.pt"
 FEWSHOT_SHOTS = 5  # k of the monitoring few-shot accuracy (val_fewshot_acc)
 FEWSHOT_REPEATS = 20  # seeded support draws averaged into val_fewshot_acc
@@ -226,12 +226,13 @@ def _closed_accuracy(
 
 # ----- trainer ------------------------------------------------------------------------------
 class EmbedTrainer:
-    """Trainer of the embedding stages (2: ``head`` on a frozen encoder, 3: ``joint``).
+    """Trainer of the embedding stages (2: ``latent`` on a frozen backbone, 3: ``joint``).
 
     Shares the run-directory, locking, logging, checkpoint and persistent-cache machinery of
     :class:`echocg_osc.train.Trainer`; the model is the parent run's ENCODER (its ``latent_dim``
-    must equal ``cfg.latent_dim``), with ``embed_head`` fresh (stage 2) or loaded from the
-    parent (stage 3, the stage-2 run). ``from_run`` names the parent run under ``output_root``.
+    must equal ``cfg.latent_dim``). Stage 2 trains the latent projection with the backbone
+    frozen; stage 3 unfreezes the whole encoder. ``from_run`` names the parent run under
+    ``output_root``.
     """
 
     def __init__(
@@ -355,18 +356,8 @@ class EmbedTrainer:
             )
         backbone = B.create_backbone(payload["backbone"], pretrained=False)
         size = int(payload["config"]["spatial_size"][0])
-        if self.stage == "joint":
-            embed_head = EmbedHead(
-                cfg.latent_dim, cfg.embed.embed_dim or cfg.latent_dim, cfg.embed.head
-            )
-            encoder = Encoder(backbone, cfg.latent_dim, size, embed_head)
-        else:
-            encoder = Encoder(backbone, cfg.latent_dim, size)
+        encoder = Encoder(backbone, cfg.latent_dim, size)
         encoder.load_state_dict(payload["encoder"])
-        if self.stage == "head":
-            encoder.embed_head = EmbedHead(
-                cfg.latent_dim, cfg.embed.embed_dim or cfg.latent_dim, cfg.embed.head
-            )
         self.encoder = encoder
         self.parent = {
             "run": self.from_run,
@@ -496,17 +487,15 @@ class EmbedTrainer:
         self.mean, self.std = B.backbone_stats(self.encoder.backbone)
         trainable = sum(p.numel() for p in self.encoder.parameters() if p.requires_grad)
         self.logger.info(
-            "encoder backbone=%s latent=%d embed=%s dim=%d params=%.2fM (trainable %.3fM)",
+            "encoder backbone=%s latent=%d params=%.2fM (trainable %.3fM)",
             cfg.backbone,
             cfg.latent_dim,
-            cfg.embed.head,
-            self.encoder.embed_dim,
             sum(p.numel() for p in self.encoder.parameters()) / 1e6,
             trainable / 1e6,
         )
-        if self.stage == "head":
+        if self.stage == "latent":
             for name, parameter in self.encoder.named_parameters():
-                parameter.requires_grad_(name.startswith("embed_head"))
+                parameter.requires_grad_(name.startswith("head"))
         else:
             for parameter in self.encoder.parameters():
                 parameter.requires_grad_(True)
@@ -574,10 +563,10 @@ class EmbedTrainer:
             )
             lr = (
                 self.chain.lr_for(first_step + step, steps_per_epoch)
-                if self.stage == "head"
+                if self.stage == "latent"
                 else self.optimizer.param_groups[0]["lr"]
             )
-            if self.stage == "head":
+            if self.stage == "latent":
                 self._set_lr(lr)
             labels_t = torch.as_tensor(prepared.labels, device=self.device)
             frame_clips = clip_ids.repeat_interleave(cfg.k, dim=0)
@@ -596,19 +585,17 @@ class EmbedTrainer:
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
             assert torch.isfinite(loss), "a non-finite triplet loss"
-            if self.stage == "head" and not self._grad_asserted:
+            if self.stage == "latent" and not self._grad_asserted:
                 head_grad = [
                     p.grad
                     for n, p in self.encoder.named_parameters()
-                    if n.startswith("embed_head") and p.requires_grad
+                    if n.startswith("head") and p.requires_grad
                 ]
                 frozen_grad = [
-                    p.grad
-                    for n, p in self.encoder.named_parameters()
-                    if not n.startswith("embed_head")
+                    p.grad for n, p in self.encoder.named_parameters() if not n.startswith("head")
                 ]
                 assert not any(g is not None for g in frozen_grad), "a frozen encoder grad leaked"
-                assert any(g is not None for g in head_grad), "the embedding head took no gradient"
+                assert any(g is not None for g in head_grad), "the projection took no gradient"
                 self._grad_asserted = True
             nn.utils.clip_grad_norm_(
                 [p for p in self.encoder.parameters() if p.requires_grad], cfg.grad_clip
@@ -721,7 +708,7 @@ class EmbedTrainer:
         global_step = 0
         epoch = 0
         try:
-            while epoch < epochs and not (self.stage == "head" and self.chain.done):
+            while epoch < epochs and not (self.stage == "latent" and self.chain.done):
                 epoch += 1
                 t_epoch = time.perf_counter()
                 train_m = self._train_epoch(epoch, global_step, steps_per_epoch)
@@ -729,7 +716,7 @@ class EmbedTrainer:
                 val_m = self._validate(epoch)
                 epoch_s = time.perf_counter() - t_epoch
                 accuracy = val_m["val_fewshot_acc"]
-                signal = self.chain.update(accuracy, epoch) if self.stage == "head" else None
+                signal = self.chain.update(accuracy, epoch) if self.stage == "latent" else None
                 # a nan accuracy (pathological monitoring) never becomes the best checkpoint
                 is_best = math.isfinite(accuracy) and (
                     not math.isfinite(self.best_fewshot) or accuracy > self.best_fewshot
@@ -743,7 +730,7 @@ class EmbedTrainer:
                     **train_m,
                     **val_m,
                 }
-                if self.stage == "head":
+                if self.stage == "latent":
                     metrics["step"] = self.chain.step
                     metrics["step_epoch"] = self.chain.step_epoch
                     metrics["bad_epochs"] = self.chain.bad
@@ -770,7 +757,6 @@ class EmbedTrainer:
                         cfg,
                         epoch,
                         val_m,
-                        embed_head=cfg.embed.head,
                         stage=self.stage,
                         parent=self.parent,
                         git_commit=self.git_commit,
@@ -795,7 +781,7 @@ class EmbedTrainer:
             "epochs": epoch,
             "best_epoch": self.best_epoch,
             "best_val_fewshot_acc": float(self.best_fewshot),
-            "steps": self.chain.record() if self.stage == "head" else None,
+            "steps": self.chain.record() if self.stage == "latent" else None,
             "final_lr": self.optimizer.param_groups[0]["lr"],
             "git_commit": self.git_commit,
         }
