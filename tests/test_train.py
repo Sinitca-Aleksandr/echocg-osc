@@ -346,7 +346,7 @@ def test_fit_runs_two_epochs_and_writes_the_run_directory(trainer_factory, make_
     ):
         assert (root / name).is_file(), name
     assert not (root / "cache_hash.jsonl").exists()  # no smart-cache bookkeeping any more
-    assert not (root / "tensorboard").exists()  # the flag is off by default
+    assert not (root / "tensorboard").exists()  # the code default is off (base.yaml turns it on)
     # best.pt is the VAE run's checkpoint; nothing reads a per-epoch last.pt, so none is written
     assert not (root / "checkpoints/last.pt").exists()
     complete = json.loads((root / "COMPLETE").read_text(encoding="utf-8"))

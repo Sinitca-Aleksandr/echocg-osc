@@ -48,7 +48,7 @@ embed:
   onecycle_final_div_factor: 10000.0
   #max_lr: null             # OneCycleLR peak; null follows lr * lr_decay (1e-5 at the defaults)
 output_root: runs
-tensorboard: false            # true: write every epoch's scalars to <run>/tensorboard/
+tensorboard: true            # write every epoch's scalars to <run>/tensorboard/
 sector:
   threshold: 0.02           # fallback mask: fraction of the [0, 1] range
   closing_radius: 5         # fallback mask: closing disk radius in native pixels

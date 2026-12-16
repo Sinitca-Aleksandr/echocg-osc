@@ -68,7 +68,7 @@ def test_shipped_base_yaml_loads():
     data = read_yaml_config(BASE_YAML)
     assert "fold" not in data and "windows_per_clip" not in data and "stride_ms" not in data
     assert "cache_rate" not in data and "scheduler" not in data
-    assert data.get("tensorboard") is False
+    assert data.get("tensorboard") is True  # the base config turns the logger on
     assert "pools" not in data["paths"]
     cfg = load_config(BASE_YAML, env_file=None)
     assert cfg.lr_steps == 4 and cfg.cache_dir == Path("data/persistent-cache")

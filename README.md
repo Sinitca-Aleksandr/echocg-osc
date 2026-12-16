@@ -43,9 +43,9 @@ uv run echocg export-embeddings runs/full-d4-joint val --processes 8   # L2 embe
 
 `configs/base.yaml` is the base of every command even when `--config` is not given; CLI flags and
 `--set key=value` override it. Each stage's run directory contains `config.yaml`, `metrics.jsonl`,
-`checkpoints/best.pt`, `env.txt` and `train.log` (plus `recon/` for stage 1, plus `tensorboard/`
-when `tensorboard: true`); the embedding stages add `stage` and `parent` (the parent run and the
-SHA-256 of its `best.pt`) to the checkpoint.
+`checkpoints/best.pt`, `env.txt` and `train.log` (plus `recon/` for stage 1 and `tensorboard/`,
+which the base config turns on); the embedding stages add `stage` and `parent` (the parent run and
+the SHA-256 of its `best.pt`) to the checkpoint.
 
 Runs and caches are never replaced on one's own. A run of a name that finished with the requested
 configuration is skipped; one that finished with another configuration, or that was interrupted
@@ -156,11 +156,12 @@ test = cameo.build_dataset(data_root, "configs/cameo/split.csv", split="test", f
   Stage 3 unfreezes the encoder under a fixed-length OneCycleLR. Both monitor the 5-shot
   prototype accuracy on the labelled val clips; `best.pt` holds the best few-shot accuracy.
   The few-shot / open-set evaluation itself lives in `echocg_osc.fewshot` and the notebook.
-* **TensorBoard.** `tensorboard: true` (or `--set tensorboard=true`) writes every epoch's scalars
-  of stages 1-3 to `<run>/tensorboard/`: `train_*` metrics under `train/`, `val_*` under `val/`,
-  the rest (`lr`, `epoch_s`, ...) at the top level, against the epoch axis. `metrics.jsonl` stays
-  the source of record; the flag is an execution field, so turning it on or off never makes a
-  finished run a different run. View with `tensorboard --logdir runs`.
+* **TensorBoard.** On by default (`configs/base.yaml`; `tensorboard: false` or
+  `--set tensorboard=false` to turn off): every epoch's scalars of stages 1-3 are written to
+  `<run>/tensorboard/`: `train_*` metrics under `train/`, `val_*` under `val/`, the rest (`lr`,
+  `epoch_s`, ...) at the top level, against the epoch axis. `metrics.jsonl` stays the source of
+  record; the flag is an execution field, so turning it on or off never makes a finished run a
+  different run. View with `tensorboard --logdir runs`.
 * **Reproducibility.** Seeds fix the split, the model, the transform chain and the loader.
   A persistent cache hit returns the cached pixels and only the current metadata; every random
   decision (window start, augmentation, loader shuffle) is drawn fresh per access or per epoch
