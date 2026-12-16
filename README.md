@@ -43,8 +43,9 @@ uv run echocg export-embeddings runs/full-d4-joint val --processes 8   # L2 embe
 
 `configs/base.yaml` is the base of every command even when `--config` is not given; CLI flags and
 `--set key=value` override it. Each stage's run directory contains `config.yaml`, `metrics.jsonl`,
-`checkpoints/best.pt`, `env.txt` and `train.log` (plus `recon/` for stage 1); the embedding stages
-add `stage` and `parent` (the parent run and the SHA-256 of its `best.pt`) to the checkpoint.
+`checkpoints/best.pt`, `env.txt` and `train.log` (plus `recon/` for stage 1, plus `tensorboard/`
+when `tensorboard: true`); the embedding stages add `stage` and `parent` (the parent run and the
+SHA-256 of its `best.pt`) to the checkpoint.
 
 Runs and caches are never replaced on one's own. A run of a name that finished with the requested
 configuration is skipped; one that finished with another configuration, or that was interrupted
@@ -79,7 +80,9 @@ so changed label spaces never re-decode; a changed chain parameter changes the d
 `chain_fingerprint` instead of silently reusing stale pixels, and bumping
 `transforms.PREPROCESSING_VERSION` moves every corpus to fresh directories. K-frame selection
 and augmentation run per access (train). `cache_dir=null` selects no cache: a plain dataset
-whose lazy reader decodes only the selected frames per access. The trainer's train windows are
+whose lazy reader decodes only the selected frames per access. Stage 1's trainer additionally
+wraps the train dataset in a MONAI `SmartCacheDataset` RAM pool over the persistent cache
+(`cache_num` > 0; see Notes -- an epoch becomes pool-sized). The trainer's train windows are
 handed out as uint8 and scaled on the device (`prepare_batch_on_device`): the same floats as
 the chain's `ScaleIntensityRanged` (`x / 255`), without its per-item arithmetic on the training
 thread. An export decodes the selected frames of every clip once; `--processes N` (and
@@ -132,11 +135,20 @@ test = cameo.build_dataset(data_root, "configs/cameo/split.csv", split="test", f
 
 ## Notes
 
-* **Persistent cache.** One file per clip on the `cache_dir` drive: about 230 GB for the full
+* **Persistent cache (disk L1 + RAM L2).** One file per clip on the `cache_dir` drive: about 230 GB for the full
   MIMIC train split plus the val split at 224x224 (the trainer refuses a drive with less free
   space than the estimate; `cache_disk_estimate` computes it). A smaller `cache_dir` (or a
   second drive) just moves the cache; `cache_dir=null` trades disk for per-access decodes of
-  the selected frames only.
+  the selected frames only. Stage 1 additionally wraps the train dataset in a MONAI
+  `SmartCacheDataset` RAM pool (`cache_num` clips, ~4 MB each; `replace_rate` of the pool is
+  replaced per epoch by background threads, `num_init_workers` / `num_replace_workers` fill and
+  refresh it): the pool serves whole pre-selection clips from RAM while the random frame
+  selection still runs per access. **An epoch is then `cache_num` samples, not the whole
+  split** -- the window slides `cache_num * replace_rate` positions per epoch, so a full pass of
+  the split takes about `split_size / (cache_num * replace_rate)` pool-epochs (logged at
+  startup). `cache_num=0` disables the layer and restores the plain persistent dataset exactly;
+  `cache_num` at or above the split size warns and does the same. Stages 2-3 and validation keep
+  the plain persistent dataset (the PK sampler needs stable class-conditional indices).
 * **Embedding stages.** Stage 2 trains only the `embed.head` (linear or MLP) on the frozen
   encoder with a batch-hard triplet loss over P-K batches (`embed.classes_per_batch` classes x
   `embed.samples_per_class` clips, one random window per clip); classes with fewer than two
@@ -144,6 +156,11 @@ test = cameo.build_dataset(data_root, "configs/cameo/split.csv", split="test", f
   Stage 3 unfreezes the encoder under a fixed-length OneCycleLR. Both monitor the 5-shot
   prototype accuracy on the labelled val clips; `best.pt` holds the best few-shot accuracy.
   The few-shot / open-set evaluation itself lives in `echocg_osc.fewshot` and the notebook.
+* **TensorBoard.** `tensorboard: true` (or `--set tensorboard=true`) writes every epoch's scalars
+  of stages 1-3 to `<run>/tensorboard/`: `train_*` metrics under `train/`, `val_*` under `val/`,
+  the rest (`lr`, `epoch_s`, ...) at the top level, against the epoch axis. `metrics.jsonl` stays
+  the source of record; the flag is an execution field, so turning it on or off never makes a
+  finished run a different run. View with `tensorboard --logdir runs`.
 * **Reproducibility.** Seeds fix the split, the model, the transform chain and the loader.
   A persistent cache hit returns the cached pixels and only the current metadata; every random
   decision (window start, augmentation, loader shuffle) is drawn fresh per access or per epoch

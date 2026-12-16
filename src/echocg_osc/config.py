@@ -244,6 +244,13 @@ class Config(DatasetPaths, BaseSettings):
     # twice, every access re-decodes)
     cache_dir: Path | None = Path("data/persistent-cache")
 
+    # RAM L2 pool (MONAI SmartCacheDataset) over the persistent disk cache, stage-1 train only;
+    # cache_num=0 disables the layer (the persistent dataset serves directly)
+    cache_num: int = Field(8192, ge=0)  # clips held in RAM; an epoch is cache_num samples
+    replace_rate: float = Field(0.25, gt=0.0, le=1.0)  # pool fraction replaced per epoch
+    num_init_workers: int = Field(8, ge=1)  # threads filling the pool at startup
+    num_replace_workers: int = Field(4, ge=1)  # threads preparing replacements per epoch
+
     # embedding head (stages 2-3, trained by echocg train-embed)
     embed: EmbedConfig = EmbedConfig()
 
@@ -254,6 +261,11 @@ class Config(DatasetPaths, BaseSettings):
     sector: SectorConfig = SectorConfig()
     paths: PathsConfig = PathsConfig()
     output_root: Path = Path("runs")
+
+    # TensorBoard: when true, every epoch's scalars (train/*, val/*, lr) are written to
+    # <run>/tensorboard/ next to metrics.jsonl; an execution field -- a finished run stays the
+    # same run with the flag on or off
+    tensorboard: bool = False
 
     @field_validator("ssim_window")
     @classmethod
@@ -331,18 +343,16 @@ def load_config(
     )
 
 
-#: Fields of the retired configurations (the SmartCacheDataset runs and the removed LR shapes)
-#: that :func:`config_from_stored` drops before validating. The two executed few-shot notebooks
-#: read the checkpoints of those runs through ``load_run_config``, and ``completed_run`` compares
-#: a stored configuration against the current one -- both must tolerate the extra keys.
+#: Fields of the retired configurations (the removed LR shapes and the old SmartCacheDataset
+#: knobs that never came back) that :func:`config_from_stored` drops before validating. The two
+#: executed few-shot notebooks read the checkpoints of those runs through ``load_run_config``,
+#: and ``completed_run`` compares a stored configuration against the current one -- both must
+#: tolerate the extra keys. The pool knobs ``cache_num``, ``replace_rate``,
+#: ``num_init_workers`` and ``num_replace_workers`` are validated again as live fields.
 RETIRED_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "cache_rate",
         "runtime_cache",
-        "cache_num",
-        "replace_rate",
-        "num_init_workers",
-        "num_replace_workers",
         "scheduler",
     }
 )

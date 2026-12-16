@@ -563,3 +563,91 @@ def test_collate_keeps_none_labels():
     assert dicts["label"] == [None, 2]
     with pytest.raises((TypeError, RuntimeError)):  # torch's default collate rejects None labels
         default_collate([(clip, 4), (clip, None)])
+
+
+# ----- smart cache RAM pool (SmartPersistentClipDataset) ------------------------------------------
+def test_smart_cache_pool_serves_the_same_items_as_the_persistent_dataset(tmp_path, paths):
+    """Every pool slot holds the boundary item (the whole pre-selection clip) of its original
+    clip, and the full chain on the pool equals the chain on the persistent dataset for the
+    same random draw."""
+    raw, chain = _train_chain(paths)
+    persistent = T.make_persistent_dataset(raw, chain, cache_dir=tmp_path / "cache", seed=0)
+    pool = T.make_smart_clip_dataset(persistent, cache_num=3, seed=11, progress=False)
+    assert isinstance(pool, T.SmartPersistentClipDataset)
+    assert len(pool) == 3 and len(pool._order) == len(raw)
+    for pos, original in enumerate(pool._order[: len(pool)]):
+        cached = pool._cache[pos]
+        boundary = persistent._boundary_item(original)
+        assert torch.equal(cached["image"], boundary["image"])
+    persistent.transform.set_random_state(3)
+    a = persistent[pool._order[0]][0]
+    persistent.transform.set_random_state(3)
+    b = pool[0][0]
+    assert torch.equal(a, b)
+
+
+def test_smart_cache_pool_keeps_the_random_suffix_per_access(tmp_path, paths):
+    """The pool caches the pre-selection clip only: two accesses of one slot draw different
+    frame windows (the augmentation stays alive)."""
+    raw, _ = _train_chain(paths)
+    chain = T.build_transform_chain(
+        "train", 32, 3, 1, augment=False
+    )  # no adapter: keeps the audit key
+    persistent = T.make_persistent_dataset(raw, chain, cache_dir=tmp_path / "cache", seed=0)
+    pool = T.make_smart_clip_dataset(persistent, cache_num=3, seed=11, progress=False)
+    windows = {tuple(int(i) for i in pool[0]["frame_indices"]) for _ in range(6)}
+    assert len(windows) > 1
+
+
+def test_smart_cache_pool_delegates_the_mask_sources(tmp_path, paths):
+    from monai.transforms import ScaleIntensityRanged, ToTensord
+
+    names = ("10000001_0001.dcm", "10000001_0002.dcm", "10000004_0001.dcm", "10000007_0001.dcm")
+    raw = [_item(paths, name, label=i) for i, name in enumerate(names)]
+    chain = T.build_transform_chain("train", 32, 3, 1, augment=False, with_mask=True)
+    chain = [t for t in chain if not isinstance(t, (ScaleIntensityRanged, ToTensord))]
+    chain.append(Lambda(T.clip_mask_label_uint8))
+    persistent = T.make_persistent_dataset(raw, chain, cache_dir=tmp_path / "cache", seed=0)
+    pool = T.make_smart_clip_dataset(persistent, cache_num=3, progress=False)
+    assert (
+        pool.mask_sources is persistent.mask_sources
+    )  # _write_mask_sources reads it through getattr
+    for pos in range(len(pool)):
+        pool[pos]
+    assert sum(pool.mask_sources.values()) == 3  # one count per filled slot, no more
+
+
+def test_make_smart_clip_dataset_passes_through_when_disabled(tmp_path, paths):
+    raw, chain = _train_chain(paths)
+    persistent = T.make_persistent_dataset(raw, chain, cache_dir=tmp_path / "cache", seed=0)
+    assert T.make_smart_clip_dataset(persistent, cache_num=0) is persistent
+    plain = MonaiDataset(data=raw)  # no disk-cache layer: nothing to wrap
+    assert T.make_smart_clip_dataset(plain, cache_num=2) is plain
+    with pytest.warns(UserWarning, match="CacheDataset"):
+        assert T.make_smart_clip_dataset(persistent, cache_num=len(persistent)) is persistent
+
+
+def test_smart_cache_order_is_a_seeded_shuffle(tmp_path, paths):
+    raw, chain = _train_chain(paths)
+    persistent = T.make_persistent_dataset(raw, chain, cache_dir=tmp_path / "cache", seed=0)
+    a = T.make_smart_clip_dataset(persistent, cache_num=3, seed=11, progress=False)
+    b = T.make_smart_clip_dataset(persistent, cache_num=3, seed=11, progress=False)
+    c = T.make_smart_clip_dataset(persistent, cache_num=3, seed=12, progress=False)
+    expected = np.random.RandomState(11).permutation(len(raw)).tolist()
+    assert a._order == expected and b._order == expected
+    assert c._order != expected
+    assert sorted(a._order) == list(range(len(raw)))
+
+
+def test_smart_cache_pool_lifecycle_smoke(tmp_path, paths):
+    raw, chain = _train_chain(paths)
+    persistent = T.make_persistent_dataset(raw, chain, cache_dir=tmp_path / "cache", seed=0)
+    pool = T.make_smart_clip_dataset(persistent, cache_num=3, replace_rate=0.5, progress=False)
+    pool.start()
+    assert pool.is_started()
+    pool.update_cache()  # replaces one slot (ceil(3*0.5)=2, capped by len-cache_num=1)
+    assert pool.is_started()
+    clip, label = pool[0]
+    assert clip.shape == (3, 32, 32) and label is not None
+    pool.shutdown()
+    assert not pool.is_started()

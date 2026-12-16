@@ -200,6 +200,29 @@ def test_stage_head_trains_only_the_head(vae_run, head_run):
     assert complete["steps"] and complete["final_lr"] > 0
 
 
+def test_stage_head_writes_tensorboard_scalars(embed_env, vae_run):
+    """Stages 2-3 share the logger: tensorboard=true writes the epoch scalars of the head
+    stage next to metrics.jsonl."""
+    from tensorboard.backend.event_processing import event_accumulator
+
+    trainer = EmbedTrainer(
+        embed_env["make_cfg"](tensorboard=True),
+        "vae-head-tb",
+        stage="head",
+        from_run="vae",
+        data_root=embed_env["root"],
+        split_dir=embed_env["split_dir"],
+        device="cpu",
+    )
+    trainer.fit()
+    root = trainer.paths.root
+    assert list((root / "tensorboard").glob("events.out.tfevents.*"))
+    acc = event_accumulator.EventAccumulator(str(root / "tensorboard"))
+    acc.Reload()
+    tags = set(acc.Tags()["scalars"])
+    assert {"train/triplet", "train/frac_active", "val/fewshot_acc", "lr"} <= tags
+
+
 @pytest.fixture(scope="module")
 def joint_run(embed_env, head_run):
     trainer = EmbedTrainer(

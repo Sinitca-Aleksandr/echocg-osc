@@ -282,6 +282,9 @@ def test_config_differences_and_completed_run(make_cfg):
     assert (
         L.config_differences(dumped, {**dumped, "cache_dir": "x"}, L.EXECUTION_FIELDS) == []
     )  # cache_dir is an execution field
+    assert (
+        L.config_differences(dumped, {**dumped, "tensorboard": True}, L.EXECUTION_FIELDS) == []
+    )  # tensorboard is an execution field
     assert L.completed_run(cfg, "never-trained") is None
     paths = L.RunPaths.create(cfg, "finished")
     paths.config.write_text(cfg.to_yaml(), encoding="utf-8")  # what setup() writes
@@ -294,7 +297,8 @@ def test_config_differences_and_completed_run(make_cfg):
 
 def test_completed_run_tolerates_a_legacy_config_dump(make_cfg):
     """A completed run of the retired SmartCacheDataset era stays comparable: its stored
-    config carries the retired fields, which are dropped before the leaf comparison."""
+    config carries the truly retired fields (dropped before the leaf comparison) and the
+    pool knobs of the old run, which are execution fields again and leave the comparison."""
     import yaml
 
     cfg = make_cfg()
@@ -303,11 +307,11 @@ def test_completed_run_tolerates_a_legacy_config_dump(make_cfg):
         **cfg.model_dump(mode="json"),
         "cache_rate": 1.0,
         "scheduler": "cosine",
+        "runtime_cache": False,
         "cache_num": 50000,
-        "replace_rate": 0.0,
+        "replace_rate": 0.1,
         "num_init_workers": 16,
         "num_replace_workers": 16,
-        "runtime_cache": False,
     }
     paths.config.write_text(yaml.safe_dump(stored), encoding="utf-8")
     paths.complete.write_text('{"run": "legacy"}', encoding="utf-8")
@@ -342,6 +346,7 @@ def test_fit_runs_two_epochs_and_writes_the_run_directory(trainer_factory, make_
     ):
         assert (root / name).is_file(), name
     assert not (root / "cache_hash.jsonl").exists()  # no smart-cache bookkeeping any more
+    assert not (root / "tensorboard").exists()  # the flag is off by default
     # best.pt is the VAE run's checkpoint; nothing reads a per-epoch last.pt, so none is written
     assert not (root / "checkpoints/last.pt").exists()
     complete = json.loads((root / "COMPLETE").read_text(encoding="utf-8"))
@@ -382,6 +387,45 @@ def test_persistent_cache_is_written_on_first_use_and_reused(trainer_factory, ma
     item = trainer2.train_dataset[0]
     assert item["image"].dtype == torch.uint8
     trainer2.close()
+
+
+def test_fit_with_a_smart_cache_pool_reaches_complete(trainer_factory):
+    """cache_num below the train split: the RAM pool wraps the persistent dataset, an epoch is
+    pool-sized, the replacement thread runs (start / update_cache / shutdown)."""
+    from echocg_osc.transforms import SmartPersistentClipDataset
+
+    trainer = trainer_factory("smart-pool", cache_num=8)
+    summary = trainer.fit()
+    assert isinstance(trainer.train_dataset, SmartPersistentClipDataset)
+    assert len(trainer.train_dataset) == 8  # an epoch is pool-sized, not split-sized
+    assert len(trainer.train_loader) == 2  # batch_size 4 with drop_last
+    assert not trainer.train_dataset.is_started()  # shutdown() stopped the replacement thread
+    root = trainer.paths.root
+    complete = json.loads((root / "COMPLETE").read_text(encoding="utf-8"))
+    assert complete["epochs"] == 2 and summary["best_epoch"] in (1, 2)
+    metrics = _lines(root / "metrics.jsonl")
+    assert [m["epoch"] for m in metrics] == [1, 2]
+    assert metrics[0]["train_windows"] == 8  # the pool-sized epoch: 8 windows, not the split's
+    env = (root / "env.txt").read_text(encoding="utf-8")
+    assert "mask_source_train" in env  # the wrapper delegates the counts
+
+
+def test_tensorboard_flag_writes_the_epoch_scalars(trainer_factory):
+    """tensorboard=true: every epoch's scalars land in <run>/tensorboard/, grouped train/ val/."""
+    from tensorboard.backend.event_processing import event_accumulator
+
+    trainer = trainer_factory("tb-run", tensorboard=True)
+    trainer.fit()
+    root = trainer.paths.root
+    events = list((root / "tensorboard").glob("events.out.tfevents.*"))
+    assert events and all(p.stat().st_size > 0 for p in events)
+    acc = event_accumulator.EventAccumulator(str(root / "tensorboard"))
+    acc.Reload()
+    tags = set(acc.Tags()["scalars"])
+    assert {"train/total", "train/data_wait_frac", "val/elbo", "val/active_dims", "lr"} <= tags
+    elbo = acc.Scalars("val/elbo")
+    assert [e.step for e in elbo] == [1, 2]  # against the epoch axis, one point per epoch
+    assert all(math.isfinite(e.value) for e in elbo)
 
 
 def test_limited_fast_run_trains_and_captures_validation_embeddings(trainer_factory):

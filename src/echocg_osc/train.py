@@ -60,8 +60,10 @@ from echocg_osc.taxonomy import VIEW9
 from echocg_osc.transforms import (
     TRAIN_NOISE_PROB,
     TRAIN_NOISE_STD,
+    SmartPersistentClipDataset,
     cache_disk_estimate,
     collate_cine_batches,
+    make_smart_clip_dataset,
 )
 
 AMP_DTYPES: dict[AmpDtype, torch.dtype | None] = {
@@ -260,6 +262,11 @@ EXECUTION_FIELDS: frozenset[str] = frozenset(
         "num_workers",
         "cache_dir",
         "output_root",
+        "cache_num",
+        "replace_rate",
+        "num_init_workers",
+        "num_replace_workers",
+        "tensorboard",
     }
 )
 
@@ -336,6 +343,39 @@ def completed_run(cfg: Config, name: str) -> dict[str, Any] | None:
             "the directory to train again, or repeat the original overrides"
         )
     return json.loads((root / "COMPLETE").read_text(encoding="utf-8"))
+
+
+def open_tensorboard(run_root: Path, logger: logging.Logger) -> Any:
+    """The run's TensorBoard ``SummaryWriter`` under ``<run_root>/tensorboard`` (the writer
+    creates the directory). The tensorboard package is imported lazily: a run without the flag
+    never pays for it, and a missing install only breaks runs that asked for it."""
+    from torch.utils.tensorboard import SummaryWriter
+
+    writer = SummaryWriter(log_dir=str(run_root / "tensorboard"))
+    logger.info("tensorboard: %s", writer.get_logdir())
+    return writer
+
+
+def log_tensorboard(writer: Any, metrics: dict[str, Any], epoch: int) -> None:
+    """Write one epoch's metrics as TensorBoard scalars: ``train_*`` under ``train/``, ``val_*``
+    under ``val/``, the rest (``lr``, ``epoch_s``, ...) at the top level, against the epoch axis.
+    ``None`` (the flag is off) does nothing; non-scalar and non-finite values are skipped, so a
+    nan monitoring metric never poisons a curve."""
+    if writer is None:
+        return
+    for key, value in metrics.items():
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        value = float(value)
+        if not math.isfinite(value):
+            continue
+        if key.startswith("train_"):
+            tag = f"train/{key[len('train_') :]}"
+        elif key.startswith("val_"):
+            tag = f"val/{key[len('val_') :]}"
+        else:
+            tag = key
+        writer.add_scalar(tag, value, epoch)
 
 
 def configure_logging(logger: logging.Logger, log_path: Path | str) -> list[logging.Handler]:
@@ -783,6 +823,7 @@ class Trainer:
         self._setup_done = False
         self._env: dict[str, Any] = {}
         self._saved_tempdir: str | None = None
+        self._tb: Any = None
 
     # ----- setup ---------------------------------------------------------------------------
     def _configure_logging(self) -> None:
@@ -791,6 +832,9 @@ class Trainer:
     def close(self) -> None:
         release_handlers(self.logger, self._handlers)
         self._handlers = []
+        if self._tb is not None:
+            self._tb.close()
+            self._tb = None
         if self._saved_tempdir is not None or tempfile.tempdir is not None:
             restore_tempdir(self._saved_tempdir)
             self._saved_tempdir = None
@@ -810,7 +854,7 @@ class Trainer:
     def _build_train_dataset(self):
         cfg = self.cfg
         self.logger.info("train: %d clips per epoch", len(self.raw_train))
-        return mimic_echo.build_dataset(
+        dataset = mimic_echo.build_dataset(
             self.data_root,
             self.split_dir,
             split="train",
@@ -825,6 +869,16 @@ class Trainer:
             raw=self.raw_train,
             scale_on_device=True,  # uint8 windows, scaled in prepare_batch_on_device
         )
+        if self.cache_root is not None and cfg.cache_num > 0:
+            dataset = make_smart_clip_dataset(
+                dataset,
+                cache_num=cfg.cache_num,
+                replace_rate=cfg.replace_rate,
+                num_init_workers=cfg.num_init_workers,
+                num_replace_workers=cfg.num_replace_workers,
+                seed=derive_seed(cfg.seed, "smart-cache"),
+            )
+        return dataset
 
     def _build_val_dataset(self):
         cfg = self.cfg
@@ -856,6 +910,8 @@ class Trainer:
         self._write_env()
         self.logger.info("run %s -> %s", self.run_name, self.paths.root)
         self.logger.info("environment %s", env)
+        if cfg.tensorboard:
+            self._tb = open_tensorboard(self.paths.root, self.logger)
 
         assert_manifest_disjoint(self.manifest)
         self.raw_train = mimic_echo.MimicEchoDataset(
@@ -911,6 +967,21 @@ class Trainer:
             self.train_dataset = self._build_train_dataset()
         if self.val_dataset is None:
             self.val_dataset = self._build_val_dataset()
+        if isinstance(self.train_dataset, SmartPersistentClipDataset):
+            self.train_dataset.start()
+            pool = self.train_dataset
+            total = len(pool._persistent)
+            per_epoch = min(math.ceil(pool.cache_num * cfg.replace_rate), total - pool.cache_num)
+            self.logger.info(
+                "smart cache: pool %d of %d train clips, %d replaced per epoch (replace_rate %g)"
+                " -> an epoch is %d samples, a full pass of the split takes about %d pool-epochs",
+                pool.cache_num,
+                total,
+                per_epoch,
+                cfg.replace_rate,
+                pool.cache_num,
+                math.ceil(total / per_epoch),
+            )
         pin = self.device.type == "cuda"
         self.train_loader = DataLoader(
             self.train_dataset,
@@ -1117,6 +1188,8 @@ class Trainer:
         try:
             while epoch < cfg.max_epochs and not self.chain.done:
                 epoch += 1
+                if epoch > 1 and isinstance(self.train_dataset, SmartPersistentClipDataset):
+                    self.train_dataset.update_cache()
                 t_epoch = time.perf_counter()
                 train_m = self._train_epoch(epoch, global_step, steps_per_epoch)
                 global_step += steps_per_epoch
@@ -1137,6 +1210,7 @@ class Trainer:
                     **val_m,
                 }
                 append_jsonl(self.paths.metrics, metrics)
+                log_tensorboard(self._tb, metrics, epoch)
                 self.logger.info(
                     "epoch %3d  step %d/%d  train l1 %.4f ssim %.4f kl %.3f total %.4f | "
                     "val l1 %.4f ssim %.4f kl %.3f elbo %.4f active %d | "
@@ -1191,6 +1265,8 @@ class Trainer:
                     json.dumps(final_metrics, default=_json_default, indent=2) + "\n",
                 )
         finally:
+            if isinstance(self.train_dataset, SmartPersistentClipDataset):
+                self.train_dataset.shutdown()
             self.close()
         write_text_atomic(
             self.paths.complete,

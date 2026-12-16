@@ -52,6 +52,8 @@ from echocg_osc.train import (
     environment_info,
     git_commit,
     load_checkpoint,
+    log_tensorboard,
+    open_tensorboard,
     prepare_batch_on_device,
     release_handlers,
     reserve_cache_dir,
@@ -309,6 +311,7 @@ class EmbedTrainer:
         self._saved_tempdir: str | None = None
         self._tempdir_changed = False
         self._grad_asserted = False
+        self._tb: Any = None
 
     # ----- setup ---------------------------------------------------------------------------
     def _configure_logging(self) -> None:
@@ -322,6 +325,9 @@ class EmbedTrainer:
     def close(self) -> None:
         release_handlers(self.logger, self._handlers)
         self._handlers = []
+        if self._tb is not None:
+            self._tb.close()
+            self._tb = None
         if self._tempdir_changed:
             restore_tempdir(self._saved_tempdir)
             self._saved_tempdir = None
@@ -456,6 +462,8 @@ class EmbedTrainer:
             self.from_run,
         )
         self.logger.info("environment %s", env)
+        if cfg.tensorboard:
+            self._tb = open_tensorboard(self.paths.root, self.logger)
 
         assert_manifest_disjoint(self.manifest)
         self.raw_train = mimic_echo.MimicEchoDataset(
@@ -740,6 +748,7 @@ class EmbedTrainer:
                     metrics["step_epoch"] = self.chain.step_epoch
                     metrics["bad_epochs"] = self.chain.bad
                 append_jsonl(self.paths.metrics, metrics)
+                log_tensorboard(self._tb, metrics, epoch)
                 self.logger.info(
                     "epoch %3d  triplet %.4f pos %.3f neg %.3f active %.2f | "
                     "val fewshot %.3f proto %.3f triplet %.4f | lr %.2e | %.0fs",

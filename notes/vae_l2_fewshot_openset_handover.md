@@ -129,6 +129,13 @@ and the head-vs-joint difference.
 
 ## 8. Facts you may need when something looks odd
 
+* Stage 1 wraps its train dataset in a MONAI `SmartCacheDataset` RAM pool over the persistent
+  disk cache (defaults `cache_num=8192`, `replace_rate=0.25` in `configs/base.yaml`; the four
+  pool knobs are execution fields, so `--resume` with a different pool is fine): an epoch is
+  `cache_num` samples, not the whole split, and the window slides `cache_num * replace_rate`
+  positions per epoch (a full pass of ~141k clips takes ~69 pool-epochs; logged at startup).
+  `cache_num=0` restores the plain persistent dataset exactly. Stages 2-3 keep the plain
+  persistent dataset (the PK sampler needs stable class-conditional indices).
 * `evaluate` (in `fewshot.py`) counts a closed-set class's queries THROUGH the
   `pred_to_query_space` mapping, so test 2's eligibility is decided in the view space while
   prototypes stay keys — do not "fix" it back to raw counts.

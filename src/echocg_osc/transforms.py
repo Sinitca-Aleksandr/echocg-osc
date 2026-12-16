@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import warnings
 from collections import Counter
 from collections.abc import Callable, Sequence
 from contextlib import AbstractContextManager
@@ -43,7 +44,7 @@ import pydicom.encaps
 import torch
 from monai.config.type_definitions import PathLike
 from monai.data import Dataset as MonaiDataset
-from monai.data import ImageReader, MetaTensor, PersistentDataset
+from monai.data import ImageReader, MetaTensor, PersistentDataset, SmartCacheDataset
 from monai.transforms import (
     CastToTyped,
     Compose,
@@ -58,6 +59,7 @@ from monai.transforms import (
     ScaleIntensityRanged,
     ToTensord,
     Transform,
+    convert_to_contiguous,
 )
 from monai.utils import MAX_SEED, ensure_tuple
 from PIL import Image
@@ -953,7 +955,14 @@ class PersistentClipDataset(PersistentDataset):
         self.seed = int(seed)
         self.mask_sources: Counter[str] = Counter()
 
-    def _transform(self, index: int):
+    def _boundary_item(self, index: int):
+        """The pre-boundary item of *index*: the persistent-cache check plus the metadata
+        overlay and the mask-source counting.
+
+        This is the exact entry point the RAM layer (:class:`SmartPersistentClipDataset`)
+        fetches through, so both cache layers serve the same pre-selection whole clip and
+        neither re-decodes a DICOM the disk layer already holds.
+        """
         item = self._cachecheck(self.data[index])
         if isinstance(item, dict):
             # Cache files are keyed by the DICOM path only, so a hit carries the metadata of
@@ -967,7 +976,10 @@ class PersistentClipDataset(PersistentDataset):
             source = item.get("mask_source")
             if source is not None:
                 self.mask_sources[str(source)] += 1
-        return self._post_transform(item)
+        return item
+
+    def _transform(self, index: int):
+        return self._post_transform(self._boundary_item(index))
 
 
 def make_persistent_dataset(
@@ -1004,6 +1016,109 @@ def make_persistent_dataset(
     # Compose.__init__ re-randomizes its children, so seed the chain once after construction
     dataset.transform.set_random_state(seed=int(seed))
     return dataset
+
+
+class SmartPersistentClipDataset(SmartCacheDataset):
+    """MONAI :class:`~monai.data.SmartCacheDataset` RAM pool (L2) over a
+    :class:`PersistentClipDataset` disk cache (L1), stage-1 training only.
+
+    The pool holds whole PRE-SELECTION clips (the boundary items of :meth:`PersistentClipDataset.
+    _boundary_item`, ~4 MB each); the random frame selection and the output adapter run per
+    access off the RAM copy, so the augmentation stays fresh. A literal wrap of the persistent
+    dataset with an identity transform would instead cache the FINAL output and freeze the
+    random window per slot -- hence the ``_load_cache_item`` override below.
+
+    Lifecycle (MONAI contract): construct (fills the pool), ``start()`` after construction,
+    ``update_cache()`` before every epoch after the first, ``shutdown()`` at the end.
+    ``len(self) == cache_num``: an epoch is ``cache_num`` samples and the window slides
+    ``ceil(cache_num * replace_rate)`` positions per epoch.
+
+    The datalist is shuffled ONCE with ``RandomState(seed)`` (the initial pool would otherwise
+    be the first ``cache_num`` path-sorted entries -- patient-correlated); ``self._order``
+    maps pool position to the original index and ``_load_cache_item`` translates through it.
+    The shuffled list passed to the parent and ``_order`` come from the same permutation.
+
+    The inherited miss path (``super()._transform`` running the full chain from a raw entry)
+    is effectively unreachable: every slot is filled at construction or by the replacement
+    thread, and ``cache_num < len(data)`` is enforced by :func:`make_smart_clip_dataset`.
+    """
+
+    def __init__(
+        self,
+        persistent: PersistentClipDataset,
+        *,
+        cache_num: int,
+        replace_rate: float = 0.25,
+        num_init_workers: int = 8,
+        num_replace_workers: int = 4,
+        progress: bool = True,
+        seed: int = 0,
+        copy_cache: bool = True,
+    ) -> None:
+        self._persistent = persistent
+        order = np.random.RandomState(int(seed)).permutation(len(persistent)).tolist()
+        self._order: list[int] = [int(i) for i in order]
+        shuffled = [persistent.data[i] for i in self._order]
+        super().__init__(
+            data=shuffled,
+            transform=persistent.transform,
+            replace_rate=replace_rate,
+            cache_num=cache_num,
+            num_init_workers=num_init_workers,
+            num_replace_workers=num_replace_workers,
+            progress=progress,
+            shuffle=False,  # the datalist is already shuffled above (and _order must match)
+            copy_cache=copy_cache,
+        )
+
+    def _load_cache_item(self, pos: int):
+        """Fill pool slot *pos* from the disk layer: the pre-boundary whole clip, contiguous."""
+        item = self._persistent._boundary_item(self._order[pos])
+        return convert_to_contiguous(item, memory_format=torch.contiguous_format)
+
+    @property
+    def mask_sources(self) -> Counter[str]:
+        """The mask-source counts of the underlying persistent dataset (``_write_mask_sources``
+        reads this through ``getattr``)."""
+        return self._persistent.mask_sources
+
+
+def make_smart_clip_dataset(
+    persistent,
+    *,
+    cache_num: int,
+    replace_rate: float = 0.25,
+    num_init_workers: int = 8,
+    num_replace_workers: int = 4,
+    progress: bool = True,
+    seed: int = 0,
+) -> Dataset:
+    """Wrap a :class:`PersistentClipDataset` in the :class:`SmartPersistentClipDataset` RAM pool.
+
+    ``cache_num <= 0`` (or a dataset without a disk-cache layer, e.g. the lazy reader) returns
+    the input unchanged -- today's behaviour. ``cache_num >= len(persistent)`` would make MONAI
+    fall back to a plain ``CacheDataset`` (and hold everything), so the persistent dataset is
+    returned unchanged with a warning instead.
+    """
+    if cache_num <= 0 or not isinstance(persistent, PersistentClipDataset):
+        return persistent
+    if cache_num >= len(persistent):
+        warnings.warn(
+            f"cache_num={cache_num} >= {len(persistent)} clips: the SmartCache pool would hold "
+            "the whole dataset (MONAI falls back to CacheDataset); the persistent dataset is "
+            "returned unchanged",
+            stacklevel=2,
+        )
+        return persistent
+    return SmartPersistentClipDataset(
+        persistent,
+        cache_num=cache_num,
+        replace_rate=replace_rate,
+        num_init_workers=num_init_workers,
+        num_replace_workers=num_replace_workers,
+        progress=progress,
+        seed=seed,
+    )
 
 
 def compose_dataset(

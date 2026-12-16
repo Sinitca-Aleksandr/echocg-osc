@@ -16,15 +16,21 @@ from echocg_osc.config import (
 REPO = Path(__file__).resolve().parents[1]
 BASE_YAML = REPO / "configs" / "base.yaml"
 
-#: The retired fields of the SmartCacheDataset-era checkpoints.
-OLD_FIELDS = {
+#: The truly retired fields of the SmartCacheDataset-era checkpoints: dropped by
+#: ``config_from_stored`` and rejected as unknown keys.
+TRULY_RETIRED = {
     "cache_rate": 1.0,
     "runtime_cache": False,
+    "scheduler": "cosine",
+}
+
+#: The pool knobs of the old runs that are validated again as live fields: a stored value is
+#: kept (and ignored by ``completed_run``'s execution-field comparison).
+REVALIDATED_POOL_KEYS = {
     "cache_num": 50000,
-    "replace_rate": 0.0,
+    "replace_rate": 0.25,
     "num_init_workers": 16,
     "num_replace_workers": 16,
-    "scheduler": "cosine",
 }
 
 
@@ -40,6 +46,9 @@ def test_default_config_is_valid():
     assert cfg.max_step_epochs == 100 and cfg.max_epochs == 400
     assert cfg.cache_dir == Path("data/persistent-cache")
     assert cfg.amp_dtype == "bfloat16"
+    assert cfg.cache_num == 8192 and cfg.replace_rate == 0.25
+    assert cfg.num_init_workers == 8 and cfg.num_replace_workers == 4
+    assert cfg.tensorboard is False
 
 
 def test_default_embed_config():
@@ -59,6 +68,7 @@ def test_shipped_base_yaml_loads():
     data = read_yaml_config(BASE_YAML)
     assert "fold" not in data and "windows_per_clip" not in data and "stride_ms" not in data
     assert "cache_rate" not in data and "scheduler" not in data
+    assert data.get("tensorboard") is False
     assert "pools" not in data["paths"]
     cfg = load_config(BASE_YAML, env_file=None)
     assert cfg.lr_steps == 4 and cfg.cache_dir == Path("data/persistent-cache")
@@ -105,25 +115,42 @@ def test_config_from_stored_drops_the_retired_fields():
         **Config.model_validate(
             {"latent_dim": 128, "max_epochs": 250, "_env_file": None}
         ).model_dump(mode="json"),
-        **OLD_FIELDS,
+        **TRULY_RETIRED,
+        **REVALIDATED_POOL_KEYS,
     }
     cfg = config_from_stored(stored)
     assert cfg.latent_dim == 128 and cfg.max_epochs == 250
-    assert not any(getattr(cfg, key, None) == value for key, value in OLD_FIELDS.items())
-    for key in OLD_FIELDS:
+    for key in TRULY_RETIRED:
         assert key not in cfg.model_dump()
+    # the pool knobs are live fields again: the stored values are kept
+    for key, value in REVALIDATED_POOL_KEYS.items():
+        assert getattr(cfg, key) == value
 
 
 def test_config_from_stored_rejects_genuinely_unknown_keys():
-    stored = {**OLD_FIELDS, "totally_new": 1, "_env_file": None}
+    stored = {**TRULY_RETIRED, **REVALIDATED_POOL_KEYS, "totally_new": 1, "_env_file": None}
     with pytest.raises(pydantic.ValidationError):
         config_from_stored(stored)
 
 
 def test_retired_keys_are_rejected_as_unknown():
-    for key, value in OLD_FIELDS.items():
+    for key, value in TRULY_RETIRED.items():
         with pytest.raises(pydantic.ValidationError):
             Config.model_validate({key: value, "_env_file": None})
+
+
+def test_pool_keys_are_validated():
+    cfg = Config.model_validate({"cache_num": 128, "_env_file": None})
+    assert cfg.cache_num == 128
+    for overrides in (
+        {"cache_num": -1},
+        {"replace_rate": 0.0},
+        {"replace_rate": 1.5},
+        {"num_init_workers": 0},
+        {"num_replace_workers": 0},
+    ):
+        with pytest.raises(pydantic.ValidationError):
+            Config.model_validate({**overrides, "_env_file": None})
 
 
 def test_unknown_key_is_rejected():
