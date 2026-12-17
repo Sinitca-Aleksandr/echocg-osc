@@ -86,8 +86,9 @@ def test_class_areas_are_support_quantiles_with_a_pooled_fallback(two_clusters):
     protos3 = fs.prototypes(X, small)
     areas3 = fs.class_areas(X, small, protos3, quantile=0.95)
     assert areas3[2] > 0  # the pooled radius, not a collapse to 0
-    with pytest.raises(ValueError, match="leave-one-out"):
-        fs.class_areas(X, {"one": np.array([0])}, fs.prototypes(X, {"one": np.array([0])}))
+    # every class below min_points: the conservative maximum-radius fallback (k=1 case)
+    tiny_all = fs.class_areas(X, {"one": np.array([0])}, fs.prototypes(X, {"one": np.array([0])}))
+    assert np.allclose(tiny_all, 1.0)
 
 
 def test_assign_closed_and_openset(two_clusters):

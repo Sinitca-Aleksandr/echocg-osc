@@ -7,6 +7,7 @@ import pytest
 import torch
 from monai.data import Dataset as MonaiDataset
 from monai.data import PersistentDataset
+from monai.transforms import RandCoarseDropoutd
 
 from echocg_osc import mimic_echo
 from echocg_osc import transforms as T
@@ -459,6 +460,40 @@ def test_scale_on_device_hands_out_what_the_chain_computes(corpus, split_dir):
     with pytest.raises(ValueError, match="scale_on_device"):
         build_dataset(
             corpus["mimic_root"], split_dir, split="train", with_mask=False, scale_on_device=True
+        )
+
+
+def test_coarse_dropout_hands_the_encoder_input_copy(corpus, split_dir):
+    """``coarse_dropout=True``: the scale-on-device train items carry a raw uint8 input copy
+    whose dropped regions are filled with 0; the image stays the exact target."""
+    ds = build_dataset(
+        corpus["mimic_root"],
+        split_dir,
+        split="train",
+        frames_per_clip=3,
+        image_size=32,
+        with_mask=True,
+        augment=False,
+        coarse_dropout=True,
+        scale_on_device=True,
+        seed=0,
+        prob_threshold=None,
+    )
+    dropout = next(t for t in ds.transform.transforms if isinstance(t, RandCoarseDropoutd))
+    dropout.prob, dropout.holes, dropout.max_holes = 1.0, 1, None
+    dropout.spatial_size, dropout.max_spatial_size = 32, None  # one hole = the whole frame
+    item = ds[0]
+    assert item["image"].dtype == torch.uint8 and item[T.AUG_INPUT_KEY].dtype == torch.uint8
+    assert item[T.AUG_INPUT_KEY].shape == item["image"].shape == (3, 32, 32)
+    assert (item[T.AUG_INPUT_KEY] == 0).all() and item["image"].max() > 0
+    with pytest.raises(ValueError, match="coarse_dropout needs the mask chain"):
+        build_dataset(
+            corpus["mimic_root"],
+            split_dir,
+            split="train",
+            with_mask=False,
+            coarse_dropout=True,
+            prob_threshold=None,
         )
 
 

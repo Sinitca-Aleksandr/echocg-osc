@@ -304,6 +304,50 @@ def test_adapters_keep_none_labels_and_masks():
     assert out["mask"].shape == (8, 8) and out["label"] is None
 
 
+def test_adapters_carry_the_dropout_copy():
+    """``clip_mask_label`` keeps the chain's input copy as a float32 clip; the uint8 adapter
+    keeps it raw uint8 like the image it copies; without the copy nothing is added."""
+    clip = torch.rand(3, 8, 8)
+    raw = (clip * 255).to(torch.uint8)
+    base = {"image": raw, "mask": torch.ones(1, 8, 8), "label": None, T.AUG_INPUT_KEY: raw}
+    out = T.clip_mask_label_uint8(base)
+    assert set(out) == {"image", T.AUG_INPUT_KEY, "mask", "label"}
+    assert out["image"].dtype == out[T.AUG_INPUT_KEY].dtype == torch.uint8
+    floats = T.clip_mask_label({**base, "image": clip})
+    assert floats[T.AUG_INPUT_KEY].dtype == torch.float32
+    assert T.AUG_INPUT_KEY not in T.clip_mask_label(
+        {"image": clip, "mask": torch.ones(1, 8, 8), "label": 3}
+    )
+
+
+def test_dropout_transform_cuts_holes_into_the_copy_only():
+    """The chain's last step: ``CopyItemsd`` duplicates the image, ``RandCoarseDropoutd``
+    zeroes regions of the COPY only -- the reconstruction target stays exact, and the uint8
+    scale-on-device copy keeps its dtype."""
+    from monai.transforms import CopyItemsd, RandCoarseDropoutd
+
+    def dropout_chain():
+        chain = Compose(
+            [
+                CopyItemsd(keys="image", times=1, names=T.AUG_INPUT_KEY),
+                RandCoarseDropoutd(
+                    keys=T.AUG_INPUT_KEY, holes=1, spatial_size=16, fill_value=0.0, prob=1.0
+                ),
+            ]
+        )
+        chain.set_random_state(seed=0)
+        return chain
+
+    image = torch.ones(3, 16, 16) * 0.5
+    out = dropout_chain()({"image": image})
+    assert torch.equal(out["image"], image)  # the target is untouched
+    assert out[T.AUG_INPUT_KEY].shape == image.shape
+    assert (out[T.AUG_INPUT_KEY] == 0).all()  # the hole spans the whole frame here
+    raw = torch.full((3, 16, 16), 200, dtype=torch.uint8)
+    out8 = dropout_chain()({"image": raw})
+    assert out8[T.AUG_INPUT_KEY].dtype == torch.uint8 and (out8[T.AUG_INPUT_KEY] == 0).all()
+
+
 def test_chain_layout_per_split():
     from monai.transforms import RandGaussianNoised
 
@@ -332,6 +376,38 @@ def test_chain_layout_per_split():
         T.build_transform_chain("training", 224, 3, 1)
     with pytest.raises(ValueError, match="only defined for val/test"):
         T.build_transform_chain("train", 224, 3, 1, windows_per_clip=4)
+
+
+def test_coarse_dropout_is_the_last_step_of_the_train_chain():
+    """``coarse_dropout=True`` ends the train chain with the input copy and the dropout on
+    the copy; the default chains (and val) never carry it."""
+    from monai.transforms import CopyItemsd, RandCoarseDropoutd
+
+    chain = T.build_transform_chain("train", 224, 3, 1, coarse_dropout=True)
+    assert isinstance(chain[-3], T.ToTensord)
+    assert isinstance(chain[-2], CopyItemsd)
+    assert isinstance(chain[-1], RandCoarseDropoutd)
+    assert chain[-1].keys == (T.AUG_INPUT_KEY,)
+    assert chain[-1].prob == T.TRAIN_DROPOUT_PROB
+    assert sum(isinstance(t, RandomizableTrait) for t in chain) == 3  # selection + noise + dropout
+    default = T.build_transform_chain("train", 224, 3, 1)
+    assert not any(isinstance(t, (CopyItemsd, RandCoarseDropoutd)) for t in default)
+    val = T.build_transform_chain("val", 224, 3, 1, coarse_dropout=True)
+    assert not any(isinstance(t, (CopyItemsd, RandCoarseDropoutd)) for t in val)
+
+
+def test_coarse_dropout_chain_keeps_the_target_exact(paths):
+    """End to end over a real clip: the items carry the dropped copy as the encoder input and
+    the untouched image as the reconstruction target."""
+    chain = T.build_transform_chain("train", 32, 3, 1, with_mask=True, coarse_dropout=True, seed=0)
+    chain[-1].prob = 1.0  # force the dropout (the gate is random at the default 0.5)
+    chain[-1].holes, chain[-1].max_holes = 1, None
+    chain[-1].spatial_size, chain[-1].max_spatial_size = 32, None  # one hole = the whole frame
+    out = Compose(chain + [Lambda(T.clip_mask_label)])(_item(paths, label=1))
+    assert set(out) == {"image", T.AUG_INPUT_KEY, "mask", "label"}
+    image, dropped = out["image"], out[T.AUG_INPUT_KEY]
+    assert image.shape == dropped.shape == (3, 32, 32) and image.dtype == torch.float32
+    assert (dropped == 0).all() and image.max() > 0  # the input copy is dropped, the target not
 
 
 def test_train_chain_picks_windows_and_scales_to_unit_range(paths):

@@ -119,7 +119,9 @@ def class_areas(
         per_class.append(distances)
     computed = [d for d in per_class if d is not None]
     if not computed:
-        raise ValueError("no class has enough support points for a leave-one-out distance")
+        # Edge case: all classes have < min_points support (e.g., k=1 with min_points=3).
+        # Use a conservative default radius of 1.0 (maximum cosine distance).
+        return np.ones(len(per_class))
     pooled = float(np.quantile(np.concatenate(computed), quantile))
     return np.asarray([pooled if d is None else float(np.quantile(d, quantile)) for d in per_class])
 

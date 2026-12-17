@@ -2,7 +2,8 @@
 
 Same skeleton as the EchoView reference chain: pydicom read of the full cine ->
 grayscale -> resize -> uint8 cast -> K-frame selection -> intensity scaling ->
-(train) moderate Gaussian noise -> tensor. Kept from this repository's design:
+(train) moderate Gaussian noise -> (train, coarse dropout) an input copy ->
+tensor. Kept from this repository's design:
 
 - :class:`DicomCineReader` (the reference's pydicom-backed ``ImageReader``) also resolves the
   clip's sector mask from the DICOM Ultrasound Region Calibration module (threshold on the
@@ -48,10 +49,12 @@ from monai.data import ImageReader, MetaTensor, PersistentDataset, SmartCacheDat
 from monai.transforms import (
     CastToTyped,
     Compose,
+    CopyItemsd,
     Lambda,
     Lambdad,
     LoadImaged,
     MapTransform,
+    RandCoarseDropoutd,
     RandGaussianNoised,
     Randomizable,
     RandomizableTrait,
@@ -638,16 +641,21 @@ class RandSelectKFramesd(Randomizable, SelectKFramesd):
         return self._start
 
 
+def _clip_tensor(d: dict, key: str = "image") -> torch.Tensor:
+    """The raw clip tensor under *key*: MetaTensor unwrapped, numpy converted."""
+    clip = d[key]
+    if isinstance(clip, MetaTensor):
+        clip = clip.as_tensor()
+    return torch.as_tensor(clip)
+
+
 def clip_and_label(d: dict) -> tuple[torch.Tensor, int | None]:
     """``{"image": clip, "label": int | None}`` -> ``(clip (m*k, H, W) float32, label)``.
 
     The label stays ``None`` when the clip has no trusted view label.
     """
-    clip = d["image"]
-    if isinstance(clip, MetaTensor):
-        clip = clip.as_tensor()
     label = d["label"]
-    return torch.as_tensor(clip).to(torch.float32), None if label is None else int(label)
+    return _clip_tensor(d).to(torch.float32), None if label is None else int(label)
 
 
 def _collate_labels(labels: list) -> torch.Tensor | list:
@@ -677,13 +685,22 @@ def collate_cine_batches(batch: list) -> Any:
 def clip_mask_label(d: dict) -> dict:
     """Same, keeping the sector mask: ``{"image": clip, "mask": mask, "label": int | None}``.
 
-    The mask is one ``(H, W)`` boolean array per clip, shared by all its windows.
+    The mask is one ``(H, W)`` boolean array per clip, shared by all its windows. When the
+    chain copied the image for the coarse-dropout input (:data:`AUG_INPUT_KEY`), the copy
+    rides along as a float32 clip of its own.
     """
     clip, label = clip_and_label(d)
     mask = d["mask"]
     if isinstance(mask, MetaTensor):
         mask = mask.as_tensor()
-    return {"image": clip, "mask": torch.as_tensor(mask)[0].to(torch.float32) > 0.5, "label": label}
+    item = {
+        "image": clip,
+        "mask": torch.as_tensor(mask)[0].to(torch.float32) > 0.5,
+        "label": label,
+    }
+    if AUG_INPUT_KEY in d:
+        item[AUG_INPUT_KEY] = _clip_tensor(d, AUG_INPUT_KEY).to(torch.float32)
+    return item
 
 
 def clip_mask_label_uint8(d: dict) -> dict:
@@ -694,14 +711,16 @@ def clip_mask_label_uint8(d: dict) -> dict:
     thread that transform cost 2 ms per clip through ``MetaTensor`` -- 34 s of every epoch of
     the full runs, against 20 s of GPU work.
     """
-    clip = d["image"]
-    if isinstance(clip, MetaTensor):
-        clip = clip.as_tensor()
-    clip = torch.as_tensor(clip)
+    clip = _clip_tensor(d)
     if clip.dtype != torch.uint8:
         raise TypeError(f"a train item scaled on the device is uint8, got {clip.dtype}")
     item = clip_mask_label(d)
     item["image"] = clip
+    if AUG_INPUT_KEY in d:  # the dropout copy stays raw uint8, like the image it copies
+        dropped = _clip_tensor(d, AUG_INPUT_KEY)
+        if dropped.dtype != torch.uint8:
+            raise TypeError(f"the coarse-dropout input copy is uint8, got {dropped.dtype}")
+        item[AUG_INPUT_KEY] = dropped
     return item
 
 
@@ -713,6 +732,7 @@ def build_transform_chain(
     store_dtype: Any = np.uint8,
     with_mask: bool = False,
     augment: bool | None = None,
+    coarse_dropout: bool = False,
     windows_per_clip: int = 1,
     sector: SectorConfig | None = None,
     select_early: bool = False,
@@ -746,8 +766,12 @@ def build_transform_chain(
     MONAI transform order: pydicom read (full cine ``(N, H, W[, C])``) ->
     grayscale -> (sector mask) -> pad to a square -> per-frame ``Resize`` ->
     uint8 cast -> K-frame selection -> intensity scale -> (train) moderate
-    Gaussian noise -> tensor; with ``select_early`` the selection happens inside
-    the read, so grayscale / padding / resize see the selected frames only.
+    Gaussian noise -> tensor -> (train, ``coarse_dropout``) a copy of the image
+    under :data:`AUG_INPUT_KEY` with ``RandCoarseDropoutd`` holes cut into the
+    COPY only, so the encoder input is the dropped clip and the reconstruction
+    target ``image`` stays exact; with ``select_early`` the selection happens
+    inside the read, so grayscale / padding / resize see the selected frames
+    only.
     """
     if split not in ("train", "val", "test"):
         raise ValueError(f"split must be train, val or test, got {split!r}")
@@ -836,6 +860,25 @@ def build_transform_chain(
         )
         chain.append(Lambdad(keys="image", func=_clamp_01))
     chain.append(ToTensord(keys=keys))
+    if split == "train" and coarse_dropout:
+        # the autoencoder's input augmentation, as the LAST step of the chain: copy the
+        # (noised) image and cut rectangular holes into the COPY under AUG_INPUT_KEY -- the
+        # reconstruction target "image" stays exact. One region per draw spans ALL frames of
+        # the clip (MONAI slices the frames' axis whole). Acts after the cache boundary like
+        # the rest of the train augmentation; on the scale-on-device path the uint8 copy
+        # keeps its dtype (fill value 0) and the trainer's GPU noise lands on top of it.
+        chain.append(CopyItemsd(keys="image", times=1, names=AUG_INPUT_KEY))
+        chain.append(
+            RandCoarseDropoutd(
+                keys=AUG_INPUT_KEY,
+                holes=TRAIN_DROPOUT_HOLES[0],
+                max_holes=TRAIN_DROPOUT_HOLES[1],
+                spatial_size=TRAIN_DROPOUT_SPATIAL_SIZE[0],
+                max_spatial_size=TRAIN_DROPOUT_SPATIAL_SIZE[1],
+                fill_value=0.0,
+                prob=TRAIN_DROPOUT_PROB,
+            )
+        )
     return chain
 
 
@@ -858,6 +901,20 @@ VAL_CLIP_CACHE_BYTES = 600_000
 #: :func:`echocg_osc.train.prepare_batch_on_device` applies the same noise on the GPU.
 TRAIN_NOISE_PROB = 0.5
 TRAIN_NOISE_STD = 0.01
+
+#: Key of the autoencoder's encoder-input copy in the dataset items: with ``coarse_dropout``
+#: the chain copies "image" under this name as its last step and cuts the coarse-dropout holes
+#: into the COPY only, so the reconstruction target "image" stays exact.
+#: :func:`echocg_osc.train.prepare_batch_on_device` reads it as the encoder input when present.
+AUG_INPUT_KEY = "image_in"
+
+#: Moderate coarse dropout of the autoencoder's encoder input (``RandCoarseDropoutd``): with
+#: ``TRAIN_DROPOUT_PROB`` per access, ``TRAIN_DROPOUT_HOLES`` rectangular regions of
+#: ``TRAIN_DROPOUT_SPATIAL_SIZE`` pixels are cut out of ALL frames of the copy at once and
+#: filled with 0 (the black echo background).
+TRAIN_DROPOUT_PROB = 0.5
+TRAIN_DROPOUT_HOLES = (1, 4)
+TRAIN_DROPOUT_SPATIAL_SIZE = (16, 48)
 
 
 def _clamp_01(image: torch.Tensor) -> torch.Tensor:
@@ -912,8 +969,8 @@ def chain_fingerprint(
 
     Exactly the parameters that change what a cached clip holds (plus
     :data:`PREPROCESSING_VERSION`): sizes, frame selection, storage dtype, masks, windows,
-    the lazy-reader mode and the sector-mask fallback. ``augment`` and ``seed`` act after the
-    cache boundary and are left out on purpose.
+    the lazy-reader mode and the sector-mask fallback. ``augment``, ``coarse_dropout`` and
+    ``seed`` act after the cache boundary and are left out on purpose.
     """
     payload = {
         "version": PREPROCESSING_VERSION,
@@ -1132,6 +1189,7 @@ def compose_dataset(
     cache_dtype: Any = np.uint8,
     with_mask: bool = False,
     augment: bool | None = None,
+    coarse_dropout: bool = False,
     windows_per_clip: int = 1,
     sector: SectorConfig | None = None,
     cache_dir: Path | str | None = None,
@@ -1148,18 +1206,25 @@ def compose_dataset(
     ``cache_dir`` is the corpus cache root; the per-chain directory
     ``<cache_dir>/<corpus>/<split>-<fingerprint>/`` is derived from
     :func:`chain_fingerprint` over exactly the cached-content parameters, so two builds that
-    differ only after the boundary (``augment``, ``seed``) share their cache files and a
-    changed chain starts a fresh directory. ``cache_dir=None`` (no cache) also switches the
-    chain to ``select_early`` with the lazy-frames reader: every access decodes only the
-    selected K frames instead of the whole cine. The outputs are identical to the cached
-    chain (verified per-frame); only the decode cost differs.
+    differ only after the boundary (``augment``, ``coarse_dropout``, ``seed``) share their
+    cache files and a changed chain starts a fresh directory. ``cache_dir=None`` (no cache)
+    also switches the chain to ``select_early`` with the lazy-frames reader: every access
+    decodes only the selected K frames instead of the whole cine. The outputs are identical
+    to the cached chain (verified per-frame); only the decode cost differs.
 
     ``scale_on_device`` (the train chain with masks) ends the chain at the frame selection and
     hands the uint8 window to :func:`echocg_osc.train.prepare_batch_on_device`, which scales it
     on the GPU: the same float32 values, without the per-item ``MetaTensor`` arithmetic on the
     training thread.
+
+    ``coarse_dropout`` (train, masks required) adds the autoencoder's encoder-input
+    augmentation: the chain ends with a copy of the image under :data:`AUG_INPUT_KEY` whose
+    regions ``RandCoarseDropoutd`` fills with 0; the reconstruction target stays exact. The
+    items carry both clips, and the batch preparation above feeds the copy to the encoder.
     """
     select_early = cache_dir is None
+    if coarse_dropout and not with_mask:
+        raise ValueError("coarse_dropout needs the mask chain: its items carry image_in")
     chain = build_transform_chain(
         split=split,
         image_size=int(image_size),
@@ -1168,6 +1233,7 @@ def compose_dataset(
         store_dtype=np.dtype(cache_dtype),
         with_mask=with_mask,
         augment=augment,
+        coarse_dropout=coarse_dropout,
         windows_per_clip=windows_per_clip,
         sector=sector,
         select_early=select_early,

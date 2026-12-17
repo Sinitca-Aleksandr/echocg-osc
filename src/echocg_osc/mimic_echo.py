@@ -556,6 +556,7 @@ def build_dataset(
     cache_dtype: str = "uint8",
     with_mask: bool = False,
     augment: bool | None = None,
+    coarse_dropout: bool = False,
     windows_per_clip: int = 1,
     prob_threshold: float | None = DEFAULT_PROB_THRESHOLD,
     label_space: LabelSpace = "view9",
@@ -580,8 +581,11 @@ def build_dataset(
     the sector mask and yields ``{"image", "mask", "label"}`` dictionaries instead;
     ``windows_per_clip`` (val/test) stacks that many evenly spaced windows of one clip.
     ``scale_on_device`` (train with masks) hands uint8 windows to the trainer, which scales
-    them on the GPU. Pass ``raw`` to reuse an already built :class:`MimicEchoDataset`
-    (``views``, ``label_space``, ``prob_threshold`` and ``refresh_index`` are then ignored).
+    them on the GPU. ``coarse_dropout`` (train with masks) additionally yields the encoder
+    input copy ``image_in`` whose regions ``RandCoarseDropoutd`` fills with 0, while the
+    reconstruction target ``image`` stays exact. Pass ``raw`` to reuse an already built
+    :class:`MimicEchoDataset` (``views``, ``label_space``, ``prob_threshold`` and
+    ``refresh_index`` are then ignored).
     """
     if raw is None:
         raw = MimicEchoDataset(
@@ -603,6 +607,7 @@ def build_dataset(
         cache_dtype=cache_dtype,
         with_mask=with_mask,
         augment=augment,
+        coarse_dropout=coarse_dropout,
         windows_per_clip=windows_per_clip,
         sector=sector,
         cache_dir=cache_dir,

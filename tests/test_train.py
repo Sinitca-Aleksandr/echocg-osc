@@ -740,3 +740,41 @@ def test_prepare_batch_noise_is_train_only_and_seeded():
         assert diff_a == diff_b  # the same seed draws the same noise
         assert diff_a < 0.05 * 3  # moderate: well below the normalisation scale
     assert noisy_a.labels == deterministic.labels and torch.equal(noisy_a.mask, deterministic.mask)
+
+
+def test_prepare_batch_encoder_input_reads_the_dropout_copy():
+    """The chain's coarse-dropout copy (``image_in``) is the encoder input; the target stays
+    the untouched image the holes never reach."""
+    batch = _batch()
+    dropped = torch.zeros_like(batch["image"])
+    batch["image_in"] = dropped
+    prepared = prepare_batch_on_device(
+        batch, torch.zeros(3), torch.ones(3), torch.device("cpu"), 3, k=3
+    )
+    assert torch.equal(prepared.target, batch["image"].reshape(12, 1, 8, 8))
+    assert torch.equal(prepared.x, dropped.reshape(12, 1, 8, 8).expand(12, 3, 8, 8))
+    # without the copy nothing changes: the image feeds both input and target as before
+    plain = prepare_batch_on_device(
+        {k: v for k, v in batch.items() if k != "image_in"},
+        torch.zeros(3),
+        torch.ones(3),
+        torch.device("cpu"),
+        3,
+        k=3,
+    )
+    assert torch.equal(plain.target, prepared.target)
+    assert torch.equal(plain.x, batch["image"].reshape(12, 1, 8, 8).expand(12, 3, 8, 8))
+
+
+def test_prepare_batch_dropout_copy_scales_like_the_image():
+    """A uint8 dropout copy is scaled by the same /255 on the device as its image."""
+    batch = _batch()
+    image8 = (batch["image"] * 255).to(torch.uint8)
+    drop8 = (batch["image"] * 127).to(torch.uint8)  # a "dropped" copy distinct from the image
+    batch["image"], batch["image_in"] = image8, drop8
+    args = (torch.zeros(3), torch.ones(3), torch.device("cpu"), 3)
+    got = prepare_batch_on_device(batch, *args, k=3)
+    scaled = {**batch, "image": image8.float() / 255.0, "image_in": drop8.float() / 255.0}
+    want = prepare_batch_on_device(scaled, *args, k=3)
+    assert torch.equal(got.x, want.x) and torch.equal(got.target, want.target)
+    assert torch.equal(got.mask, want.mask) and got.labels == want.labels

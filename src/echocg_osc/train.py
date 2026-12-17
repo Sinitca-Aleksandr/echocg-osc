@@ -16,7 +16,9 @@ last step or at ``max_epochs``. The LR warm-up runs once, at the start of step 1
 
 The losses (masked L1, masked SSIM) are computed in float32 even under bf16 autocast, and
 the encoder input, reconstruction target and eroded sector mask are built on the target device
-so that no DataLoader worker has to do it.
+so that no DataLoader worker has to do it. The encoder input is the train chain's
+coarse-dropout copy of the image (``AUG_INPUT_KEY``) when the batch carries one; the
+reconstruction target stays the exact image.
 """
 
 from __future__ import annotations
@@ -56,6 +58,7 @@ from echocg_osc.splits import (
 )
 from echocg_osc.taxonomy import VIEW9
 from echocg_osc.transforms import (
+    AUG_INPUT_KEY,
     TRAIN_NOISE_PROB,
     TRAIN_NOISE_STD,
     SmartPersistentClipDataset,
@@ -867,6 +870,8 @@ class Trainer:
             cache_dir=self.cache_root,
             with_mask=True,
             augment=True,  # the train augmentation: moderate Gaussian noise on the image
+            coarse_dropout=True,  # the encoder input also carries coarse-dropout holes
+            # (AUG_INPUT_KEY); the reconstruction target stays the exact image
             prob_threshold=cfg.prob_threshold,
             sector=cfg.sector,
             raw=self.raw_train,
@@ -1567,6 +1572,11 @@ def prepare_batch_on_device(
     A uint8 batch (the train chain built with ``scale_on_device``) is scaled here:
     ``(x - 0) / 255 * 1 + 0``, the float32 value of ``ScaleIntensityRanged``.
 
+    ``batch[AUG_INPUT_KEY]`` -- the train chain's coarse-dropout copy of the image (stage 1
+    only) -- becomes the ENCODER INPUT: the same scaling and the same noise draw apply to it,
+    while ``batch["image"]`` stays the reconstruction target the holes never touch. A batch
+    without the copy (validation, stages 2-3) uses the image for both, exactly as before.
+
     ``noise=True`` adds the train augmentation's moderate Gaussian noise to the scaled frames
     BEFORE the normalisation (the same domain and constants as the chain's
     ``RandGaussianNoised`` -- which the scale-on-device path strips, since uint8 clips cannot
@@ -1577,18 +1587,32 @@ def prepare_batch_on_device(
     frames = batch["image"].to(device, non_blocking=True)
     if frames.dtype == torch.uint8:
         frames = frames.to(torch.float32) / 255.0
+    noise_draw: torch.Tensor | None = None
     if noise:
         if torch.rand((), device=frames.device) < TRAIN_NOISE_PROB:
             spread = float(torch.empty((), device=frames.device).uniform_(0.0, TRAIN_NOISE_STD))
-            frames = frames + torch.randn(frames.shape, device=frames.device) * spread
-            frames = frames.clamp(0.0, 1.0)  # the chain clamps after its noise as well
+            noise_draw = torch.randn(frames.shape, device=frames.device) * spread
+            frames = (frames + noise_draw).clamp(
+                0.0, 1.0
+            )  # the chain clamps after its noise as well
+    # the encoder input: the chain's coarse-dropout copy of the image when the batch carries
+    # one, else the same frames the target comes from (unchanged behaviour)
+    input_frames = frames
+    dropped = batch.get(AUG_INPUT_KEY)
+    if dropped is not None:
+        dropped = dropped.to(device, non_blocking=True)
+        if dropped.dtype == torch.uint8:
+            dropped = dropped.to(torch.float32) / 255.0
+        if noise_draw is not None:  # the GPU noise lands on the input as well
+            dropped = (dropped + noise_draw).clamp(0.0, 1.0)
+        input_frames = dropped
     mask = batch["mask"].to(device, non_blocking=True).bool()
-    b, t, size, _ = frames.shape
+    b, t, size, _ = input_frames.shape
     if t % k:
         raise ValueError(f"expected a multiple of k={k} frames per clip, got {t}")
     m = t // k
-    windows = frames.reshape(b * m, k, size, size)
-    target = windows.reshape(b * m * k, 1, size, size)
+    windows = input_frames.reshape(b * m, k, size, size)
+    target = frames.reshape(b * m * k, 1, size, size)
     x = B.to_encoder_input(windows.unsqueeze(2), mean, std).reshape(b * m * k, 3, size, size)
     mask = mask.repeat_interleave(m, dim=0)
     labels = batch.get("label", [])
