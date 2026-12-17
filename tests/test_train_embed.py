@@ -121,7 +121,7 @@ def test_batch_hard_triplets_match_a_naive_triple_loop():
         neg = [j for j in range(len(embeddings)) if frame_labels[j] != frame_labels[i]]
         if pos and neg:
             expected.append(
-                (i, max(pos, key=lambda j: d[i, j].item()), max(neg, key=lambda j: d[i, j].item()))
+                (i, max(pos, key=lambda j: d[i, j].item()), min(neg, key=lambda j: d[i, j].item()))
             )
     got = {(int(a), int(p), int(n)) for a, p, n in zip(anchors, positives, negatives, strict=True)}
     assert got == set(expected)

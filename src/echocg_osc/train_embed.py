@@ -82,7 +82,7 @@ def batch_hard_triplets(
 
     The embeddings are unit-norm, so ``1 - E E^T`` is the cosine-distance matrix. For every
     anchor frame the hardest positive is the same-label frame of ANOTHER clip with the largest
-    distance, the hardest negative the other-label frame with the largest distance; anchors
+    distance, the hardest negative the other-label frame with the smallest distance; anchors
     without a candidate (their label's only clip is their own, or no other label in the
     batch) are dropped. The selection runs under ``no_grad``: the caller indexes the graphed
     embeddings with the returned indices, so the gradient flows through the selected values.
@@ -97,7 +97,7 @@ def batch_hard_triplets(
         pos_mask = same_label & ~same_clip
         neg_mask = ~same_label
         pos_idx = d.masked_fill(~pos_mask, float("-inf")).argmax(dim=1)
-        neg_idx = d.masked_fill(~neg_mask, float("-inf")).argmax(dim=1)
+        neg_idx = d.masked_fill(~neg_mask, float("inf")).argmin(dim=1)
         valid = pos_mask.any(dim=1) & neg_mask.any(dim=1)
         anchors = valid.nonzero(as_tuple=False).squeeze(1)
     return anchors, pos_idx[anchors], neg_idx[anchors]
