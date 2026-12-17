@@ -240,10 +240,16 @@ def test_stage_latent_trains_only_the_projection(latent_run):
             continue
         assert torch.equal(payload["encoder"][key], parent["encoder"][key]), key
     metrics = _lines(latent_run.paths.metrics)
-    assert {"train_triplet", "train_dist_pos", "train_dist_neg", "train_frac_active"} <= set(
-        metrics[0]
-    )
-    assert {"val_fewshot_acc", "val_proto_acc", "val_triplet"} <= set(metrics[0])
+    assert {
+        "train_triplet",
+        "train_dist_pos",
+        "train_dist_neg",
+        "train_frac_active",
+        "train_arcface",
+    } <= set(metrics[0])
+    assert {"val_fewshot_acc", "val_proto_acc", "val_triplet", "val_arcface"} <= set(metrics[0])
+    # arcface is off at the default margin: the metric columns exist and stay at zero
+    assert metrics[0]["train_arcface"] == 0.0 and metrics[0]["val_arcface"] == 0.0
     # max_step_epochs=1 caps every step at one epoch: the counters reset when the cap hits
     assert metrics[0]["step_epoch"] == 0 and metrics[0]["bad_epochs"] == 0
     assert metrics[0]["step"] == 1 and metrics[0]["lr"] == pytest.approx(1e-4)
@@ -325,6 +331,98 @@ def test_a_stage_refuses_a_parent_of_another_latent_dim(embed_env, ae_run):
     )
     with pytest.raises(ValueError, match="latent_dim"):
         trainer.fit()
+
+
+def test_stage_joint_refuses_a_parent_of_another_feature_normalisation(embed_env, latent_run):
+    """Stage 3 continues the parent's embedding: a latent run trained with
+    ``normalize_features`` cannot be continued without it (the latent stage itself may
+    enable it over a plain stage-1 parent -- its head then only serves as the init)."""
+    trainer = EmbedTrainer(
+        embed_env["make_cfg"](
+            embed={
+                "margin": 0.2,
+                "classes_per_batch": 2,
+                "samples_per_class": 2,
+                "joint_epochs": 1,
+                "normalize_features": True,
+            }
+        ),
+        "joint-nf-mismatch",
+        stage="joint",
+        from_run="ae-latent",
+        data_root=embed_env["root"],
+        split_dir=embed_env["split_dir"],
+        device="cpu",
+    )
+    with pytest.raises(ValueError, match="normalize_features"):
+        trainer.fit()
+
+
+def test_latent_feature_normalisation_roundtrips_through_the_checkpoint(embed_env, ae_run):
+    """Stage 2 over a plain stage-1 parent may enable ``normalize_features``; the flag is
+    stored in the checkpoint and ``load_encoder`` rebuilds the same forward pass, whose
+    output is still the unit-sphere latent."""
+    trainer = EmbedTrainer(
+        embed_env["make_cfg"](
+            embed={
+                "margin": 0.2,
+                "classes_per_batch": 2,
+                "samples_per_class": 2,
+                "joint_epochs": 1,
+                "normalize_features": True,
+            }
+        ),
+        "ae-latent-nf",
+        stage="latent",
+        from_run="ae",
+        data_root=embed_env["root"],
+        split_dir=embed_env["split_dir"],
+        device="cpu",
+    )
+    trainer.fit()
+    payload = load_checkpoint(trainer.paths.best)
+    assert payload["normalize_features"] is True
+    encoder, _payload = load_encoder(trainer.paths.root, device="cpu")
+    assert encoder.normalize_features is True
+    with torch.no_grad():
+        emb = encoder.embed(torch.rand(2, 3, 32, 32))
+    assert emb.shape == (2, 8)
+    assert emb.norm(dim=-1).tolist() == pytest.approx([1.0, 1.0], abs=1e-6)
+
+
+# ----- the arcface term --------------------------------------------------------------------------
+@pytest.fixture(scope="module")
+def latent_run_af(embed_env, ae_run):
+    trainer = EmbedTrainer(
+        embed_env["make_cfg"](
+            embed={
+                "margin": 0.2,
+                "classes_per_batch": 2,
+                "samples_per_class": 2,
+                "joint_epochs": 1,
+                "arcface_margin": 0.5,
+            }
+        ),
+        "ae-latent-af",
+        stage="latent",
+        from_run="ae",
+        data_root=embed_env["root"],
+        split_dir=embed_env["split_dir"],
+        device="cpu",
+    )
+    trainer.fit()
+    return trainer
+
+
+def test_arcface_trains_with_the_triplet_and_is_logged(latent_run_af):
+    """The arcface loss rides on the same batches as the triplet, is logged per epoch on
+    both sides, and its weights stay out of the checkpoint (training machinery only)."""
+    assert latent_run_af.arcface is not None
+    metrics = _lines(latent_run_af.paths.metrics)
+    assert metrics[0]["train_arcface"] > 0.0
+    assert metrics[0]["val_arcface"] > 0.0
+    payload = load_checkpoint(latent_run_af.paths.best)
+    assert not any(key.startswith("arcface") for key in payload["encoder"])
 
 
 def test_a_stage_refuses_a_missing_parent(embed_env):

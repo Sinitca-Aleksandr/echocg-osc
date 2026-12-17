@@ -11,6 +11,14 @@ Stage 3 (``joint``): the whole encoder is trained with the same loss under a ``O
 (``anneal_strategy="cos"``, peak ``embed.max_lr`` or ``lr * lr_decay``) of a fixed
 ``embed.joint_epochs``, starting from the stage-2 run's best checkpoint.
 
+Two loss/model extensions, both off by default: ``embed.arcface_margin > 0`` adds an
+ArcFace term over learnable class prototypes (``models.ArcFaceHead``, weighted by
+``embed.arcface_weight``; its weights are training machinery and never enter a
+checkpoint), and ``embed.normalize_features`` L2-normalises the pooled backbone features
+before the head (stage 2 may enable it over a parent that trained without it -- the
+parent's head then only serves as the initialisation; stage 3 refuses a parent of
+another setting).
+
 Both stages consume the SAME persistent clip caches as stage 1 (train chain with masks and
 scale-on-device, val chain with ``val_windows_per_clip``), so nothing is re-decoded: the
 first stage to touch a clip pays its decode, every later epoch reads the file.
@@ -39,7 +47,7 @@ from echocg_osc import mimic_echo
 from echocg_osc import models as B
 from echocg_osc.config import Config, anchor
 from echocg_osc.fewshot import assign, draw_support, prototypes
-from echocg_osc.models import Encoder
+from echocg_osc.models import ArcFaceHead, Encoder
 from echocg_osc.seeds import derive_seed, loader_generator, seed_everything
 from echocg_osc.splits import assert_manifest_disjoint, load_split_manifests, write_text_atomic
 from echocg_osc.train import (
@@ -332,6 +340,7 @@ class EmbedTrainer:
         self.loss_fn = nn.TripletMarginWithDistanceLoss(
             distance_function=cosine_distance, margin=cfg.embed.margin
         )
+        self.arcface: ArcFaceHead | None = None
         self.optimizer = None
         self.scaler = None
         self.scheduler = None
@@ -381,7 +390,14 @@ class EmbedTrainer:
         self._lock.release()
 
     def _load_parent_encoder(self) -> None:
-        """Build the encoder from the parent run's checkpoint (or take the injected model)."""
+        """Build the encoder from the parent run's checkpoint (or take the injected model).
+
+        The parent's ``normalize_features`` flag travels with its checkpoint. Stage 2 may
+        enable the normalisation over a parent that trained without it (the parent's head
+        weights only serve as the initialisation of a rescaled problem); stage 3 continues
+        the parent's embedding and refuses a parent of another setting. The guard is the
+        embedding-stages' analogue of the latent-dim guard below.
+        """
         cfg = self.cfg
         if self.encoder is not None:
             self.parent = {"run": self.from_run, "checkpoint": PARENT_CHECKPOINT}
@@ -399,9 +415,19 @@ class EmbedTrainer:
                 f"{int(payload['latent_dim'])} but this run configures latent_dim "
                 f"{int(cfg.latent_dim)}: stages 2-3 refuse a parent of another latent size"
             )
+        stored_features = bool(payload.get("normalize_features", False))
+        if self.stage == "joint" and stored_features != cfg.embed.normalize_features:
+            raise ValueError(
+                f"the parent run {self.from_run!r} was trained with normalize_features="
+                f"{stored_features} but this run configures normalize_features="
+                f"{cfg.embed.normalize_features}: stage 3 continues the parent's embedding "
+                "and must keep its feature normalisation"
+            )
         backbone = B.create_backbone(payload["backbone"], pretrained=False)
         size = int(payload["config"]["spatial_size"][0])
-        encoder = Encoder(backbone, cfg.latent_dim, size)
+        encoder = Encoder(
+            backbone, cfg.latent_dim, size, normalize_features=cfg.embed.normalize_features
+        )
         encoder.load_state_dict(payload["encoder"])
         self.encoder = encoder
         self.parent = {
@@ -545,7 +571,23 @@ class EmbedTrainer:
             trainable / 1e6,
             "projection head only, backbone frozen" if self.stage == "latent" else "whole encoder",
         )
+        if cfg.embed.arcface_margin > 0.0:
+            self.arcface = ArcFaceHead(
+                cfg.latent_dim,
+                self.raw_train.num_classes,
+                margin=cfg.embed.arcface_margin,
+                scale=cfg.embed.arcface_scale,
+            ).to(self.device)
+            self.logger.info(
+                "arcface: %d class prototypes, margin %g, scale %g, weight %g",
+                self.raw_train.num_classes,
+                cfg.embed.arcface_margin,
+                cfg.embed.arcface_scale,
+                cfg.embed.arcface_weight,
+            )
         parameters = [p for p in self.encoder.parameters() if p.requires_grad]
+        if self.arcface is not None:
+            parameters += list(self.arcface.parameters())
         if not parameters:
             raise ValueError("no trainable parameters: refusing to run an empty optimisation")
         self.optimizer = torch.optim.AdamW(parameters, lr=cfg.lr, weight_decay=cfg.weight_decay)
@@ -596,6 +638,7 @@ class EmbedTrainer:
         self.encoder.train()
         amp = autocast_context(self.device, cfg)
         loss_sum = torch.zeros((), device=self.device)
+        arcface_sum = torch.zeros((), device=self.device)
         dist_pos_sum = torch.zeros((), device=self.device)
         dist_neg_sum = torch.zeros((), device=self.device)
         n_triplets = 0
@@ -628,6 +671,12 @@ class EmbedTrainer:
                 # distinct clip each, or a single class): no gradient, no loss term
                 continue
             loss = self.loss_fn(embeddings[anchors], embeddings[positives], embeddings[negatives])
+            arcface_loss = None
+            if self.arcface is not None:
+                # the embeddings are unit-norm float32 here, so the angular arithmetic of the
+                # ArcFace head runs in full precision under AMP as well
+                arcface_loss = self.arcface(embeddings, frame_labels)
+                loss = loss + self.cfg.embed.arcface_weight * arcface_loss
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
             assert torch.isfinite(loss), "a non-finite triplet loss"
@@ -643,15 +692,18 @@ class EmbedTrainer:
                 assert not any(g is not None for g in frozen_grad), "a frozen encoder grad leaked"
                 assert any(g is not None for g in head_grad), "the projection took no gradient"
                 self._grad_asserted = True
-            nn.utils.clip_grad_norm_(
-                [p for p in self.encoder.parameters() if p.requires_grad], cfg.grad_clip
-            )
+            clipped = [p for p in self.encoder.parameters() if p.requires_grad]
+            if self.arcface is not None:
+                clipped += list(self.arcface.parameters())
+            nn.utils.clip_grad_norm_(clipped, cfg.grad_clip)
             self.optimizer.step()
             if self.scheduler is not None:
                 self.scheduler.step()
                 lr = self.optimizer.param_groups[0]["lr"]
             with torch.no_grad():
                 loss_sum += loss.detach()
+                if arcface_loss is not None:
+                    arcface_sum += arcface_loss.detach()
                 dist_pos_sum += cosine_distance(embeddings[anchors], embeddings[positives]).sum()
                 dist_neg_sum += cosine_distance(embeddings[anchors], embeddings[negatives]).sum()
             n_triplets += int(anchors.numel())
@@ -660,6 +712,7 @@ class EmbedTrainer:
         self.encoder.train(was_training)
         return {
             "train_triplet": float(loss_sum) / max(1, n_losses),
+            "train_arcface": float(arcface_sum) / max(1, n_losses),
             "train_dist_pos": float(dist_pos_sum) / max(1, n_triplets),
             "train_dist_neg": float(dist_neg_sum) / max(1, n_triplets),
             "train_frac_active": n_triplets / max(1, n_frames),
@@ -725,6 +778,18 @@ class EmbedTrainer:
                     continue
                 losses.append(float(self.loss_fn(emb[anchors], emb[positives], emb[negatives])))
         metrics["val_triplet"] = float(np.mean(losses)) if losses else float("nan")
+        # the ArcFace loss of the unit-norm CLIP embeddings under the configured margin: a
+        # diagnostic of how well the learnable prototypes track the classes, not a selection
+        # signal (the best checkpoint follows val_fewshot_acc alone)
+        if self.arcface is not None:
+            metrics["val_arcface"] = float(
+                self.arcface(
+                    torch.from_numpy(X).to(self.device),
+                    torch.as_tensor(y.tolist(), device=self.device),
+                )
+            )
+        else:
+            metrics["val_arcface"] = 0.0
         self.encoder.train(was_training)
         return metrics
 
@@ -788,16 +853,18 @@ class EmbedTrainer:
                 append_jsonl(self.paths.metrics, metrics)
                 log_tensorboard(self._tb, metrics, epoch)
                 self.logger.info(
-                    "epoch %3d  triplet %.4f pos %.3f neg %.3f active %.2f | "
-                    "val fewshot %.3f proto %.3f triplet %.4f | lr %.2e | %.0fs",
+                    "epoch %3d  triplet %.4f arc %.4f pos %.3f neg %.3f active %.2f | "
+                    "val fewshot %.3f proto %.3f triplet %.4f arc %.4f | lr %.2e | %.0fs",
                     epoch,
                     train_m["train_triplet"],
+                    train_m["train_arcface"],
                     train_m["train_dist_pos"],
                     train_m["train_dist_neg"],
                     train_m["train_frac_active"],
                     val_m["val_fewshot_acc"],
                     val_m["val_proto_acc"],
                     val_m["val_triplet"],
+                    val_m["val_arcface"],
                     train_m["lr"],
                     epoch_s,
                 )

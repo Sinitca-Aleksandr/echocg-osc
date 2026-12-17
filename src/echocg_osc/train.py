@@ -599,12 +599,19 @@ def select_recon_clips(entries: Sequence[dict], classes: Sequence[str] = VIEW9) 
 
 
 def prototype_accuracy(embeddings: np.ndarray, labels: list[str]) -> tuple[float, dict[str, int]]:
-    """Nearest-centre assignment accuracy (centres = class means of the same set; diagnostic)."""
+    """Nearest-centre assignment accuracy by cosine distance (diagnostic).
+
+    Centres are the class means of the same set; both embeddings and centres are unit-normalised
+    so the distance is ``1 - cos`` , matching the few-shot protocol of :mod:`echocg_osc.fewshot`.
+    """
     classes = np.unique(labels)
     if len(classes) < 2:
         return float("nan"), {str(c): int(np.sum(labels == c)) for c in classes}
-    centres = np.stack([embeddings[labels == c].mean(axis=0) for c in classes])
-    dists = ((embeddings[:, None, :] - centres[None, :, :]) ** 2).sum(-1)
+    X = np.asarray(embeddings, dtype=np.float64)
+    X = X / np.clip(np.linalg.norm(X, axis=1, keepdims=True), 1e-12, None)
+    centres = np.stack([X[labels == c].mean(axis=0) for c in classes])
+    centres = centres / np.clip(np.linalg.norm(centres, axis=1, keepdims=True), 1e-12, None)
+    dists = 1.0 - np.clip(X @ centres.T, -1.0, 1.0)
     pred = classes[dists.argmin(axis=1)]
     return float((pred == labels).mean()), {str(c): int(np.sum(labels == c)) for c in classes}
 
@@ -678,16 +685,20 @@ def save_checkpoint(
     """Write a checkpoint atomically.
 
     The payload of every stage keeps the same keys (``backbone, latent_dim, decoder,
-    feature_dim, encoder, epoch, seed, val_metrics, git_commit, config``); ``decoder_state``
-    is written only for stage-1 autoencoder runs, ``parent`` ({run, checkpoint, sha256}) for
-    stages 2-3. *git_commit* is the hash the trainer captured when the run started; without
-    it the hash of the moment is written, which misnames a run that outlived a commit.
+    feature_dim, normalize_features, encoder, epoch, seed, val_metrics, git_commit,
+    config``); ``decoder_state`` is written only for stage-1 autoencoder runs, ``parent``
+    ({run, checkpoint, sha256}) for stages 2-3. ``normalize_features`` mirrors the
+    encoder's flag (``embed.normalize_features`` of stages 2-3, always false for stage 1)
+    so export and the next stage can rebuild the exact forward pass. *git_commit* is the
+    hash the trainer captured when the run started; without it the hash of the moment is
+    written, which misnames a run that outlived a commit.
     """
     payload: dict[str, Any] = {
         "backbone": cfg.backbone,
         "latent_dim": cfg.latent_dim,
         "decoder": cfg.decoder,
         "feature_dim": encoder.in_features,
+        "normalize_features": bool(getattr(encoder, "normalize_features", False)),
         "encoder": encoder.state_dict(),
         "epoch": int(epoch),
         "seed": cfg.seed,

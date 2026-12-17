@@ -65,7 +65,12 @@ def load_encoder(
     payload = load_checkpoint(run_dir / "checkpoints" / checkpoint)
     backbone = create_backbone(payload["backbone"], pretrained=False)
     size = int(payload["config"]["spatial_size"][0])
-    encoder = Encoder(backbone, int(payload["latent_dim"]), size)
+    encoder = Encoder(
+        backbone,
+        int(payload["latent_dim"]),
+        size,
+        normalize_features=bool(payload.get("normalize_features", False)),
+    )
     encoder.load_state_dict(payload["encoder"])
     encoder.to(device).eval()
     return encoder, payload

@@ -12,7 +12,10 @@ followed by convolutions) restore ``7 -> 14 -> 28 -> 56 -> 112 -> 224``.
 
 Stage 2 (``latent``) trains the projection with the backbone frozen; stage 3 (``joint``)
 unfreezes the whole encoder (both by :mod:`echocg_osc.train_embed`). The decoder stays out
-of both stages.
+of both stages. Stages 2-3 may normalise the pooled backbone features before the head
+(``Encoder(normalize_features=True)``, stored in checkpoints) and may train with an
+``ArcFaceHead`` on top of the triplet loss; the head is training machinery only and never
+enters a checkpoint.
 """
 
 import contextlib
@@ -132,18 +135,68 @@ class LatentHead(nn.Module):
         return self.fc(features)
 
 
+class ArcFaceHead(nn.Module):
+    """Additive-angular-margin classifier over unit-norm embeddings (training machinery only).
+
+    Stages 2-3 may add its loss to the batch-hard triplet (``embed.arcface_*``): every forward
+    re-normalises the learnable ``weight`` rows (one prototype per class), scores the unit-norm
+    embeddings against them, pushes the true class's cosine back by the angular margin
+    (``cos(theta + m)``) and returns the cross-entropy of the scaled logits. The module never
+    enters a checkpoint: only the gradient it produces shapes the exported encoder.
+    """
+
+    def __init__(
+        self, latent_dim: int, num_classes: int, margin: float = 0.5, scale: float = 64.0
+    ) -> None:
+        super().__init__()
+        if latent_dim < 1:
+            raise ValueError(f"latent_dim must be >= 1, got {latent_dim}")
+        if num_classes < 2:
+            raise ValueError(f"num_classes must be >= 2, got {num_classes}")
+        if margin < 0.0:
+            raise ValueError(f"margin must be >= 0, got {margin}")
+        if scale <= 0.0:
+            raise ValueError(f"scale must be > 0, got {scale}")
+        self.latent_dim = int(latent_dim)
+        self.num_classes = int(num_classes)
+        self.margin = float(margin)
+        self.scale = float(scale)
+        self.weight = nn.Parameter(torch.empty(self.num_classes, self.latent_dim))
+        nn.init.xavier_uniform_(self.weight)
+
+    def forward(self, embeddings: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
+        weight = F.normalize(self.weight, dim=-1)
+        cosine = embeddings @ weight.T  # [N, C]: the embeddings are already unit-norm
+        target_cosine = cosine.gather(1, labels.unsqueeze(1)).squeeze(1)
+        theta = torch.acos(target_cosine.clamp(-1.0 + 1e-7, 1.0 - 1e-7))
+        logits = torch.where(
+            F.one_hot(labels, cosine.shape[1]).bool(),
+            torch.cos(theta + self.margin).unsqueeze(1),
+            cosine,
+        )
+        return F.cross_entropy(self.scale * logits, labels)
+
+
 class Encoder(nn.Module):
-    """Backbone plus latent projection: ``forward``/``embed`` return the unit-sphere ``z``."""
+    """Backbone plus latent projection: ``forward``/``embed`` return the unit-sphere ``z``.
+
+    With *normalize_features* (``embed.normalize_features`` of stages 2-3), the pooled
+    backbone features are L2-normalised before the head, so the angular map the head learns
+    starts from the unit sphere of the pooled features instead of their raw scale. The flag
+    is part of the run identity: checkpoints record it and export honours it.
+    """
 
     def __init__(
         self,
         backbone: nn.Module,
         latent_dim: int,
         spatial_size: int = 224,
+        normalize_features: bool = False,
     ) -> None:
         super().__init__()
         self.backbone = backbone
         self.latent_dim = int(latent_dim)
+        self.normalize_features = bool(normalize_features)
         self.head = LatentHead(backbone_features(backbone, spatial_size), latent_dim)
 
     @property
@@ -151,7 +204,10 @@ class Encoder(nn.Module):
         return self.head.fc.in_features
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.normalize(self.head(self.backbone(x)), dim=-1)
+        features = self.backbone(x)
+        if self.normalize_features:
+            features = F.normalize(features, dim=-1)
+        return F.normalize(self.head(features), dim=-1)
 
     def embed(self, x: torch.Tensor) -> torch.Tensor:
         return self.forward(x)
@@ -206,11 +262,12 @@ class Autoencoder(nn.Module):
         pretrained: bool = False,
         out_size: int = 224,
         backbone: nn.Module | None = None,
+        normalize_features: bool = False,
     ) -> None:
         super().__init__()
         backbone = backbone if backbone is not None else create_backbone(backbone_name, pretrained)
         self.backbone_name = backbone_name
-        self.encoder = Encoder(backbone, latent_dim, out_size)
+        self.encoder = Encoder(backbone, latent_dim, out_size, normalize_features)
         self.decoder = Decoder(latent_dim, decoder, out_size)
 
     @property

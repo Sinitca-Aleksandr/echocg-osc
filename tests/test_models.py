@@ -1,10 +1,14 @@
+import math
+
 import pytest
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from echocg_osc import models as B
 from echocg_osc.models import (
     DECODERS,
+    ArcFaceHead,
     Autoencoder,
     Decoder,
     Encoder,
@@ -129,3 +133,97 @@ def test_encoder_embed_is_the_unit_norm_projection(tiny_backbone):
     assert embedding.shape == (2, 8)
     assert embedding.norm(dim=-1).tolist() == pytest.approx([1.0, 1.0], abs=1e-6)
     assert torch.equal(encoder(x), embedding)  # forward and embed agree
+
+
+def test_encoder_feature_normalisation_precedes_the_head(tiny_backbone):
+    """With normalize_features the head sees L2-normalised pooled features: the exported
+    unit-sphere z equals the normalised projection of the normalised features."""
+    torch.manual_seed(0)
+    encoder = Encoder(create_backbone("tiny"), latent_dim=8, normalize_features=True).eval()
+    x = torch.rand(2, 3, 32, 32)
+    with torch.no_grad():
+        z = encoder(x)
+        features = encoder.backbone(x)
+        expected = F.normalize(encoder.head(F.normalize(features, dim=-1)), dim=-1)
+    assert encoder.normalize_features is True
+    assert torch.allclose(z, expected, atol=1e-6)
+    assert z.norm(dim=-1).tolist() == pytest.approx([1.0, 1.0], abs=1e-6)
+
+
+def test_encoder_by_default_projects_the_raw_feature_scale(tiny_backbone):
+    torch.manual_seed(0)
+    encoder = Encoder(create_backbone("tiny"), latent_dim=8).eval()
+    x = torch.rand(2, 3, 32, 32)
+    with torch.no_grad():
+        z = encoder(x)
+        expected = F.normalize(encoder.head(encoder.backbone(x)), dim=-1)
+    assert encoder.normalize_features is False
+    assert torch.allclose(z, expected, atol=1e-6)
+
+
+def test_autoencoder_passes_the_feature_normalisation_to_its_encoder(tiny_backbone):
+    plain = Autoencoder("tiny", latent_dim=8, decoder="D1")
+    flagged = Autoencoder("tiny", latent_dim=8, decoder="D1", normalize_features=True)
+    assert plain.encoder.normalize_features is False
+    assert flagged.encoder.normalize_features is True
+
+
+# ----- the ArcFace head ---------------------------------------------------------------------------
+def test_arcface_without_margin_is_the_scaled_softmax_cross_entropy():
+    """margin 0 degenerates exactly into cross-entropy over the scaled cosines."""
+    torch.manual_seed(0)
+    head = ArcFaceHead(8, 4, margin=0.0, scale=16.0)
+    z = F.normalize(torch.randn(6, 8), dim=-1)
+    labels = torch.tensor([0, 1, 2, 3, 0, 1])
+    loss = head(z, labels)
+    logits = 16.0 * (z @ F.normalize(head.weight, dim=-1).T)
+    assert torch.allclose(loss, F.cross_entropy(logits, labels), atol=1e-5)
+
+
+def test_arcface_margin_matches_a_hand_computation():
+    """One sample, identity prototypes, scale 1: the true class's cosine 2/sqrt(5) is pushed
+    back to cos(acos(2/sqrt(5)) + pi/3) and the loss is the plain softmax over three logits."""
+    head = ArcFaceHead(4, 3, margin=math.pi / 3, scale=1.0)
+    with torch.no_grad():
+        head.weight.copy_(
+            torch.tensor([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]])
+        )
+    z = F.normalize(torch.tensor([[2.0, 1.0, 0.0, 0.0]]), dim=-1)
+    loss = head(z, torch.tensor([0]))
+    pushed = math.cos(math.acos(2.0 / math.sqrt(5.0)) + math.pi / 3)
+    other = 1.0 / math.sqrt(5.0)
+    total = math.exp(pushed) + math.exp(other) + math.exp(0.0)
+    expected = -math.log(math.exp(pushed) / total)
+    assert loss.item() == pytest.approx(expected, abs=1e-5)
+
+
+def test_arcface_margin_raises_the_loss_of_the_same_weights():
+    torch.manual_seed(1)
+    plain = ArcFaceHead(8, 3, margin=0.0, scale=32.0)
+    margin = ArcFaceHead(8, 3, margin=0.5, scale=32.0)
+    margin.load_state_dict(plain.state_dict())
+    z = F.normalize(torch.randn(5, 8), dim=-1)
+    labels = torch.tensor([0, 1, 2, 1, 0])
+    assert margin(z, labels) > plain(z, labels)
+
+
+def test_arcface_backpropagates_into_the_embeddings_and_prototypes():
+    torch.manual_seed(2)
+    head = ArcFaceHead(8, 3, margin=0.5, scale=32.0)
+    pre = torch.randn(4, 8, requires_grad=True)
+    z = F.normalize(pre, dim=-1)
+    head(z, torch.tensor([0, 1, 2, 1])).backward()
+    assert pre.grad is not None and torch.isfinite(pre.grad).all()
+    assert head.weight.grad is not None and torch.isfinite(head.weight.grad).all()
+    assert float(pre.grad.norm()) > 0.0 and float(head.weight.grad.norm()) > 0.0
+
+
+def test_arcface_head_validates_its_arguments():
+    with pytest.raises(ValueError, match="latent_dim"):
+        ArcFaceHead(0, 3)
+    with pytest.raises(ValueError, match="num_classes"):
+        ArcFaceHead(8, 1)
+    with pytest.raises(ValueError, match="margin"):
+        ArcFaceHead(8, 3, margin=-0.1)
+    with pytest.raises(ValueError, match="scale"):
+        ArcFaceHead(8, 3, scale=0.0)

@@ -167,6 +167,15 @@ class EmbedConfig(BaseModel):
     ``max_lr=None`` derives the peak from ``lr * lr_decay``). ``exclude_classes``
     drops ECHOVIEW keys from the training classes (a strict open-set variant; no
     run in the current plan).
+
+    ``normalize_features`` L2-normalises the pooled backbone features before the head
+    (stages 2-3 only; the stage-1 autoencoder never sees it). Stage 2 may enable it over
+    a parent that trained without it -- the parent's head then only serves as the
+    initialisation -- while stage 3 continues a converged embedding and refuses a parent
+    of another setting. When ``arcface_margin > 0`` (with ``arcface_weight > 0``), the
+    trainer adds an ArcFace term over learnable class prototypes
+    (``models.ArcFaceHead``, logits scaled by ``arcface_scale``), weighted by
+    ``arcface_weight``, to the batch-hard triplet loss.
     """
 
     model_config = {"extra": "forbid"}
@@ -180,6 +189,16 @@ class EmbedConfig(BaseModel):
     onecycle_div_factor: float = Field(25.0, ge=1.0)
     onecycle_final_div_factor: float = Field(1.0e4, gt=0.0)
     max_lr: float | None = Field(None, gt=0.0)
+    normalize_features: bool = False
+    arcface_margin: float = Field(0.0, ge=0.0)
+    arcface_scale: float = Field(64.0, gt=0.0)
+    arcface_weight: float = Field(1.0, ge=0.0)
+
+    @model_validator(mode="after")
+    def _arcface_needs_a_weight(self) -> Self:
+        if self.arcface_margin > 0.0 and self.arcface_weight <= 0.0:
+            raise ValueError("arcface_weight must be > 0 when arcface_margin > 0")
+        return self
 
 
 class Config(DatasetPaths, BaseSettings):

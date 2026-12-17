@@ -61,6 +61,9 @@ def test_default_embed_config():
     assert embed.onecycle_div_factor == 25.0
     assert embed.onecycle_final_div_factor == 1.0e4
     assert embed.max_lr is None
+    assert embed.normalize_features is False
+    assert embed.arcface_margin == 0.0 and embed.arcface_scale == 64.0
+    assert embed.arcface_weight == 1.0
 
 
 def test_shipped_base_yaml_loads():
@@ -103,6 +106,10 @@ def test_embed_values_are_validated():
         {"embed": {"joint_epochs": 0}},
         {"embed": {"max_lr": 0.0}},
         {"embed": {"unknown": 1}},
+        {"embed": {"arcface_margin": -0.1}},
+        {"embed": {"arcface_scale": 0.0}},
+        {"embed": {"arcface_weight": -1.0}},
+        {"embed": {"arcface_margin": 0.5, "arcface_weight": 0.0}},
     ):
         with pytest.raises(pydantic.ValidationError):
             Config.model_validate({**overrides, "_env_file": None})
