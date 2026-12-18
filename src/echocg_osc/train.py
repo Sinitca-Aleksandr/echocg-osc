@@ -673,6 +673,11 @@ def save_payload(path: Path | str, payload: dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+#: input-recipe stamp of the checkpoints this code writes; a checkpoint without it (or with
+#: another value) was trained before the window's frames became the encoder's three channels
+CHECKPOINT_RECIPE = "window-channels-v1"
+
+
 def save_checkpoint(
     path: Path,
     encoder: nn.Module,
@@ -700,6 +705,7 @@ def save_checkpoint(
         "backbone": cfg.backbone,
         "latent_dim": cfg.latent_dim,
         "decoder": cfg.decoder,
+        "recipe": CHECKPOINT_RECIPE,
         "feature_dim": encoder.in_features,
         "normalize_features": bool(getattr(encoder, "normalize_features", False)),
         "encoder": encoder.state_dict(),
@@ -956,8 +962,21 @@ class Trainer:
 
         if self.model is None:
             self.model = Autoencoder(
-                cfg.backbone, cfg.latent_dim, cfg.decoder, cfg.pretrained, cfg.size
+                cfg.backbone,
+                cfg.latent_dim,
+                cfg.decoder,
+                cfg.pretrained,
+                cfg.size,
+                frames_per_window=cfg.k,
             )
+        else:
+            # a caller-built model must reconstruct what the batch preparation targets
+            channels = getattr(getattr(self.model, "decoder", None), "out_channels", None)
+            if channels is not None and int(channels) != int(cfg.k):
+                raise ValueError(
+                    f"the given model's decoder reconstructs {channels} channel(s) per window "
+                    f"but the run configures k={cfg.k}: rebuild it with frames_per_window=cfg.k"
+                )
         self.model.to(self.device)
         self.mean, self.std = B.backbone_stats(self.model.encoder.backbone)
         self.logger.info(
@@ -1144,7 +1163,7 @@ class Trainer:
                 "empty sector mask in some validation batches: reconstruction terms set to 0"
             )
         metrics["val_frames"] = n_frames
-        emb = z.view(-1, cfg.k, cfg.latent_dim).mean(dim=1).numpy()
+        emb = z.numpy()  # one unit-sphere embedding per window: the frames share the channels
         if len(labels) == len(emb):
             named = [(e, lbl) for e, lbl in zip(emb, labels, strict=True) if lbl is not None]
             if len(named) > 1 and len({lbl for _, lbl in named}) > 1:
@@ -1378,7 +1397,7 @@ class Trainer:
         plot_reconstructions(
             self.paths.recon / f"{tag}.png",
             prepared.target.float(),
-            out["recon"].float(),
+            out["recon"].float().reshape(prepared.target.shape),
             prepared.mask,
             titles,
         )
@@ -1494,8 +1513,15 @@ def ae_loss(
     ssim_window: int = 11,
     sigma: float = SSIM_SIGMA,
 ) -> tuple[LossBreakdown, torch.Tensor]:
-    """Return the breakdown and the differentiable total ``l1 + eta * ssim`` (fp32)."""
+    """Return the breakdown and the differentiable total ``l1 + eta * ssim`` (fp32).
+
+    ``recon`` may be the decoder's window output ``[N, k, S, S]``; it is reshaped to the
+    frame-per-row ``target`` shape before the terms are computed (window-major order, matching
+    the frame-level masks).
+    """
     with no_autocast(recon.device.type):
+        if recon.shape != target.shape:
+            recon = recon.reshape(target.shape)
         mask4 = _as_4d(mask)
         mask_empty = (mask4.sum() == 0).all()
         l1 = masked_l1(target, recon, mask4)
@@ -1530,8 +1556,8 @@ def erode_mask(mask: torch.Tensor, window: int) -> torch.Tensor:
 class PreparedBatch:
     """One batch on the target device, ready for the model."""
 
-    x: torch.Tensor  # float32 [N*K, 3, S, S], normalised encoder input
-    target: torch.Tensor  # float32 [N*K, 1, S, S] in [0, 1]
+    x: torch.Tensor  # float32 [N, 3, S, S], normalised; the K frames of a window are its channels
+    target: torch.Tensor  # float32 [N*K, 1, S, S] in [0, 1], one row per frame
     mask: torch.Tensor  # bool [N, S, S], one per window
     mask_eroded: torch.Tensor  # bool [N, S, S]
     k: int = 1  # frames per window
@@ -1565,9 +1591,12 @@ def prepare_batch_on_device(
     """Dataset batch -> encoder input, target, sector mask and its erosion.
 
     ``batch["image"]`` is ``[B, m*k, S, S]`` (*m* windows of *k* consecutive frames per clip);
-    it becomes ``[B*m*k, 3, S, S]`` input (frames replicated to three channels and normalised
-    with the backbone's ImageNet mean and standard deviation) and the ``[B*m*k, 1, S, S]``
-    target. The per-clip mask is shared by the clip's windows.
+    it becomes the ``[B*m, 3, S, S]`` input -- the k consecutive frames of every window ARE its
+    three channels, normalised with the backbone's ImageNet mean and standard deviation (a
+    single-frame window k == 1 replicates the frame) -- and the ``[B*m*k, 1, S, S]`` target,
+    one frame per row (the decoder reconstructs all k channels of its window; reshape a
+    ``[B*m, k, S, S]`` reconstruction with ``.reshape(target.shape)`` to match). The per-clip
+    mask is shared by the clip's windows.
 
     A uint8 batch (the train chain built with ``scale_on_device``) is scaled here:
     ``(x - 0) / 255 * 1 + 0``, the float32 value of ``ScaleIntensityRanged``.
@@ -1608,12 +1637,10 @@ def prepare_batch_on_device(
         input_frames = dropped
     mask = batch["mask"].to(device, non_blocking=True).bool()
     b, t, size, _ = input_frames.shape
-    if t % k:
-        raise ValueError(f"expected a multiple of k={k} frames per clip, got {t}")
     m = t // k
-    windows = input_frames.reshape(b * m, k, size, size)
+    windows = B.window_batches(input_frames, k)
     target = frames.reshape(b * m * k, 1, size, size)
-    x = B.to_encoder_input(windows.unsqueeze(2), mean, std).reshape(b * m * k, 3, size, size)
+    x = B.to_encoder_input(windows, mean, std)  # the window's k frames are its 3 channels
     mask = mask.repeat_interleave(m, dim=0)
     labels = batch.get("label", [])
     labels = labels.tolist() if torch.is_tensor(labels) else list(labels)

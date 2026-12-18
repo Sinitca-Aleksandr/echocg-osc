@@ -344,8 +344,8 @@ def export_embeddings_cmd(
     out: Annotated[Path | None, typer.Option()] = None,
     verbose: VerboseOption = False,
 ) -> None:
-    """Export frame embeddings (the autoencoder's unit-sphere ``z``) of a trained run for
-    one split."""
+    """Export window embeddings (the autoencoder's unit-sphere ``z``, one per window of
+    ``k`` consecutive frames) of a trained run for one split."""
     _configure_logging(verbose)
     encoder, payload = load_encoder(run, checkpoint, device)
     cfg = config_from_stored(payload["config"])
@@ -383,8 +383,7 @@ def export_embeddings_cmd(
         windows=windows,
     )
     typer.echo(
-        f"{result.n_windows} windows x {result.k} frames x {result.latent_dim} dims "
-        f"-> {result.emb_path}"
+        f"{result.n_windows} windows x {result.latent_dim} dims -> {result.emb_path}"
     )
 
 

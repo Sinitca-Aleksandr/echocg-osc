@@ -396,13 +396,15 @@ def test_coarse_dropout_is_the_last_step_of_the_train_chain():
     assert not any(isinstance(t, (CopyItemsd, RandCoarseDropoutd)) for t in val)
 
 
-def test_coarse_dropout_chain_keeps_the_target_exact(paths):
+def test_coarse_dropout_chain_keeps_the_target_exact(paths, monkeypatch):
     """End to end over a real clip: the items carry the dropped copy as the encoder input and
     the untouched image as the reconstruction target."""
+    # one hole = the whole frame: the geometry is read from the constants at build time (the
+    # d-wrapper does not forward later attribute changes to its inner dropper)
+    monkeypatch.setattr(T, "TRAIN_DROPOUT_HOLES", (1, None))
+    monkeypatch.setattr(T, "TRAIN_DROPOUT_SPATIAL_SIZE", (32, None))
     chain = T.build_transform_chain("train", 32, 3, 1, with_mask=True, coarse_dropout=True, seed=0)
     chain[-1].prob = 1.0  # force the dropout (the gate is random at the default 0.5)
-    chain[-1].holes, chain[-1].max_holes = 1, None
-    chain[-1].spatial_size, chain[-1].max_spatial_size = 32, None  # one hole = the whole frame
     out = Compose(chain + [Lambda(T.clip_mask_label)])(_item(paths, label=1))
     assert set(out) == {"image", T.AUG_INPUT_KEY, "mask", "label"}
     image, dropped = out["image"], out[T.AUG_INPUT_KEY]

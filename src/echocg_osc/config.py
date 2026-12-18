@@ -291,8 +291,11 @@ class Config(DatasetPaths, BaseSettings):
     def _consistent(self) -> Self:
         if self.spatial_size[0] != self.spatial_size[1]:
             raise ValueError("spatial_size must be square (frames are padded to a square)")
-        if self.k < 1:
-            raise ValueError("k must be positive")
+        if self.k not in (1, 3):
+            raise ValueError(
+                f"k must be 1 or 3 (a window's frames ARE the three encoder channels, "
+                f"k == 1 replicates the frame), got {self.k}"
+            )
         if self.warmup_epochs >= self.max_epochs and self.max_epochs > 1:
             raise ValueError("warmup_epochs must be smaller than max_epochs")
         return self

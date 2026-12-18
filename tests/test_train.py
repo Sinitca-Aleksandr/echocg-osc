@@ -505,7 +505,7 @@ def test_validation_is_identical_across_accesses(trainer_factory):
 
 
 def test_given_model_and_datasets_are_used(trainer_factory, corpus, split_dir, tiny_backbone):
-    model = Autoencoder("tiny", 8, "D1", False, 224)
+    model = Autoencoder("tiny", 8, "D1", False, 224, frames_per_window=3)  # cfg.k == 3
     train_dataset = build_dataset(
         corpus["mimic_root"],
         split_dir,
@@ -530,6 +530,13 @@ def test_given_model_and_datasets_are_used(trainer_factory, corpus, split_dir, t
     summary = trainer.fit()
     assert trainer.model is model and trainer.train_dataset is train_dataset
     assert trainer.val_dataset is val_dataset and summary["last_epoch"] == 2
+
+
+def test_setup_refuses_a_model_of_another_frames_per_window(trainer_factory, tiny_backbone):
+    model = Autoencoder("tiny", 8, "D1", False, 224)  # decoder of 1 channel, cfg.k == 3
+    trainer = trainer_factory("mismatch", model=model)
+    with pytest.raises(ValueError, match="frames_per_window"):
+        trainer.setup()
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows-specific guard")
@@ -673,13 +680,13 @@ def test_prepare_batch_on_device_shapes_and_normalisation():
     batch = _batch()
     mean, std = torch.tensor([0.5, 0.4, 0.3]), torch.tensor([0.25, 0.2, 0.15])
     prepared = prepare_batch_on_device(batch, mean, std, torch.device("cpu"), 3, k=3)
-    assert prepared.x.shape == (12, 3, 8, 8) and prepared.target.shape == (12, 1, 8, 8)
+    assert prepared.x.shape == (4, 3, 8, 8) and prepared.target.shape == (12, 1, 8, 8)
     assert prepared.mask.shape == prepared.mask_eroded.shape == (4, 8, 8)
     assert prepared.labels == [1, 1, 2, 2] and prepared.n_clips == 2 and prepared.n_windows == 4
     assert torch.equal(prepared.target, batch["image"].reshape(12, 1, 8, 8))
-    expected = (batch["image"][0, 0] - mean[0]) / std[0]
-    assert torch.allclose(prepared.x[0, 0], expected)
-    assert torch.allclose(prepared.x[0, 1], (batch["image"][0, 0] - mean[1]) / std[1])
+    # the window's three consecutive frames ARE its three channels, each with its own stat
+    for c in range(3):
+        assert torch.allclose(prepared.x[0, c], (batch["image"][0, c] - mean[c]) / std[c])
     assert torch.equal(prepared.mask[0], prepared.mask[1])  # both windows share the clip mask
     assert not prepared.mask_eroded[:, 1:2].any()  # the border pixel is eroded away
     # frame-level masks line up with the target: one window's mask repeated for its K frames
@@ -752,7 +759,7 @@ def test_prepare_batch_encoder_input_reads_the_dropout_copy():
         batch, torch.zeros(3), torch.ones(3), torch.device("cpu"), 3, k=3
     )
     assert torch.equal(prepared.target, batch["image"].reshape(12, 1, 8, 8))
-    assert torch.equal(prepared.x, dropped.reshape(12, 1, 8, 8).expand(12, 3, 8, 8))
+    assert torch.equal(prepared.x, dropped.reshape(4, 3, 8, 8))  # mean 0 / std 1: identity
     # without the copy nothing changes: the image feeds both input and target as before
     plain = prepare_batch_on_device(
         {k: v for k, v in batch.items() if k != "image_in"},
@@ -763,7 +770,7 @@ def test_prepare_batch_encoder_input_reads_the_dropout_copy():
         k=3,
     )
     assert torch.equal(plain.target, prepared.target)
-    assert torch.equal(plain.x, batch["image"].reshape(12, 1, 8, 8).expand(12, 3, 8, 8))
+    assert torch.equal(plain.x, batch["image"].reshape(4, 3, 8, 8))
 
 
 def test_prepare_batch_dropout_copy_scales_like_the_image():

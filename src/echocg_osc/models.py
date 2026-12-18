@@ -5,10 +5,11 @@ Backbones are ImageNet feature extractors: timm models with their classifier rem
 is a plain dictionary so tests can add a tiny CNN and later blocks can add candidates.
 
 The autoencoder couples a backbone + latent projection (encoder: ``z`` is the L2-normalised
-projection of the backbone features, so the embedding of a frame lives on the unit sphere)
-with one shared convolutional decoder. The decoder has no skip connection, so the
-reconstruction cannot bypass the latent; resize-convolution stages (nearest upsampling
-followed by convolutions) restore ``7 -> 14 -> 28 -> 56 -> 112 -> 224``.
+projection of the backbone features, so the embedding of a window of consecutive frames lives
+on the unit sphere -- the window's k frames ARE the three input channels, see
+:func:`to_encoder_input`) with one shared convolutional decoder. The decoder has no skip
+connection, so the reconstruction cannot bypass the latent; resize-convolution stages (nearest
+upsampling followed by convolutions) restore ``7 -> 14 -> 28 -> 56 -> 112 -> 224``.
 
 Stage 2 (``latent``) trains the projection with the backbone frozen; stage 3 (``joint``)
 unfreezes the whole encoder (both by :mod:`echocg_osc.train_embed`). The decoder stays out
@@ -107,16 +108,37 @@ def backbone_stats(model: nn.Module) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 def to_encoder_input(frames: torch.Tensor, mean: torch.Tensor, std: torch.Tensor) -> torch.Tensor:
-    """Replicate single-channel frames to three channels and normalise with the backbone stats.
+    """Turn a window's frames into the three encoder channels and normalise with the stats.
 
-    ``frames`` is ``[..., 1, H, W]`` (any number of leading batch/window dimensions) in [0, 1];
-    ``mean``/``std`` are the :func:`backbone_stats` values (shape ``[3]``, any device). The
-    result is ``[..., 3, H, W]`` on the frames' device. The ONE encoder-input recipe, shared
-    by training batch preparation and export so the two cannot drift apart.
+    ``frames`` is ``[..., K, H, W]`` (any number of leading batch/window dimensions) in [0, 1]
+    with K in {1, 3}: K == 3 stacks the window's three consecutive frames onto the channel
+    axis, one frame per channel, and normalises each channel with its backbone stat; K == 1
+    replicates the single frame to three identical channels (the recipe of a backbone that
+    never sees more than one frame). ``mean``/``std`` are the :func:`backbone_stats` values
+    (shape ``[3]``, any device). The result is ``[..., 3, H, W]`` on the frames' device. The
+    ONE encoder-input recipe, shared by training batch preparation and export so the two
+    cannot drift apart.
     """
+    if frames.shape[-3] not in (1, 3):
+        raise ValueError(
+            f"expected [..., 1, H, W] or [..., 3, H, W] frames, got {tuple(frames.shape)}"
+        )
     mean = mean.to(frames.device).reshape(3, 1, 1)
     std = std.to(frames.device).reshape(3, 1, 1)
     return (frames - mean) / std
+
+
+def window_batches(frames: torch.Tensor, k: int) -> torch.Tensor:
+    """Group frames-leading clips into windows of k consecutive frames.
+
+    ``frames`` is ``[B, m*k, H, W]``; the result is ``[B*m, k, H, W]`` in window-major order
+    (clip 0's k frames, clip 1's k frames, ...), which matches a per-clip mask's
+    ``repeat_interleave(k)``. Raises when a clip's frame count is not a multiple of *k*.
+    """
+    b, t, height, width = frames.shape
+    if t % k:
+        raise ValueError(f"expected a multiple of k={k} frames per clip, got {t}")
+    return frames.reshape(b * (t // k), k, height, width)
 
 
 # ----- the shared convolutional decoder ---------------------------------------------------------
@@ -225,17 +247,26 @@ def _stage(in_channels: int, out_channels: int, n_convs: int) -> nn.Sequential:
 
 
 class Decoder(nn.Module):
-    """Latent -> FC -> 7x7xC0 -> five resize-convolution stages -> 3x3 conv -> sigmoid."""
+    """Latent -> FC -> 7x7xC0 -> five resize-convolution stages -> 3x3 conv -> sigmoid.
 
-    def __init__(self, latent_dim: int, name: str = "D2", out_size: int = 224) -> None:
+    ``out_channels`` matches the frames per window: one output channel per frame, so the
+    decoder reconstructs the whole window (the frames that are the encoder input's channels).
+    """
+
+    def __init__(
+        self, latent_dim: int, name: str = "D2", out_size: int = 224, out_channels: int = 1
+    ) -> None:
         super().__init__()
         if name not in DECODERS:
             raise ValueError(f"unknown decoder {name!r}; known: {sorted(DECODERS)}")
         if out_size % 32 != 0:
             raise ValueError("out_size must be a multiple of 32 (five upsampling stages)")
+        if int(out_channels) < 1:
+            raise ValueError(f"out_channels must be >= 1, got {out_channels}")
         base, n_convs = DECODERS[name]
         self.name = name
         self.out_size = int(out_size)
+        self.out_channels = int(out_channels)
         self.init_size = int(out_size) // 32
         self.base_channels = base
         self.fc = nn.Linear(latent_dim, self.init_size * self.init_size * base)
@@ -244,7 +275,7 @@ class Decoder(nn.Module):
         for i, out_ch in enumerate(channels):
             stages.append(_stage(base if i == 0 else channels[i - 1], out_ch, n_convs))
         self.stages = nn.Sequential(*stages)
-        self.head = nn.Conv2d(channels[-1], 1, 3, padding=1)
+        self.head = nn.Conv2d(channels[-1], self.out_channels, 3, padding=1)
 
     def forward(self, z: torch.Tensor) -> torch.Tensor:
         h = self.fc(z).view(z.shape[0], self.base_channels, self.init_size, self.init_size)
@@ -252,7 +283,12 @@ class Decoder(nn.Module):
 
 
 class Autoencoder(nn.Module):
-    """``forward`` returns the unit-sphere ``z`` and the reconstruction of ``z``."""
+    """``forward`` returns the unit-sphere ``z`` and the reconstruction of ``z``.
+
+    ``frames_per_window`` is the window's frame count k: the encoder consumes the k frames as
+    its three channels (k == 1 replicates the frame), and the decoder's output has one channel
+    per frame, so the reconstruction target of a k == 3 window is its three frames.
+    """
 
     def __init__(
         self,
@@ -263,12 +299,14 @@ class Autoencoder(nn.Module):
         out_size: int = 224,
         backbone: nn.Module | None = None,
         normalize_features: bool = False,
+        frames_per_window: int = 1,
     ) -> None:
         super().__init__()
         backbone = backbone if backbone is not None else create_backbone(backbone_name, pretrained)
         self.backbone_name = backbone_name
+        self.frames_per_window = int(frames_per_window)
         self.encoder = Encoder(backbone, latent_dim, out_size, normalize_features)
-        self.decoder = Decoder(latent_dim, decoder, out_size)
+        self.decoder = Decoder(latent_dim, decoder, out_size, out_channels=self.frames_per_window)
 
     @property
     def latent_dim(self) -> int:
@@ -290,7 +328,11 @@ def count_parameters(module: nn.Module) -> int:
 
 
 def decoder_spec(name: str) -> dict[str, Any]:
-    """Static decoder description: channels, convolutions per stage, parameter count."""
+    """Static decoder description: channels, convolutions per stage, parameter count.
+
+    The count describes the 1-channel head of :class:`Decoder`'s default; a run with
+    ``frames_per_window == k`` adds ``k - 1`` head channels (a few hundred parameters).
+    """
     base, n_convs = DECODERS[name]
     return {
         "name": name,

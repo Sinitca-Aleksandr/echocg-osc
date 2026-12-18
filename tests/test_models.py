@@ -51,6 +51,43 @@ def test_decoder_rejects_unknown_name_and_bad_size():
         Decoder(8, "D9")
     with pytest.raises(ValueError, match="multiple of 32"):
         Decoder(8, "D1", out_size=200)
+    with pytest.raises(ValueError, match="out_channels"):
+        Decoder(8, "D1", out_channels=0)
+
+
+def test_decoder_reconstructs_one_channel_per_frame():
+    dec = Decoder(8, "D1", out_channels=3).eval()
+    assert dec.head.out_channels == 3
+    with torch.no_grad():
+        out = dec(torch.randn(2, 8))
+    assert out.shape == (2, 3, 224, 224)
+    assert 0.0 <= float(out.min()) and float(out.max()) <= 1.0
+
+
+# ----- the encoder-input recipe -------------------------------------------------------------------
+def test_to_encoder_input_stacks_the_window_frames_as_channels():
+    frames = torch.rand(2, 3, 8, 8)
+    mean, std = torch.tensor([0.5, 0.4, 0.3]), torch.tensor([0.25, 0.2, 0.15])
+    x = B.to_encoder_input(frames, mean, std)
+    assert x.shape == (2, 3, 8, 8)
+    for c in range(3):  # channel c IS frame c, normalised with channel c's stat
+        assert torch.allclose(x[:, c], (frames[:, c] - mean[c]) / std[c])
+    # a single-frame window replicates to three channels
+    single = B.to_encoder_input(frames[:, :1], mean, std)
+    assert single.shape == (2, 3, 8, 8)
+    for c in range(3):
+        assert torch.allclose(single[:, c], (frames[:, 0] - mean[c]) / std[c])
+    with pytest.raises(ValueError, match="3, H, W"):
+        B.to_encoder_input(torch.rand(2, 2, 8, 8), mean, std)
+
+
+def test_autoencoder_reconstructs_the_window_frames(tiny_backbone):
+    model = Autoencoder("tiny", latent_dim=8, decoder="D1", frames_per_window=3).eval()
+    assert model.frames_per_window == 3
+    x = torch.rand(2, 3, 224, 224)  # the window's three frames as the three channels
+    with torch.no_grad():
+        out = model(x)
+    assert out["recon"].shape == (2, 3, 224, 224)
 
 
 def test_autoencoder_forward_is_deterministic_and_unit_norm(tiny_backbone):
