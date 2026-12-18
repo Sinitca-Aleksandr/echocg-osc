@@ -10,6 +10,7 @@ import pytest
 import torch
 
 from echocg_osc.export import load_encoder
+from echocg_osc.models import register_backbones
 from echocg_osc.train import load_checkpoint
 from echocg_osc.train_embed import (
     EmbedTrainer,
@@ -19,6 +20,7 @@ from echocg_osc.train_embed import (
     clip_embeddings,
     cosine_distance,
 )
+from tests.conftest import TinyCNN
 
 
 def _lines(path: Path) -> list[dict]:
@@ -257,6 +259,32 @@ def test_stage_latent_trains_only_the_projection(latent_run):
     assert "stage: latent" in env and "parent_run: ae" in env
     complete = json.loads(latent_run.paths.complete.read_text(encoding="utf-8"))
     assert complete["steps"] and complete["final_lr"] > 0
+
+
+def test_embed_checkpoint_records_the_parents_backbone(embed_env):
+    """The embedding stages build their encoder from the PARENT checkpoint's backbone, and
+    their own checkpoints must record that architecture, never ``cfg.backbone``: the next
+    stage and the export rebuild the model from this field, and a parent of another
+    backbone would otherwise be reloaded as the config's default (the failure that hit
+    every non-resnet joint stage of the overnight sweep)."""
+    with register_backbones(tiny2=lambda pretrained: TinyCNN()):
+        parent = embed_env["train_ae"]("ae-parent-bb", backbone="tiny2")
+        assert load_checkpoint(parent.paths.best)["backbone"] == "tiny2"
+        trainer = EmbedTrainer(
+            embed_env["make_cfg"](),  # cfg.backbone stays the config default ("tiny")
+            "ae-latent-bb",
+            stage="latent",
+            from_run="ae-parent-bb",
+            data_root=embed_env["root"],
+            split_dir=embed_env["split_dir"],
+            device="cpu",
+        )
+        trainer.fit()
+        payload = load_checkpoint(trainer.paths.best)
+        assert payload["backbone"] == "tiny2"  # the stored architecture, not cfg.backbone
+        # the next stage / export rebuild the encoder from this field and load the weights
+        encoder, _ = load_encoder(trainer.paths.root, device="cpu")
+        assert isinstance(encoder.backbone, TinyCNN)
 
 
 def test_stage_latent_writes_tensorboard_scalars(embed_env, ae_run):

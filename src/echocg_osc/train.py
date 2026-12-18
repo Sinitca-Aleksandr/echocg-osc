@@ -59,6 +59,9 @@ from echocg_osc.splits import (
 from echocg_osc.taxonomy import VIEW9
 from echocg_osc.transforms import (
     AUG_INPUT_KEY,
+    TRAIN_DROPOUT_HOLES,
+    TRAIN_DROPOUT_PROB,
+    TRAIN_DROPOUT_SPATIAL_SIZE,
     TRAIN_NOISE_PROB,
     TRAIN_NOISE_STD,
     SmartPersistentClipDataset,
@@ -684,6 +687,7 @@ def save_checkpoint(
     stage: str = "ae",
     parent: dict[str, Any] | None = None,
     git_commit: str | None = None,
+    backbone: str | None = None,
 ) -> None:
     """Write a checkpoint atomically.
 
@@ -694,10 +698,14 @@ def save_checkpoint(
     encoder's flag (``embed.normalize_features`` of stages 2-3, always false for stage 1)
     so export and the next stage can rebuild the exact forward pass. *git_commit* is the
     hash the trainer captured when the run started; without it the hash of the moment is
-    written, which misnames a run that outlived a commit.
+    written, which misnames a run that outlived a commit. *backbone* overrides the
+    recorded ``cfg.backbone``: the embedding stages build their encoder from the PARENT
+    checkpoint (whose architecture may differ from the base config), and the next stage
+    and the export rebuild the model from this field -- it must name the encoder that is
+    actually stored, never the config default.
     """
     payload: dict[str, Any] = {
-        "backbone": cfg.backbone,
+        "backbone": backbone if backbone is not None else cfg.backbone,
         "latent_dim": cfg.latent_dim,
         "decoder": cfg.decoder,
         "feature_dim": encoder.in_features,
@@ -860,6 +868,18 @@ class Trainer:
     def _build_train_dataset(self):
         cfg = self.cfg
         self.logger.info("train: %d clips per epoch", len(self.raw_train))
+        self.logger.info(
+            "train augmentation: RandGaussianNoised p=%g std=%g + RandCoarseDropoutd p=%g "
+            "(%d-%d holes of %d-%d px) on the %s input copy; the reconstruction target stays exact",
+            TRAIN_NOISE_PROB,
+            TRAIN_NOISE_STD,
+            TRAIN_DROPOUT_PROB,
+            TRAIN_DROPOUT_HOLES[0],
+            TRAIN_DROPOUT_HOLES[1],
+            TRAIN_DROPOUT_SPATIAL_SIZE[0],
+            TRAIN_DROPOUT_SPATIAL_SIZE[1],
+            AUG_INPUT_KEY,
+        )
         dataset = mimic_echo.build_dataset(
             self.data_root,
             self.split_dir,

@@ -356,6 +356,11 @@ class EmbedTrainer:
         )
         self.mean = self.std = None
         self.parent: dict[str, Any] | None = None
+        #: The backbone ACTUALLY carried by the encoder: the parent checkpoint's field when
+        # the encoder was loaded from it (the base config's default names the wrong
+        # architecture whenever the parent is not the config's backbone). Recorded into the
+        # checkpoints so the next stage and the export rebuild the stored weights.
+        self.parent_backbone: str | None = None
         self.best_fewshot = -math.inf
         self.best_epoch = 0
         self.val_embeddings: np.ndarray | None = None
@@ -396,7 +401,10 @@ class EmbedTrainer:
         enable the normalisation over a parent that trained without it (the parent's head
         weights only serve as the initialisation of a rescaled problem); stage 3 continues
         the parent's embedding and refuses a parent of another setting. The guard is the
-        embedding-stages' analogue of the latent-dim guard below.
+        embedding-stages' analogue of the latent-dim guard below. The parent's backbone
+        name is kept in :attr:`parent_backbone`: this run's own checkpoints must record the
+        architecture they actually store, not ``cfg.backbone`` (which defaults to the base
+        config's backbone and names the wrong model for any other parent).
         """
         cfg = self.cfg
         if self.encoder is not None:
@@ -409,6 +417,7 @@ class EmbedTrainer:
                 "trained before this stage"
             )
         payload = load_checkpoint(parent_path)
+        self.parent_backbone = str(payload["backbone"])
         if int(payload["latent_dim"]) != int(cfg.latent_dim):
             raise ValueError(
                 f"the parent run {self.from_run!r} was trained with latent_dim "
@@ -565,7 +574,7 @@ class EmbedTrainer:
         trainable = sum(p.numel() for p in self.encoder.parameters() if p.requires_grad)
         self.logger.info(
             "encoder backbone=%s latent=%d params=%.3fM trainable=%.3fM (%s)",
-            cfg.backbone,
+            self.parent_backbone or cfg.backbone,
             cfg.latent_dim,
             sum(p.numel() for p in self.encoder.parameters()) / 1e6,
             trainable / 1e6,
@@ -878,6 +887,7 @@ class EmbedTrainer:
                         stage=self.stage,
                         parent=self.parent,
                         git_commit=self.git_commit,
+                        backbone=self.parent_backbone,
                     )
                 if signal is not None and not self.chain.done:
                     self.logger.info(
