@@ -1,15 +1,14 @@
-"""Inference utilities: load a trained encoder and export frame embeddings of a dataset.
+"""Inference utilities: load a trained encoder and export window embeddings of a dataset.
 
-Export keeps every frame's embedding: the unit-sphere latent ``z`` of the autoencoder, so
-``{split}_emb.npy`` is ``[N, K, D]`` float32 for *N* windows of *K* frames (*m* evenly spaced
-windows per clip) and ``{split}_index.parquet`` maps windows to clips, subjects, views and
-labels. Inference runs in float32 with cuDNN autotuning disabled, so two exports of one run
-are identical.
+Export keeps every window's embedding: the unit-sphere latent ``z`` of the autoencoder -- the
+encoder sees a window's k consecutive frames as its three channels -- so ``{split}_emb.npy``
+is ``[N, D]`` float32 for *N* windows (*m* evenly spaced windows per clip) and
+``{split}_index.parquet`` maps windows to clips, subjects, views and labels. Inference runs
+in float32 with cuDNN autotuning disabled, so two exports of one run are identical.
 """
 
 from __future__ import annotations
 
-import itertools
 import json
 import os
 import shutil
@@ -28,9 +27,15 @@ from monai.transforms import Compose, ScaleIntensityRanged
 from torch.utils.data import DataLoader
 
 from echocg_osc.config import Config, config_from_stored
-from echocg_osc.models import Encoder, backbone_stats, create_backbone, to_encoder_input
+from echocg_osc.models import (
+    Encoder,
+    backbone_stats,
+    create_backbone,
+    to_encoder_input,
+    window_batches,
+)
 from echocg_osc.splits import write_parquet, write_text_atomic
-from echocg_osc.train import load_checkpoint
+from echocg_osc.train import CHECKPOINT_RECIPE, load_checkpoint
 from echocg_osc.transforms import build_transform_chain, collate_cine_batches
 
 INDEX_SCHEMA = pa.schema(
@@ -63,6 +68,13 @@ def load_encoder(
     """Rebuild the encoder (backbone + latent projection) of a run from one of its checkpoints."""
     run_dir = Path(run_dir)
     payload = load_checkpoint(run_dir / "checkpoints" / checkpoint)
+    if payload.get("recipe") != CHECKPOINT_RECIPE:
+        raise ValueError(
+            f"the checkpoint was saved with the recipe {payload.get('recipe')!r} but this "
+            f"code expects {CHECKPOINT_RECIPE!r}: it was trained before the window's frames "
+            "became the encoder's three channels; export it with the code of its git commit "
+            "or retrain"
+        )
     backbone = create_backbone(payload["backbone"], pretrained=False)
     size = int(payload["config"]["spatial_size"][0])
     encoder = Encoder(
@@ -97,10 +109,11 @@ def export_embeddings(
     entries: Iterable[dict] | None = None,
     windows: Iterator[np.ndarray] | None = None,
 ) -> ExportResult:
-    """Export ``[N, K, D]`` embeddings for *windows_per_clip* evenly spaced windows per clip.
+    """Export ``[N, D]`` embeddings for *windows_per_clip* evenly spaced windows per clip.
 
-    Each window's frames go through ``encoder.embed``: the unit-sphere latent ``z`` of every
-    stage (``embedding == "z"``). ``{split}_emb.npy`` holds the embeddings.
+    Each window -- its *k* consecutive frames as the encoder's three channels -- goes through
+    ``encoder.embed``: the unit-sphere latent ``z`` of every stage (``embedding == "z"``).
+    ``{split}_emb.npy`` holds the embeddings.
 
     *dataset* is a val/test-style dataset (one cached item per clip, ``(m*k, S, S)`` frames)
     whose ``data`` attribute is the raw dataset with the ``datalist``; the output order is the
@@ -130,7 +143,7 @@ def export_embeddings(
     else:
         batches = _batched(windows, batch_size)
 
-    emb_all = np.full((len(entries), windows_per_clip, k, latent_dim), np.nan, dtype=np.float32)
+    emb_all = np.full((len(entries), windows_per_clip, latent_dim), np.nan, dtype=np.float32)
     cudnn_flags = (
         torch.backends.cudnn.flags(benchmark=False, deterministic=True)
         if device.type == "cuda"
@@ -146,13 +159,11 @@ def export_embeddings(
             clips = clips.to(device, non_blocking=True)
             if clips.dtype == torch.uint8:
                 clips = clips.to(torch.float32) / 255.0  # the chain's ScaleIntensityRanged
-            b, t, size, _ = clips.shape
+            b, t, _size, _ = clips.shape
             m = t // k
-            x = to_encoder_input(clips.reshape(b * t, 1, size, size), mean, std)
+            x = to_encoder_input(window_batches(clips, k), mean, std)
             emb = encoder.embed(x)
-            emb_all[position : position + b, :m] = (
-                emb.float().view(b, m, k, latent_dim).cpu().numpy()
-            )
+            emb_all[position : position + b, :m] = emb.float().view(b, m, latent_dim).cpu().numpy()
             position += b
     encoder.train(was_training)
 
@@ -183,7 +194,7 @@ def export_embeddings(
     )
     emb_path = out_dir / f"{split}_emb.npy"
     index_path = out_dir / f"{split}_index.parquet"
-    flat_emb = emb_all.reshape(len(entries) * windows_per_clip, k, latent_dim)
+    flat_emb = emb_all.reshape(len(entries) * windows_per_clip, latent_dim)
     table = pa.Table.from_pandas(index, schema=INDEX_SCHEMA, preserve_index=False)
     # the files are written whole next to the target, then swapped in within milliseconds:
     # an interrupted export never leaves a half-written file behind
@@ -207,6 +218,7 @@ def export_embeddings(
         "latent_dim": int(latent_dim),
         "windows_per_clip": int(windows_per_clip),
         "embedding": "z",
+        "emb_shape": list(flat_emb.shape),
     }
     write_text_atomic(manifest_path, json.dumps(manifest, indent=2) + "\n")
     return ExportResult(
@@ -220,16 +232,17 @@ def export_embeddings(
     )
 
 
-def window_mean(mu: np.ndarray) -> np.ndarray:
-    """Mean over the K frames of every window: ``[N, K, d] -> [N, d]``."""
-    if mu.ndim != 3:
-        raise ValueError(f"expected [N, K, d], got {mu.shape}")
-    return mu.mean(axis=1)
-
-
 def _batched(items: Iterable[np.ndarray], size: int) -> Iterator[np.ndarray]:
     """Stack *items* (``[m*k, S, S]`` uint8) into batches of *size* clips: ``[B, m*k, S, S]``."""
-    for group in itertools.batched(items, size):
+    if size < 1:
+        raise ValueError(f"batch size must be >= 1, got {size}")
+    group: list[np.ndarray] = []
+    for item in items:
+        group.append(item)
+        if len(group) == size:
+            yield np.stack(group)
+            group = []
+    if group:
         yield np.stack(group)
 
 
@@ -312,7 +325,15 @@ def load_embeddings(out_dir: Path | str, split: str) -> tuple[np.ndarray, pd.Dat
     out_dir = Path(out_dir)
     emb = np.load(out_dir / f"{split}_emb.npy")
     index = pd.read_parquet(out_dir / f"{split}_index.parquet")
-    if emb.ndim != 3 or len(index) != emb.shape[0]:
+    manifest_path = out_dir / "export.json"
+    if manifest_path.is_file():
+        stored = json.loads(manifest_path.read_text(encoding="utf-8")).get(split) or {}
+        if "emb_shape" in stored and list(emb.shape) != list(stored["emb_shape"]):
+            raise ValueError(
+                f"the export of {split} in {out_dir} does not match its manifest: emb "
+                f"{emb.shape}, manifest {stored['emb_shape']}; export the split again"
+            )
+    if emb.ndim != 2 or len(index) != emb.shape[0]:
         raise ValueError(
             f"the export of {split} in {out_dir} is mixed: emb {emb.shape}, "
             f"{len(index)} index rows; export the split again"

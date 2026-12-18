@@ -51,6 +51,7 @@ from echocg_osc.models import ArcFaceHead, Encoder
 from echocg_osc.seeds import derive_seed, loader_generator, seed_everything
 from echocg_osc.splits import assert_manifest_disjoint, load_split_manifests, write_text_atomic
 from echocg_osc.train import (
+    CHECKPOINT_RECIPE,
     LrChain,
     RunPaths,
     _json_default,
@@ -89,8 +90,9 @@ def batch_hard_triplets(
     """``(anchor, positive, negative)`` index tensors of the batch-hard triplets.
 
     The embeddings are unit-norm, so ``1 - E E^T`` is the cosine-distance matrix. For every
-    anchor frame the hardest positive is the same-label frame of ANOTHER clip with the largest
-    distance, the hardest negative the other-label frame with the smallest distance; anchors
+    anchor (one embedding per clip: the window's frames are the encoder channels) the hardest
+    positive is the same-label embedding of ANOTHER clip with the largest distance, the
+    hardest negative the other-label embedding with the smallest distance; anchors
     without a candidate (their label's only clip is their own, or no other label in the
     batch) are dropped. The selection runs under ``no_grad``: the caller indexes the graphed
     embeddings with the returned indices, so the gradient flows through the selected values.
@@ -241,19 +243,22 @@ class IndexedClips(Dataset):
 
 
 def clip_embeddings(
-    encoder: Encoder, frames: torch.Tensor, mean: torch.Tensor, std: torch.Tensor
+    encoder: Encoder, frames: torch.Tensor, mean: torch.Tensor, std: torch.Tensor, k: int
 ) -> torch.Tensor:
-    """Unit-norm mean over the frames of every clip: ``[B, T, S, S] -> [B, D]``.
+    """Unit-norm mean over the window embeddings of every clip: ``[B, m*k, S, S] -> [B, D]``.
 
     ``frames`` may be uint8 (the train chain's scale-on-device output, divided by 255 here --
-    the chain's own values) or already-scaled float32 (the val chain).
+    the chain's own values) or already-scaled float32 (the val chain). Every window of *k*
+    consecutive frames is one encoder input (its frames are the three channels), so a clip's
+    embedding pools the embeddings of its *m* windows.
     """
     if frames.dtype == torch.uint8:
         frames = frames.float() / 255.0
-    b, t, size, _ = frames.shape
-    x = B.to_encoder_input(frames.reshape(b * t, 1, size, size), mean, std)
+    b, t, _size, _ = frames.shape
+    m = t // k
+    x = B.to_encoder_input(B.window_batches(frames, k), mean, std)
     emb = encoder.embed(x)
-    return F.normalize(emb.float().view(b, t, -1).mean(dim=1), dim=-1)
+    return F.normalize(emb.float().view(b, m, -1).mean(dim=1), dim=-1)
 
 
 def _closed_accuracy(X: np.ndarray, labels: np.ndarray, support: dict[int, np.ndarray]) -> float:
@@ -417,6 +422,12 @@ class EmbedTrainer:
                 "trained before this stage"
             )
         payload = load_checkpoint(parent_path)
+        if payload.get("recipe") != CHECKPOINT_RECIPE:
+            raise ValueError(
+                f"the parent run {self.from_run!r} was saved with the checkpoint recipe "
+                f"{payload.get('recipe')!r} but this code expects {CHECKPOINT_RECIPE!r}: "
+                "stages 2-3 refuse a parent of another input recipe"
+            )
         self.parent_backbone = str(payload["backbone"])
         if int(payload["latent_dim"]) != int(cfg.latent_dim):
             raise ValueError(
@@ -651,7 +662,7 @@ class EmbedTrainer:
         dist_pos_sum = torch.zeros((), device=self.device)
         dist_neg_sum = torch.zeros((), device=self.device)
         n_triplets = 0
-        n_frames = 0
+        n_windows = 0
         n_losses = 0
         lr = self.chain.base_lr
         for step, batch in enumerate(self.train_loader):
@@ -667,13 +678,12 @@ class EmbedTrainer:
             if self.stage == "latent":
                 self._set_lr(lr)
             labels_t = torch.as_tensor(prepared.labels, device=self.device)
-            frame_clips = clip_ids.repeat_interleave(cfg.k, dim=0)
-            frame_labels = labels_t.repeat_interleave(cfg.k, dim=0)
+            # the train chain hands out one window per clip: one embedding per clip
             with amp:
                 embeddings = self.encoder.embed(prepared.x)
             embeddings = embeddings.float()
             anchors, positives, negatives = batch_hard_triplets(
-                embeddings, frame_clips.tolist(), frame_labels.tolist()
+                embeddings, clip_ids.tolist(), labels_t.tolist()
             )
             if anchors.numel() == 0:
                 # nothing minable in this batch (a tail batch whose chunks carry a single
@@ -684,7 +694,7 @@ class EmbedTrainer:
             if self.arcface is not None:
                 # the embeddings are unit-norm float32 here, so the angular arithmetic of the
                 # ArcFace head runs in full precision under AMP as well
-                arcface_loss = self.arcface(embeddings, frame_labels)
+                arcface_loss = self.arcface(embeddings, labels_t)
                 loss = loss + self.cfg.embed.arcface_weight * arcface_loss
             self.optimizer.zero_grad(set_to_none=True)
             loss.backward()
@@ -716,7 +726,7 @@ class EmbedTrainer:
                 dist_pos_sum += cosine_distance(embeddings[anchors], embeddings[positives]).sum()
                 dist_neg_sum += cosine_distance(embeddings[anchors], embeddings[negatives]).sum()
             n_triplets += int(anchors.numel())
-            n_frames += int(embeddings.shape[0])
+            n_windows += int(embeddings.shape[0])
             n_losses += 1
         self.encoder.train(was_training)
         return {
@@ -724,9 +734,9 @@ class EmbedTrainer:
             "train_arcface": float(arcface_sum) / max(1, n_losses),
             "train_dist_pos": float(dist_pos_sum) / max(1, n_triplets),
             "train_dist_neg": float(dist_neg_sum) / max(1, n_triplets),
-            "train_frac_active": n_triplets / max(1, n_frames),
+            "train_frac_active": n_triplets / max(1, n_windows),
             "lr": lr,
-            "train_clips": n_frames // max(1, cfg.k),
+            "train_clips": n_windows,
         }
 
     @torch.no_grad()
@@ -737,7 +747,7 @@ class EmbedTrainer:
         embeddings, labels = [], []
         for batch in self.val_loader:
             frames = batch["image"].to(self.device, non_blocking=True)
-            emb = clip_embeddings(self.encoder, frames, self.mean, self.std)
+            emb = clip_embeddings(self.encoder, frames, self.mean, self.std, cfg.k)
             embeddings.append(emb.cpu().numpy())
             labels.extend(int(v) for v in batch["label"])
         X = np.concatenate(embeddings, axis=0).astype(np.float32)

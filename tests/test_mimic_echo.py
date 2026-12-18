@@ -463,9 +463,13 @@ def test_scale_on_device_hands_out_what_the_chain_computes(corpus, split_dir):
         )
 
 
-def test_coarse_dropout_hands_the_encoder_input_copy(corpus, split_dir):
+def test_coarse_dropout_hands_the_encoder_input_copy(corpus, split_dir, monkeypatch):
     """``coarse_dropout=True``: the scale-on-device train items carry a raw uint8 input copy
     whose dropped regions are filled with 0; the image stays the exact target."""
+    # one hole = the whole frame: the geometry is read from the constants at build time (the
+    # d-wrapper does not forward later attribute changes to its inner dropper)
+    monkeypatch.setattr(T, "TRAIN_DROPOUT_HOLES", (1, None))
+    monkeypatch.setattr(T, "TRAIN_DROPOUT_SPATIAL_SIZE", (32, None))
     ds = build_dataset(
         corpus["mimic_root"],
         split_dir,
@@ -480,8 +484,7 @@ def test_coarse_dropout_hands_the_encoder_input_copy(corpus, split_dir):
         prob_threshold=None,
     )
     dropout = next(t for t in ds.transform.transforms if isinstance(t, RandCoarseDropoutd))
-    dropout.prob, dropout.holes, dropout.max_holes = 1.0, 1, None
-    dropout.spatial_size, dropout.max_spatial_size = 32, None  # one hole = the whole frame
+    dropout.prob = 1  # force the dropout (the gate is random at the default 0.5)
     item = ds[0]
     assert item["image"].dtype == torch.uint8 and item[T.AUG_INPUT_KEY].dtype == torch.uint8
     assert item[T.AUG_INPUT_KEY].shape == item["image"].shape == (3, 32, 32)

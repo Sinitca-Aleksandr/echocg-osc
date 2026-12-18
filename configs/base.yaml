@@ -1,7 +1,7 @@
 backbone: resnet18          # resnet18 | mobilenetv4_conv_s | efficientnet_b0 | mobilevit_s
 pretrained: true
 spatial_size: [224, 224]
-k: 3                        # consecutive frames per window
+k: 3                        # consecutive frames per window: its 3 channels (1 replicates)
 prob_threshold: 0.9         # ECHOVIEW confidence above which a view label is trusted
 seed: 0                     # seed of the training run
 split_seed: 0               # seed of the patient-level 80/20 split

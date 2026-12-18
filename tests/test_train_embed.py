@@ -189,7 +189,7 @@ def test_onecycle_values_at_start_peak_and_end():
 
 def test_clip_embeddings_are_unit_norm_and_uint8_scaled():
     torch.manual_seed(1)
-    frames = (torch.rand(2, 6, 8, 8) * 255).to(torch.uint8)
+    frames = (torch.rand(2, 6, 8, 8) * 255).to(torch.uint8)  # 2 clips x 2 windows x 3 frames
     mean, std = torch.tensor([0.5, 0.4, 0.3]), torch.tensor([0.25, 0.2, 0.15])
 
     class Tiny(torch.nn.Module):
@@ -197,15 +197,18 @@ def test_clip_embeddings_are_unit_norm_and_uint8_scaled():
             return x[:, 0]  # a trivial "projection": the normalised first channel
 
     tiny = Tiny().eval()
-    result = clip_embeddings(tiny, frames, mean, std)
-    # to_encoder_input broadcasts the single channel to three and normalises per channel
+    result = clip_embeddings(tiny, frames, mean, std, k=3)
+    # to_encoder_input stacks each window's three frames onto the channel axis,
+    # normalised per channel; a clip pools the embeddings of its windows
     frames_f = frames.float() / 255.0
-    normalised = (frames_f.reshape(-1, 1, 8, 8) - mean.reshape(3, 1, 1)) / std.reshape(3, 1, 1)
+    normalised = (frames_f.reshape(4, 3, 8, 8) - mean.reshape(3, 1, 1)) / std.reshape(3, 1, 1)
     expected = torch.nn.functional.normalize(
-        tiny.embed(normalised).view(2, 6, -1).mean(dim=1), dim=-1
+        tiny.embed(normalised).view(2, 2, -1).mean(dim=1), dim=-1
     )
     assert result.shape == (2, 64) and torch.allclose(result, expected)
     assert result.norm(dim=-1).tolist() == pytest.approx([1.0, 1.0], abs=1e-6)
+    with pytest.raises(ValueError, match="multiple of k=3"):
+        clip_embeddings(tiny, frames[:, :4], mean, std, k=3)
 
 
 # ----- the two stages ---------------------------------------------------------------------------
@@ -358,6 +361,27 @@ def test_a_stage_refuses_a_parent_of_another_latent_dim(embed_env, ae_run):
         device="cpu",
     )
     with pytest.raises(ValueError, match="latent_dim"):
+        trainer.fit()
+
+
+def test_a_stage_refuses_a_parent_of_another_recipe(embed_env):
+    """A parent trained before the window-channels input recipe has no marker in its
+    checkpoint: stages 2-3 refuse it instead of training on a foreign recipe."""
+    from echocg_osc.train import save_payload
+
+    parent = embed_env["out_root"] / "recipe-less-parent" / "checkpoints"
+    parent.mkdir(parents=True)
+    save_payload(parent / "best.pt", {"latent_dim": 8})
+    trainer = EmbedTrainer(
+        embed_env["make_cfg"](),
+        "old-recipe",
+        stage="latent",
+        from_run="recipe-less-parent",
+        data_root=embed_env["root"],
+        split_dir=embed_env["split_dir"],
+        device="cpu",
+    )
+    with pytest.raises(ValueError, match="input recipe"):
         trainer.fit()
 
 
