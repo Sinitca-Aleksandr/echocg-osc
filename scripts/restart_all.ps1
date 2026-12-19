@@ -15,6 +15,10 @@ Restart settings (on top of configs/base.yaml):
   train.log of every stage-1 run confirms it ("train augmentation: ... RandCoarseDropoutd").
 - ArcFace in the moderate mode, stages 2-3: embed.arcface_margin=0.3,
   embed.arcface_scale=32, embed.arcface_weight=0.5 (loss = triplet + 0.5 * ArcFace).
+- embed.exclude_classes=[subcostal,suprasternal] (stages 2-3): the merged-label MIMIC
+  classes do not get triplet prototypes -- a subcostal/suprasternal clip mixes several
+  true views, so batch-hard mining over them is incorrect. Stage 1 keeps them (masked
+  reconstruction does not depend on the view label).
 - Stage 3 (joint): embed.max_lr=0.00001 (fixed OneCycleLR peak).
 - patience=10 (LR-chain convergence steps, stages 1-2; stage 3 runs a fixed-length
   OneCycleLR and ignores it).
@@ -75,10 +79,11 @@ try {
 
     # the restart settings per stage (RandCoarseDropoutd is on by default in stage 1's code)
     $arcface = @('embed.arcface_margin=0.3', 'embed.arcface_scale=32', 'embed.arcface_weight=0.5')
+    $mergedClasses = 'embed.exclude_classes=[subcostal,suprasternal]'
     $settings = @{
         'stage1' = @('lr=0.001', 'patience=10', 'cache_num=16384', 'max_val_clips=512')
-        'stage2' = @('lr=0.001', 'patience=10', 'max_val_clips=512') + $arcface
-        'stage3' = @('patience=10', 'max_val_clips=512', 'embed.max_lr=0.00001') + $arcface
+        'stage2' = @('lr=0.001', 'patience=10', 'max_val_clips=512', $mergedClasses) + $arcface
+        'stage3' = @('patience=10', 'max_val_clips=512', 'embed.max_lr=0.00001', $mergedClasses) + $arcface
     }
     if ($CacheDir) { $settings['stage1'] += "cache_dir=$CacheDir" }
     if ($ExtraSets) {

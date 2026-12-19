@@ -37,7 +37,10 @@ embed:
   margin: 0.2               # cosine margin of the triplet loss
   classes_per_batch: 16     # P of the PK sampler
   samples_per_class: 4      # K of the PK sampler
-  #exclude_classes: []      # ECHOVIEW keys kept out of the embedding training (strict variant)
+  #exclude_classes: []       # ECHOVIEW keys kept out of the embedding training (strict variant)
+  #                          # NOTE: the restart sweep trains stages 2-3 with
+  #                          # embed.exclude_classes=[subcostal,suprasternal] -- merged-label
+  #                          # classes are incorrect triplet anchors (scripts/restart_all.ps1)
   joint_epochs: 30          # fixed length of stage 3 under its OneCycleLR
   onecycle_pct_start: 0.3
   onecycle_div_factor: 25.0
