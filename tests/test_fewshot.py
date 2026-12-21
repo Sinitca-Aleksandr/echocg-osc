@@ -1,5 +1,7 @@
 """Tests of the few-shot / open-set evaluation primitives (the notebook protocol)."""
 
+import inspect
+
 import numpy as np
 import pytest
 from sklearn.metrics import f1_score, roc_auc_score
@@ -273,3 +275,185 @@ def test_evaluate_reports_dropped_classes_and_empty_rows(two_clusters):
     rows = fs.evaluate(X, y, X[:5], np.array(["x"] * 5), ks=[1], test="t", encoder="e", n_repeats=2)
     assert rows[0]["n_queries"] == 0  # no query matches an eligible class
     assert "closed_accuracy_mean" not in rows[0]
+
+
+# ----- the window-level protocol ----------------------------------------------------------------
+def test_draw_support_windows_is_clip_stratified_and_reproducible():
+    clips = np.arange(20)
+    rng = np.random.default_rng(0)
+    support = fs.draw_support_windows({"a": clips}, ["a"], 16, 2, rng)
+    rows = support["a"]
+    assert len(rows) == 16
+    used_clips = rows // 2
+    assert len(set(used_clips.tolist())) == 16  # 16 DISTINCT clips when they exist
+    assert set(used_clips.tolist()) <= set(range(20))
+    again = fs.draw_support_windows({"a": clips}, ["a"], 16, 2, np.random.default_rng(0))
+    assert again["a"].tolist() == rows.tolist()  # the draw comes from the seed alone
+    other = fs.draw_support_windows({"a": clips}, ["a"], 16, 2, np.random.default_rng(1))
+    assert other["a"].tolist() != rows.tolist()
+    # fewer clips than k (but enough windows): the clips repeat (cycled), one random
+    # window per visit
+    few = fs.draw_support_windows({"a": np.arange(6)}, ["a"], 8, 2, np.random.default_rng(1))
+    assert len(few["a"]) == 8 and len(set((few["a"] // 2).tolist())) == 6
+    with pytest.raises(ValueError, match="windows"):
+        fs.draw_support_windows({"a": np.arange(3)}, ["a"], 7, 2, rng)  # 6 < 7 windows
+    with pytest.raises(ValueError, match="k must be"):
+        fs.draw_support_windows({"a": clips}, ["a"], 0, 2, rng)
+
+
+def test_balanced_accuracy_is_macro_recall():
+    y = np.array(["a", "a", "a", "b", "b", "c", "c", "c", "c"])
+    pred = np.array(["a", "a", "b", "b", "b", "c", "c", "a", "c"])
+    # recall a: 2/3, b: 2/2, c: 3/4
+    assert fs.balanced_accuracy(y, pred, ["a", "b", "c"]) == pytest.approx((2 / 3 + 1.0 + 0.75) / 3)
+    assert fs.balanced_accuracy(y, pred, ["a"]) == pytest.approx(2 / 3)
+    empty = np.array([], dtype=object)
+    assert np.isnan(fs.balanced_accuracy(empty, empty, ["a"]))
+
+
+def test_distance_distributions_loo_own_and_rest(two_clusters):
+    X, y, *_ = two_clusters
+    idx = {c: np.flatnonzero(y == c) for c in ("a", "b")}
+    support = {c: idx[c][:6] for c in ("a", "b")}
+    protos = fs.prototypes(X, support)
+    own, rest = fs.distance_distributions(X, support, protos)
+    assert len(own) == len(rest) == 12
+    points = X[support["a"]]
+    centre = np.delete(points, 0, axis=0).mean(axis=0)
+    centre /= np.linalg.norm(centre)
+    assert own[0] == pytest.approx(1.0 - float(points[0] @ centre))
+    assert rest[0] == pytest.approx(1.0 - float(points[0] @ protos[1]))  # nearest OTHER class
+    assert float(np.mean(own < rest)) > 0.9  # tight clusters: own distances below rest
+    # a lone support window has no LOO distance: it contributes to rest only
+    one = {"a": np.array([0])}
+    own_1, rest_1 = fs.distance_distributions(X, one, fs.prototypes(X, one))
+    assert len(own_1) == 0 and len(rest_1) == 1
+
+
+def test_likelihood_ratio_rule_on_synthetic_distributions():
+    rng = np.random.default_rng(0)
+    own = rng.normal(0.05, 0.01, size=200)
+    rest = rng.normal(0.6, 0.05, size=200)
+    rule = fs.likelihood_ratio_rule(own, rest)
+    assert not rule.fallback
+    assert float(np.mean(rule.accept(own))) > 0.9  # own windows accepted
+    assert float(np.mean(rule.accept(rest))) < 0.1  # rest windows rejected
+    far = np.full(50, 1.2)
+    assert not rule.accept(far).any()  # far points rejected
+    lr_own, lr_rest = rule.score(own), rule.score(rest)
+    assert float(np.median(lr_rest)) < rule.tau < float(np.median(lr_own))  # tau between masses
+    assert rule.accept(own).tolist() == (rule.score(own) >= rule.tau).tolist()
+    # EER monotone in the separation: overlapping distributions give a larger error rate
+    overlapping = fs.likelihood_ratio_rule(
+        rng.normal(0.2, 0.08, size=200), rng.normal(0.5, 0.08, size=200)
+    )
+    assert overlapping.eer > rule.eer
+    # zero-variance samples: the jittered KDEs stay alive and the rule stays well-defined
+    constant = fs.likelihood_ratio_rule(np.full(20, 0.3), np.full(20, 0.3))
+    assert not constant.fallback and constant.eer == pytest.approx(0.5, abs=0.1)
+    assert float(np.mean(constant.accept(np.full(10, 0.3)))) > 0.5  # LR ~ 1 everywhere
+    # unsalvageable samples: the distance-threshold fallback is flagged
+    fallback = fs.likelihood_ratio_rule(np.array([]), np.array([]))
+    assert fallback.fallback and np.isnan(fallback.eer)
+    pooled = fs.likelihood_ratio_rule(own, np.array([]))
+    assert pooled.fallback and pooled.tau == pytest.approx(-float(np.quantile(own, 0.95)))
+    assert pooled.accept(own[:10]).tolist() == (own[:10] <= float(np.quantile(own, 0.95))).tolist()
+
+
+def test_assign_windows_uses_the_rule(two_clusters):
+    X, y, _a, _b, rng = two_clusters
+    idx = {c: np.flatnonzero(y == c) for c in ("a", "b")}
+    support = {c: idx[c][:5] for c in ("a", "b")}
+    protos = fs.prototypes(X, support)
+    pred, accepted, d_min = fs.assign_windows(X, protos)
+    assert (pred == np.array([0] * 20 + [1] * 20)).all() and accepted.all()  # closed set
+    own, rest = fs.distance_distributions(X, support, protos)
+    rule = fs.likelihood_ratio_rule(own, rest)
+    pred_r, accepted_r, d_min_r = fs.assign_windows(X, protos, rule)
+    assert (pred_r == pred).all() and (d_min_r == d_min).all()
+    assert float(np.mean(accepted_r)) > 0.9  # the tight clusters survive their own rule
+    far = rng.normal(size=(5, 4))
+    far /= np.linalg.norm(far, axis=1, keepdims=True)
+    _pred_f, accepted_f, _d_f = fs.assign_windows(far, protos, rule)
+    assert float(np.mean(accepted_f)) < 0.5  # far queries are rejected as unknown
+
+
+def test_evaluate_windows_closed_set_rows_and_repeats(two_clusters):
+    X, y, *_ = two_clusters
+    clip_of = np.concatenate([np.repeat(np.arange(10), 2), np.repeat(np.arange(10, 20), 2)])
+    queries = np.concatenate([np.arange(15, 20), np.arange(35, 40)])
+    X_q, y_q = X[queries], y[queries]
+    rows = fs.evaluate_windows(
+        X, y, clip_of, X_q, y_q, ks=[8, 16, None], test="t1w", encoder="e",
+        n_repeats=10, seed=0, windows_per_clip=2,
+    )
+    assert [r["k_windows"] for r in rows] == [8, 16, 40]
+    assert [r["k_clip_equivalent"] for r in rows] == [4, 8, 20]  # 2 windows per clip
+    for row in rows:
+        assert row["test"] == "t1w" and row["encoder"] == "e"
+        assert row["n_classes"] == 2 and row["n_queries"] == 10
+        assert row["closed_accuracy_mean"] == pytest.approx(1.0)
+        assert row["balanced_accuracy_mean"] == pytest.approx(1.0)
+        assert row["macro_f1_mean"] == pytest.approx(1.0)
+        assert row["macro_f1_std"] >= 0.0
+    assert rows[0]["support_total"] == rows[1]["support_total"] == 40  # each class's full part
+    again = fs.evaluate_windows(
+        X, y, clip_of, X_q, y_q, ks=[8], test="t1w", encoder="e",
+        n_repeats=10, seed=0, windows_per_clip=2,
+    )
+    assert again[0]["closed_accuracy_mean"] == rows[0]["closed_accuracy_mean"]  # seeded draws
+    default_bootstrap = inspect.signature(fs.evaluate_windows).parameters[
+        "bootstrap_repeats"
+    ].default
+    assert default_bootstrap == 200  # the patient bootstrap of the plan (decision 8)
+
+
+def test_evaluate_windows_drops_classes_below_k(two_clusters):
+    X, y, *_ = two_clusters
+    calib = np.concatenate([np.arange(6), np.arange(20, 30)])  # a: 3 clips, b: 5 clips
+    clip_of = np.concatenate([np.repeat(np.arange(3), 2), np.repeat(np.arange(3, 8), 2)])
+    y_calib = np.array(["a"] * 6 + ["b"] * 10)
+    rows = fs.evaluate_windows(
+        X[calib], y_calib, clip_of, X[[2, 3, 22, 23]], np.array(["a", "a", "b", "b"]),
+        ks=[8, 12], test="t", encoder="e", n_repeats=2, windows_per_clip=2,
+    )
+    assert rows[0]["dropped_classes"] == ["a"] and rows[0]["n_classes"] == 1  # 6 < 8 windows
+    assert rows[0]["n_queries"] == 2  # only the b queries have a prototype left
+    assert rows[1]["n_classes"] == 0 and rows[1]["n_queries"] == 0  # even b's 10 windows < 12
+    assert "closed_accuracy_mean" not in rows[1]
+
+
+def test_evaluate_windows_openset_bootstrap_and_diagnostics(two_clusters):
+    X, y, *_ = two_clusters
+    keys = np.array(["a2c"] * 20 + ["a4c"] * 20)
+    clip_of = np.concatenate([np.repeat(np.arange(10), 2), np.repeat(np.arange(10, 20), 2)])
+    # 10 known + 30 unknown queries; every SUBJECT of the fixture carries an unknown query,
+    # so no bootstrap resample can drop the unknowns (the rates stay defined per draw)
+    y_q = np.array(["a2c"] * 5 + ["a4c"] * 5 + ["s4c"] * 30)
+    X_q = np.concatenate(
+        [X[:5], X[20:25], np.tile(np.array([0.0, 0.0, 1.0, 0.0]), (30, 1))]
+    )
+    X_q /= np.linalg.norm(X_q, axis=1, keepdims=True)
+    subjects = np.arange(len(y_q)) % 30
+    kwargs = dict(
+        X_calib=X, y_calib=keys, clip_of_calib=clip_of, X_q=X_q, y_q=y_q,
+        ks=[8, None], test="t3w", encoder="e", pred_to_query_space=fs.view_of_key,
+        known=["a2c", "a4c"], n_repeats=5, seed=1, subject_ids=subjects,
+        bootstrap_repeats=20, windows_per_clip=2,
+    )
+    rows = fs.evaluate_windows(**kwargs)
+    assert [r["k_clip_equivalent"] for r in rows] == [4, 20]
+    for row in rows:
+        assert {
+            "known_accept_mean", "unknown_accept_mean", "os_accuracy_mean", "auroc_mean",
+            "fpr_at_95_known_mean", "tau_mean", "eer_mean", "lr_fallback_mean",
+        } <= set(row)
+        assert row["known_accept_mean"] == pytest.approx(1.0)  # tight clusters pass the LR rule
+        assert row["unknown_accept_mean"] == pytest.approx(0.0)  # the s4c corner is rejected
+        assert row["os_accuracy_mean"] == pytest.approx(1.0)
+        assert row["lr_fallback_mean"] == 0.0
+        assert row["tau_std"] >= 0.0 and np.isfinite(row["tau_mean"])
+    assert rows[1]["k_windows"] == 40 and rows[1]["n_queries"] == 40
+    again = fs.evaluate_windows(**kwargs)
+    assert again[1]["os_accuracy_mean"] == rows[1]["os_accuracy_mean"]  # seeded bootstrap
+    assert rows[1]["os_accuracy_std"] >= 0.0
