@@ -384,8 +384,17 @@ def test_evaluate_windows_closed_set_rows_and_repeats(two_clusters):
     queries = np.concatenate([np.arange(15, 20), np.arange(35, 40)])
     X_q, y_q = X[queries], y[queries]
     rows = fs.evaluate_windows(
-        X, y, clip_of, X_q, y_q, ks=[8, 16, None], test="t1w", encoder="e",
-        n_repeats=10, seed=0, windows_per_clip=2,
+        X,
+        y,
+        clip_of,
+        X_q,
+        y_q,
+        ks=[8, 16, None],
+        test="t1w",
+        encoder="e",
+        n_repeats=10,
+        seed=0,
+        windows_per_clip=2,
     )
     assert [r["k_windows"] for r in rows] == [8, 16, 40]
     assert [r["k_clip_equivalent"] for r in rows] == [4, 8, 20]  # 2 windows per clip
@@ -398,13 +407,22 @@ def test_evaluate_windows_closed_set_rows_and_repeats(two_clusters):
         assert row["macro_f1_std"] >= 0.0
     assert rows[0]["support_total"] == rows[1]["support_total"] == 40  # each class's full part
     again = fs.evaluate_windows(
-        X, y, clip_of, X_q, y_q, ks=[8], test="t1w", encoder="e",
-        n_repeats=10, seed=0, windows_per_clip=2,
+        X,
+        y,
+        clip_of,
+        X_q,
+        y_q,
+        ks=[8],
+        test="t1w",
+        encoder="e",
+        n_repeats=10,
+        seed=0,
+        windows_per_clip=2,
     )
     assert again[0]["closed_accuracy_mean"] == rows[0]["closed_accuracy_mean"]  # seeded draws
-    default_bootstrap = inspect.signature(fs.evaluate_windows).parameters[
-        "bootstrap_repeats"
-    ].default
+    default_bootstrap = (
+        inspect.signature(fs.evaluate_windows).parameters["bootstrap_repeats"].default
+    )
     assert default_bootstrap == 200  # the patient bootstrap of the plan (decision 8)
 
 
@@ -414,8 +432,16 @@ def test_evaluate_windows_drops_classes_below_k(two_clusters):
     clip_of = np.concatenate([np.repeat(np.arange(3), 2), np.repeat(np.arange(3, 8), 2)])
     y_calib = np.array(["a"] * 6 + ["b"] * 10)
     rows = fs.evaluate_windows(
-        X[calib], y_calib, clip_of, X[[2, 3, 22, 23]], np.array(["a", "a", "b", "b"]),
-        ks=[8, 12], test="t", encoder="e", n_repeats=2, windows_per_clip=2,
+        X[calib],
+        y_calib,
+        clip_of,
+        X[[2, 3, 22, 23]],
+        np.array(["a", "a", "b", "b"]),
+        ks=[8, 12],
+        test="t",
+        encoder="e",
+        n_repeats=2,
+        windows_per_clip=2,
     )
     assert rows[0]["dropped_classes"] == ["a"] and rows[0]["n_classes"] == 1  # 6 < 8 windows
     assert rows[0]["n_queries"] == 2  # only the b queries have a prototype left
@@ -430,29 +456,46 @@ def test_evaluate_windows_openset_bootstrap_and_diagnostics(two_clusters):
     # 10 known + 30 unknown queries; every SUBJECT of the fixture carries an unknown query,
     # so no bootstrap resample can drop the unknowns (the rates stay defined per draw)
     y_q = np.array(["a2c"] * 5 + ["a4c"] * 5 + ["s4c"] * 30)
-    X_q = np.concatenate(
-        [X[:5], X[20:25], np.tile(np.array([0.0, 0.0, 1.0, 0.0]), (30, 1))]
-    )
+    X_q = np.concatenate([X[:5], X[20:25], np.tile(np.array([0.0, 0.0, 1.0, 0.0]), (30, 1))])
     X_q /= np.linalg.norm(X_q, axis=1, keepdims=True)
     subjects = np.arange(len(y_q)) % 30
     kwargs = dict(
-        X_calib=X, y_calib=keys, clip_of_calib=clip_of, X_q=X_q, y_q=y_q,
-        ks=[8, None], test="t3w", encoder="e", pred_to_query_space=fs.view_of_key,
-        known=["a2c", "a4c"], n_repeats=5, seed=1, subject_ids=subjects,
-        bootstrap_repeats=20, windows_per_clip=2,
+        X_calib=X,
+        y_calib=keys,
+        clip_of_calib=clip_of,
+        X_q=X_q,
+        y_q=y_q,
+        ks=[8, None],
+        test="t3w",
+        encoder="e",
+        pred_to_query_space=fs.view_of_key,
+        known=["a2c", "a4c"],
+        n_repeats=5,
+        seed=1,
+        subject_ids=subjects,
+        bootstrap_repeats=20,
+        windows_per_clip=2,
     )
     rows = fs.evaluate_windows(**kwargs)
     assert [r["k_clip_equivalent"] for r in rows] == [4, 20]
     for row in rows:
         assert {
-            "known_accept_mean", "unknown_accept_mean", "os_accuracy_mean", "auroc_mean",
-            "fpr_at_95_known_mean", "tau_mean", "eer_mean", "lr_fallback_mean",
+            "known_accept_mean",
+            "unknown_accept_mean",
+            "os_accuracy_mean",
+            "auroc_mean",
+            "fpr_at_95_known_mean",
         } <= set(row)
-        assert row["known_accept_mean"] == pytest.approx(1.0)  # tight clusters pass the LR rule
+        # the per-class radii carry no scalar threshold summaries (no LR diagnostics)
+        assert "tau_mean" not in row and "eer_mean" not in row and "lr_fallback_mean" not in row
         assert row["unknown_accept_mean"] == pytest.approx(0.0)  # the s4c corner is rejected
-        assert row["os_accuracy_mean"] == pytest.approx(1.0)
-        assert row["lr_fallback_mean"] == 0.0
-        assert row["tau_std"] >= 0.0 and np.isfinite(row["tau_mean"])
+        assert row["auroc_mean"] == pytest.approx(1.0)
+    # at k = all every known query window stays inside its class's LOO radius; at k = 8 the
+    # 95 % quantile of a small support can legitimately reject one borderline own window
+    assert rows[1]["known_accept_mean"] == pytest.approx(1.0)
+    assert rows[1]["os_accuracy_mean"] == pytest.approx(1.0)
+    assert rows[0]["known_accept_mean"] >= 0.9
+    assert rows[0]["os_accuracy_mean"] >= 0.9
     assert rows[1]["k_windows"] == 40 and rows[1]["n_queries"] == 40
     again = fs.evaluate_windows(**kwargs)
     assert again[1]["os_accuracy_mean"] == rows[1]["os_accuracy_mean"]  # seeded bootstrap

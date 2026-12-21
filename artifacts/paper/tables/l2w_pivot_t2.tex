@@ -1,0 +1,16 @@
+% requires \usepackage{booktabs} and \usepackage{multirow}
+\begin{tabular}{llccccccc}
+\toprule
+Stage & Model & Acc. & Bal. acc. & Macro F1 & Mean AUC & Sens. & Spec. & OS acc. \\
+\midrule
+\multirow{4}{*}{latent} & ResNet-18 & 0.567 & 0.567 & 0.555 & 0.837 & 0.815 & 0.223 & 0.490 \\
+ & MobileNetV4-Conv-S & 0.546 & 0.546 & 0.569 & 0.860 & 0.734 & 0.302 & 0.491 \\
+ & EfficientNet-B0 & 0.567 & 0.567 & 0.563 & 0.850 & 0.804 & 0.384 & 0.527 \\
+ & MobileViT-S & 0.524 & 0.524 & 0.519 & 0.774 & 0.743 & 0.302 & 0.474 \\
+\midrule
+\multirow{4}{*}{joint} & ResNet-18 & \textit{0.597} & \textit{0.597} & 0.583 & 0.855 & \textbf{0.850} & 0.239 & 0.518 \\
+ & MobileNetV4-Conv-S & 0.592 & 0.592 & \textit{0.615} & \textit{0.886} & 0.774 & 0.387 & 0.547 \\
+ & EfficientNet-B0 & \textbf{0.645} & \textbf{0.645} & \textbf{0.652} & \textbf{0.926} & \textit{0.838} & \textit{0.519} & \textbf{0.617} \\
+ & MobileViT-S & 0.590 & 0.590 & 0.606 & 0.846 & 0.758 & \textbf{0.537} & \textit{0.578} \\
+\bottomrule
+\end{tabular}

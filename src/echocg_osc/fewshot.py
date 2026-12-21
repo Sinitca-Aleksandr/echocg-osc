@@ -20,9 +20,12 @@ The window-level variant of the protocol (:func:`draw_support_windows`, :func:`b
 :func:`distance_distributions`, :class:`LRRule`, :func:`likelihood_ratio_rule`,
 :func:`assign_windows`, :func:`evaluate_windows`) scores the per-window embeddings of the same
 export -- every window of a query clip is an independent query and a support shot is a WINDOW,
-drawn clip-stratified -- and replaces the per-class acceptance areas with a two-distribution
-likelihood ratio on the distances. It is the granularity/robustness analysis of the
-``l2_fewshot_openset_window`` notebook, reported alongside (never instead of) the clip protocol.
+drawn clip-stratified. Open sets keep the clip protocol's rule: acceptance is decided by the
+per-class acceptance radii (:func:`class_areas`) of the window support, so the threshold is
+individual for each class; the two-distribution likelihood ratio (:class:`LRRule`,
+:func:`likelihood_ratio_rule`) stays available as an alternative rule. It is the
+granularity/robustness analysis of the ``l2_fewshot_openset_window`` notebook, reported
+alongside (never instead of) the clip protocol.
 """
 
 from __future__ import annotations
@@ -424,9 +427,7 @@ def draw_support_windows(
     for c in classes:
         clips = np.asarray(idx_by_clip[c])
         if len(clips) * windows_per_clip < k:
-            raise ValueError(
-                f"class {c!r} holds {len(clips) * windows_per_clip} < {k} windows"
-            )
+            raise ValueError(f"class {c!r} holds {len(clips) * windows_per_clip} < {k} windows")
         picked: list[int] = []
         order = rng.permutation(len(clips))
         while len(picked) < k:
@@ -624,10 +625,11 @@ def evaluate_windows(
     see identical draws. A class is eligible at k when it holds >= k calibration windows
     (and, closed set, at least one query). At ``k = None`` ("all") the whole calibration part
     is the support; with *subject_ids* (one per query WINDOW) the queries are then bootstrapped
-    patient-level over ``bootstrap_repeats`` resamples, each resample taking all windows of the
-    resampled subjects. Open sets decide acceptance with the likelihood-ratio rule
-    (:func:`likelihood_ratio_rule`) fitted on the draw's support distances and report
-    ``tau`` / ``eer`` / the fallback flag per draw.
+    patient-level over ``bootstrap_repeats``     resamples, each resample taking all windows of the
+    resampled subjects. Open sets decide acceptance with the per-class acceptance radii
+    (:func:`class_areas`) of the draw's support -- the clip protocol's rule at window
+    granularity: a query window is accepted iff its nearest-prototype distance stays within
+    the radius of its predicted class (the threshold is individual for each class).
     """
     X_calib = np.asarray(X_calib, dtype=np.float64)
     X_q = np.asarray(X_q, dtype=np.float64)
@@ -679,23 +681,20 @@ def evaluate_windows(
         def metrics_of(
             positions: np.ndarray,
             protos: np.ndarray,
-            rule: LRRule | None,
-            precomputed: tuple[np.ndarray, np.ndarray, np.ndarray | None] | None = None,
+            areas: np.ndarray | None,
+            precomputed: tuple[np.ndarray, np.ndarray, np.ndarray] | None = None,
             eligible=eligible,
             mapped_eligible=mapped_eligible,
         ):
             if precomputed is not None:
-                # k = all: the prototypes and the rule do not move between bootstrap
+                # k = all: the prototypes and the radii do not move between bootstrap
                 # resamples, so the per-query work happens once, outside the loop
-                pred_all, d_min_all, lr_all = precomputed
+                pred_all, d_min_all, accepted_all = precomputed
                 pred = pred_all[positions]
                 d_min = d_min_all[positions]
-                if rule is None or lr_all is None:
-                    accepted = np.ones(len(positions), dtype=bool)
-                else:
-                    accepted = lr_all[positions] >= rule.tau
+                accepted = accepted_all[positions]
             else:
-                pred, accepted, d_min = assign_windows(X_q[positions], protos, rule)
+                pred, accepted, d_min = assign(X_q[positions], protos, areas)
             pred_labels = np.asarray(
                 [None if p == UNKNOWN else map_class(eligible[p]) for p in pred], dtype=object
             )
@@ -707,24 +706,21 @@ def evaluate_windows(
                 "balanced_accuracy": balanced_accuracy(truth, pred_labels, query_space),
                 "macro_f1": f1,
             }
-            if known is not None and rule is not None:
-                scores = openset_metrics(truth, pred_labels, accepted, d_min, list(known))
-                result.update(scores)
-                result["tau"] = float(rule.tau)
-                result["eer"] = float(rule.eer)
-                result["lr_fallback"] = float(bool(rule.fallback))
+            if known is not None:
+                result.update(openset_metrics(truth, pred_labels, accepted, d_min, list(known)))
             return result
 
         per_draw: list[dict[str, float]] = []
         if all_support:
             support = {c: win_idx[c] for c in eligible}
             protos = prototypes(X_calib, support)
-            rule = None
-            if known is not None:
-                own, rest = distance_distributions(X_calib, support, protos)
-                rule = likelihood_ratio_rule(own, rest)
-            pred_all, _acc, d_min_all = assign_windows(X_q, protos, None)
-            lr_all = None if rule is None else np.asarray(rule.score(d_min_all), dtype=np.float64)
+            areas = class_areas(X_calib, support, protos) if known is not None else None
+            pred_all, _acc, d_min_all = assign(X_q, protos, None)
+            accepted_all = (
+                d_min_all <= areas[pred_all]
+                if areas is not None
+                else np.ones(len(d_min_all), dtype=bool)
+            )
             base = np.flatnonzero(scored)
             if subjects is not None and bootstrap_repeats > 0:
                 unique = np.unique(subjects[base])
@@ -735,10 +731,12 @@ def evaluate_windows(
                         [np.flatnonzero(subjects == unique[i]) for i in pick]
                     )
                     per_draw.append(
-                        metrics_of(positions, protos, rule, (pred_all, d_min_all, lr_all))
+                        metrics_of(positions, protos, areas, (pred_all, d_min_all, accepted_all))
                     )
             else:
-                per_draw.append(metrics_of(base, protos, rule, (pred_all, d_min_all, lr_all)))
+                per_draw.append(
+                    metrics_of(base, protos, areas, (pred_all, d_min_all, accepted_all))
+                )
         else:
             for repeat in range(int(n_repeats)):
                 rng = np.random.default_rng(
@@ -746,11 +744,8 @@ def evaluate_windows(
                 )
                 support = draw_support_windows(clip_idx, eligible, min_windows, m, rng)
                 protos = prototypes(X_calib, support)
-                rule = None
-                if known is not None:
-                    own, rest = distance_distributions(X_calib, support, protos)
-                    rule = likelihood_ratio_rule(own, rest)
-                per_draw.append(metrics_of(np.flatnonzero(scored), protos, rule))
+                areas = class_areas(X_calib, support, protos) if known is not None else None
+                per_draw.append(metrics_of(np.flatnonzero(scored), protos, areas))
         for key in per_draw[0]:
             values = np.asarray([d[key] for d in per_draw], dtype=np.float64)
             row[f"{key}_mean"] = float(np.mean(values))
