@@ -277,6 +277,133 @@ def test_evaluate_reports_dropped_classes_and_empty_rows(two_clusters):
     assert "closed_accuracy_mean" not in rows[0]
 
 
+# ----- the pivot-table metrics ------------------------------------------------------------------
+def test_pivot_metrics_closed_rates():
+    truth = np.array(["a", "a", "b", "b"])
+    pred_labels = np.asarray(["a", "b", "a", "b"], dtype=object)
+    accepted = np.ones(4, dtype=bool)
+    distances = np.array([[0.1, 0.9], [0.2, 0.8], [0.8, 0.2], [0.9, 0.1]])
+    scores = fs.pivot_metrics(
+        truth,
+        pred_labels,
+        accepted,
+        known=None,
+        classes=["a", "b"],
+        map_class=None,
+        distances=distances,
+        scoring_classes=["a", "b"],
+    )
+    assert scores["pivot_accuracy"] == pytest.approx(0.5)
+    assert scores["pivot_sens"] == pytest.approx(0.5)  # the macro recall
+    assert scores["pivot_spec"] == pytest.approx(0.5)  # the macro one-vs-rest specificity
+    assert scores["pivot_bal_acc"] == pytest.approx(0.5)  # the closed set takes the macro recall
+    assert scores["pivot_macro_f1"] == pytest.approx(0.5)
+    assert scores["pivot_mean_auc"] == pytest.approx(1.0)  # the own column is always the nearest
+
+
+def test_pivot_metrics_open_detection_rates():
+    truth = np.array(["a", "a", "a", "b", "b", "u"])
+    pred_labels = np.asarray(["a", "b", "a", "b", "a", None], dtype=object)
+    accepted = np.array([True, True, True, True, False, False])
+    distances = np.array([[0.1, 0.9]] * 3 + [[0.9, 0.1]] * 2 + [[0.9, 0.5]])
+    scores = fs.pivot_metrics(
+        truth,
+        pred_labels,
+        accepted,
+        known=["a", "b"],
+        classes=["a", "b"],
+        map_class=None,
+        distances=distances,
+        scoring_classes=["a", "b"],
+    )
+    # a rejected unknown truth is CORRECT; a rejected known truth is an error
+    assert scores["pivot_accuracy"] == pytest.approx(4 / 6)
+    assert scores["pivot_sens"] == pytest.approx(0.8)  # 4 of the 5 known truths accepted
+    assert scores["pivot_spec"] == pytest.approx(1.0)  # the unknown truth is rejected
+    assert scores["pivot_bal_acc"] == pytest.approx(0.9)
+    # macro F1 over the known classes plus <unknown> (the raw unknown truth scores nowhere)
+    assert scores["pivot_macro_f1"] == pytest.approx((0.8 + 0.5) / 3)
+    assert scores["pivot_mean_auc"] == pytest.approx(1.0)
+
+
+def test_pivot_metrics_deduplicates_the_scoring_classes():
+    truth = np.array(["a", "b", "u"])
+    pred_labels = np.asarray(["a", "b", None], dtype=object)
+    accepted = np.array([True, True, False])
+    distances = np.array([[0.1, 0.9], [0.9, 0.1], [0.9, 0.05]])
+    scores = fs.pivot_metrics(
+        truth,
+        pred_labels,
+        accepted,
+        known=["a", "b"],
+        classes=["a", "b"],
+        map_class=None,
+        distances=distances,
+        scoring_classes=["a", "a", "b", "a"],  # a multi-key view maps onto 'a' three times
+    )
+    # every macro average counts each class once, however many keys map onto it
+    assert scores["pivot_sens"] == pytest.approx(1.0)
+    assert scores["pivot_spec"] == pytest.approx(1.0)
+    assert scores["pivot_macro_f1"] == pytest.approx((1.0 + 1.0 + 0.0) / 3)
+    assert scores["pivot_mean_auc"] == pytest.approx((1.0 + 0.5) / 2)  # 'a' once, not thrice
+
+
+def test_evaluate_rows_carry_pivot_metrics(two_clusters):
+    X, y, *_ = two_clusters
+    idx = {c: np.flatnonzero(y == c) for c in ("a", "b")}
+    queries = np.concatenate([idx["a"][15:], idx["b"][15:]])  # 5 + 5 held-out queries
+    X_q, y_q = X[queries], y[queries]
+    rows = fs.evaluate(X, y, X_q, y_q, ks=[1, None], test="t1", encoder="e", n_repeats=5, seed=0)
+    for row in rows:
+        for key in (
+            "pivot_accuracy",
+            "pivot_bal_acc",
+            "pivot_macro_f1",
+            "pivot_mean_auc",
+            "pivot_sens",
+            "pivot_spec",
+        ):
+            assert row[f"{key}_mean"] == pytest.approx(1.0)  # the clusters separate perfectly
+            assert row[f"{key}_std"] == pytest.approx(0.0)
+    # the pivot accuracy and F1 mirror the closed-set metrics over the same draws
+    assert rows[0]["pivot_accuracy_mean"] == rows[0]["closed_accuracy_mean"]
+    assert rows[0]["pivot_macro_f1_mean"] == rows[0]["macro_f1_mean"]
+
+
+def test_evaluate_pivot_metrics_skip_undefined_draws(two_clusters):
+    X, y, *_ = two_clusters
+    keys = np.array(["a2c"] * 20 + ["a4c"] * 20)
+    # five a2c queries from one subject, five s4c unknowns from another: the patient
+    # bootstrap resamples that pick only the unknown subject cannot define a sensitivity --
+    # their nan must be skipped instead of poisoning the mean
+    y_q = np.array(["a2c"] * 5 + ["s4c"] * 5)
+    X_q = np.concatenate([X[:5], np.tile(np.array([0.0, 0.0, 1.0, 0.0]), (5, 1))])
+    X_q /= np.linalg.norm(X_q, axis=1, keepdims=True)
+    rows = fs.evaluate(
+        X,
+        keys,
+        X_q,
+        y_q,
+        ks=[None],
+        test="t2",
+        encoder="e",
+        pred_to_query_space=fs.view_of_key,
+        known=["a2c"],
+        subject_ids=np.array([0] * 5 + [1] * 5),
+        bootstrap_repeats=50,
+        seed=3,
+    )
+    row = rows[0]
+    assert row["pivot_sens_mean"] == pytest.approx(1.0)
+    assert row["pivot_sens_std"] == pytest.approx(0.0)
+    # the unknown-only resamples leave spec defined but the known-only ones give the
+    # closed-set rates without negatives; the accuracy is perfect everywhere either way
+    assert np.isfinite(row["pivot_spec_mean"])
+    assert row["pivot_accuracy_mean"] == pytest.approx(1.0)
+    assert row["pivot_accuracy_mean"] == pytest.approx(row["os_accuracy_mean"])
+    assert np.isfinite(row["pivot_bal_acc_mean"])
+
+
 # ----- the window-level protocol ----------------------------------------------------------------
 def test_draw_support_windows_is_clip_stratified_and_reproducible():
     clips = np.arange(20)

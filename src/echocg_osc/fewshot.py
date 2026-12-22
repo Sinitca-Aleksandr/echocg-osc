@@ -14,7 +14,11 @@ these primitives:
 
 Class/truth mapping between the ECHOVIEW key space and the CAMEO view space lives here:
 :func:`view_of_key`, :func:`key_of_view` and :func:`keys_of_view` over
-:data:`echocg_osc.taxonomy.ECHOVIEW_TO_VIEW9`.
+:data:`echocg_osc.taxonomy.ECHOVIEW_TO_VIEW9`. The pivot tables of the
+``l2_fewshot_openset_window`` notebook (``l2w_pivot_<test>``) aggregate :func:`pivot_metrics` --
+the per-draw summary metrics (accuracy with rejected unknowns correct, detection rates,
+balanced accuracy, macro F1 over the known + ``unknown`` classes, mean class-vs-rest AUC) --
+over the same draws as :func:`evaluate`.
 
 The window-level variant of the protocol (:func:`draw_support_windows`, :func:`balanced_accuracy`,
 :func:`distance_distributions`, :class:`LRRule`, :func:`likelihood_ratio_rule`,
@@ -241,6 +245,96 @@ def openset_metrics(
     return metrics
 
 
+def pivot_metrics(
+    truth: np.ndarray,
+    pred_labels: np.ndarray,
+    accepted: np.ndarray,
+    *,
+    known: Sequence[Any] | None,
+    classes: Sequence[Any],
+    map_class: Callable[[Any], Any] | None,
+    distances: np.ndarray,
+    scoring_classes: Sequence[str],
+) -> dict[str, float]:
+    """The summary metrics of the pivot tables (``l2w_pivot_<test>`` in the
+    ``l2_fewshot_openset_window`` notebook), per support draw or over the full query set.
+
+    - ``pivot_accuracy``: accuracy with a REJECTED unknown-truth query counted as CORRECT
+      (the true negative of the open-set regime); for a closed set the plain accuracy;
+    - ``pivot_sens`` / ``pivot_spec``: for an open set with unknown truths present, the
+      detection rates (sensitivity = known acceptance, specificity = unknown rejection);
+      otherwise the macro one-vs-rest sensitivity / specificity of the predictions;
+    - ``pivot_bal_acc``: their mean for the open set, the macro sensitivity otherwise;
+    - ``pivot_macro_f1``: macro F1 over the scoring classes plus ``<unknown>`` for the open set;
+    - ``pivot_mean_auc``: the mean class-vs-rest AUC of the negated smallest cosine distance
+      to the prototypes mapping onto the class (``nan`` when no class can be ranked).
+
+    *known* marks the open-set protocol (a rejected query predicts ``<unknown>``); the switch
+    to the closed-set rates happens per call when no unknown truth is scored (the false-reject
+    control). *classes* are the calibration classes in prototype order, *scoring_classes*
+    their mapped strings (the F1 / detection-rate averaging set) and *distances* the
+    ``[n, C]`` cosine distances of the scored queries to the prototypes.
+    """
+    truth_s = np.asarray([str(t) for t in np.asarray(truth).tolist()], dtype=object)
+    prediction = np.asarray(
+        ["<none>" if p is None else str(p) for p in np.asarray(pred_labels, dtype=object).tolist()],
+        dtype=object,
+    )
+    accepted = np.asarray(accepted, dtype=bool)
+    if known is not None:
+        prediction = np.where(accepted, prediction, "<unknown>")
+    # the scoring classes must be UNIQUE: a key-space calibration maps several keys onto one
+    # view, and a duplicated class would count several times in every macro average
+    known_classes = sorted({str(c) for c in scoring_classes})
+    known_set = set(known_classes)
+    is_known = np.asarray([t in known_set for t in truth_s.tolist()], dtype=bool)
+    open_set = known is not None and bool((~is_known).any())
+    if open_set:
+        sens = float(np.mean(accepted[is_known])) if is_known.any() else float("nan")
+        spec = float(np.mean(~accepted[~is_known])) if (~is_known).any() else float("nan")
+        balanced = (sens + spec) / 2
+        f1_labels = known_classes + ["<unknown>"]
+    else:
+        sens_list: list[float] = []
+        spec_list: list[float] = []
+        for c in known_classes:
+            pos = truth_s == c
+            if not pos.any():
+                continue  # a known class without queries: nothing to score
+            pred_c = prediction == c
+            tp = int((pos & pred_c).sum())
+            fp = int((~pos & pred_c).sum())
+            fn = int(pos.sum() - tp)
+            tn = int((~pos).sum() - fp)
+            sens_list.append(tp / max(1, tp + fn))
+            spec_list.append(tn / max(1, tn + fp))
+        sens = float(np.mean(sens_list)) if sens_list else float("nan")
+        spec = float(np.mean(spec_list)) if spec_list else float("nan")
+        balanced = sens
+        f1_labels = known_classes
+    correct = ((truth_s == prediction) & is_known) | ((~is_known) & (prediction == "<unknown>"))
+    view_of = {cl: (map_class(cl) if map_class is not None else cl) for cl in classes}
+    aucs: list[float] = []
+    for c in known_classes:
+        pos = truth_s == c
+        if not pos.any() or pos.all():
+            continue  # a known class without queries, or nothing to rank it against
+        own = [j for j, cl in enumerate(classes) if str(view_of[cl]) == c]
+        if own:
+            score = -np.asarray(distances, dtype=np.float64)[:, own].min(axis=1)
+            aucs.append(float(roc_auc_score(pos.astype(np.int64), score)))
+    return {
+        "pivot_accuracy": float(np.mean(correct)),
+        "pivot_bal_acc": balanced,
+        "pivot_macro_f1": float(
+            f1_score(truth_s, prediction, labels=f1_labels, average="macro", zero_division=0)
+        ),
+        "pivot_mean_auc": float(np.mean(aucs)) if aucs else float("nan"),
+        "pivot_sens": sens,
+        "pivot_spec": spec,
+    }
+
+
 def eligible_classes(
     idx_by_class: dict[Any, np.ndarray],
     classes: Sequence[Any],
@@ -297,7 +391,10 @@ def evaluate(
     Supports are drawn ``n_repeats`` times per k from ``rng(seed, "support", shots, repeat)``.
     At ``k=None`` the whole calibration part is the support; with *subject_ids* (one per
     query) the queries are then bootstrapped patient-level over ``bootstrap_repeats``
-    resamples (each resample's metrics enter the ``*_mean`` / ``*_std``).
+    resamples (each resample's metrics enter the ``*_mean`` / ``*_std``). Every draw also
+    carries the pivot-table metrics (:func:`pivot_metrics`); a metric that is undefined for a
+    draw (``nan`` -- e.g. an open-set resample without unknown truths) is skipped in the
+    aggregation instead of poisoning the ``*_mean`` / ``*_std``.
     """
     X_calib = np.asarray(X_calib, dtype=np.float64)
     X_q = np.asarray(X_q, dtype=np.float64)
@@ -345,21 +442,43 @@ def evaluate(
             positions: np.ndarray,
             protos: np.ndarray,
             areas: np.ndarray | None,
+            precomputed: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None,
             eligible=eligible,
             mapped_eligible=mapped_eligible,
         ):
-            pred, accepted, d_min = assign(X_q[positions], protos, areas)
+            if precomputed is not None:
+                # k = all: the prototypes and the radii do not move between bootstrap
+                # resamples, so the per-query work happens once, outside the loop
+                pred_all, d_min_all, accepted_all, dist_all = precomputed
+                pred = pred_all[positions]
+                d_min = d_min_all[positions]
+                accepted = accepted_all[positions]
+                distances = dist_all[positions]
+            else:
+                pred, accepted, d_min = assign(X_q[positions], protos, areas)
+                distances = 1.0 - np.clip(X_q[positions] @ protos.T, -1.0, 1.0)
             pred_labels = np.asarray(
                 [None if p == UNKNOWN else map_class(eligible[p]) for p in pred], dtype=object
             )
             query_space = sorted({c for c in mapped_eligible if c is not None}, key=str)
             truth = y_q[positions]
-            if known is None:
-                accuracy, f1 = closed_metrics(truth, pred_labels, query_space)
-                return {"closed_accuracy": accuracy, "macro_f1": f1}
-            scores = openset_metrics(truth, pred_labels, accepted, d_min, list(known))
             accuracy, f1 = closed_metrics(truth, pred_labels, query_space)
-            return {"closed_accuracy": accuracy, "macro_f1": f1, **scores}
+            result: dict[str, float] = {"closed_accuracy": accuracy, "macro_f1": f1}
+            if known is not None:
+                result.update(openset_metrics(truth, pred_labels, accepted, d_min, list(known)))
+            result.update(
+                pivot_metrics(
+                    truth,
+                    pred_labels,
+                    accepted,
+                    known=known,
+                    classes=eligible,
+                    map_class=map_class,
+                    distances=distances,
+                    scoring_classes=[str(c) for c in query_space],
+                )
+            )
+            return result
 
         per_draw: list[dict[str, float]] = []
         if all_support:
@@ -368,6 +487,14 @@ def evaluate(
             areas = (
                 class_areas(X_calib, support, protos, area_quantile) if known is not None else None
             )
+            pred_all, _acc_all, d_min_all = assign(X_q, protos, None)
+            accepted_all = (
+                d_min_all <= areas[pred_all]
+                if areas is not None
+                else np.ones(len(d_min_all), dtype=bool)
+            )
+            dist_all = 1.0 - np.clip(X_q @ np.asarray(protos, dtype=np.float64).T, -1.0, 1.0)
+            precomputed = (pred_all, d_min_all, accepted_all, dist_all)
             base = np.flatnonzero(scored)
             if subjects is not None and bootstrap_repeats > 0:
                 unique = np.unique(subjects[base])
@@ -377,9 +504,9 @@ def evaluate(
                     positions = np.concatenate(
                         [np.flatnonzero(subjects == unique[i]) for i in pick]
                     )
-                    per_draw.append(metrics_of(positions, protos, areas))
+                    per_draw.append(metrics_of(positions, protos, areas, precomputed))
             else:
-                per_draw.append(metrics_of(base, protos, areas))
+                per_draw.append(metrics_of(base, protos, areas, precomputed))
         else:
             for repeat in range(int(n_repeats)):
                 rng = np.random.default_rng(derive_seed(seed, "support", min_clips, repeat))
@@ -393,8 +520,13 @@ def evaluate(
                 per_draw.append(metrics_of(np.flatnonzero(scored), protos, areas))
         for key in per_draw[0]:
             values = np.asarray([d[key] for d in per_draw], dtype=np.float64)
-            row[f"{key}_mean"] = float(np.mean(values))
-            row[f"{key}_std"] = float(np.std(values))
+            finite = values[np.isfinite(values)]
+            if len(finite):
+                row[f"{key}_mean"] = float(np.mean(finite))
+                row[f"{key}_std"] = float(np.std(finite))
+            else:
+                row[f"{key}_mean"] = float("nan")
+                row[f"{key}_std"] = float("nan")
         rows.append(row)
     return rows
 
