@@ -1,9 +1,9 @@
-stage,model,Acc.,Bal. acc.,Macro F1,Mean AUC,Sens.,Spec.,OS acc.
-latent,resnet18,0.6663,0.6663,0.7002,0.9136,0.908,,0.6663
-latent,mobilenetv4_conv_s,0.6781,0.6781,0.7097,0.9277,0.9097,,0.6781
-latent,efficientnet_b0,0.6531,0.6531,0.6853,0.9029,0.9021,,0.6531
-latent,mobilevit_s,0.6677,0.6677,0.7112,0.8732,0.8781,,0.6677
-joint,resnet18,0.6701,0.6701,0.7035,0.9171,0.9101,,0.6701
-joint,mobilenetv4_conv_s,0.666,0.666,0.695,0.9284,0.909,,0.666
-joint,efficientnet_b0,0.6858,0.6858,0.7155,0.9448,0.9219,,0.6858
-joint,mobilevit_s,0.7094,0.7094,0.7487,0.93,0.8986,,0.7094
+stage,model,Acc.,Bal. acc.,Macro F1,Mean AUC,Sens.,Spec.
+latent,resnet18,0.6663,0.6663,0.7002,0.9136,0.6663,0.9698
+latent,mobilenetv4_conv_s,0.6781,0.6781,0.7097,0.9277,0.6781,0.9711
+latent,efficientnet_b0,0.6531,0.6531,0.6853,0.9029,0.6531,0.9689
+latent,mobilevit_s,0.6677,0.6677,0.7112,0.8732,0.6677,0.9737
+joint,resnet18,0.6701,0.6701,0.7035,0.9171,0.6701,0.97
+joint,mobilenetv4_conv_s,0.666,0.666,0.695,0.9284,0.666,0.9696
+joint,efficientnet_b0,0.6858,0.6858,0.7155,0.9448,0.6858,0.9705
+joint,mobilevit_s,0.7094,0.7094,0.7487,0.93,0.7094,0.9763
