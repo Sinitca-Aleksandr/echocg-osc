@@ -1,0 +1,55 @@
+backbone: resnet18          # resnet18 | mobilenetv4_conv_s | efficientnet_b0 | mobilevit_s
+pretrained: true
+spatial_size: [224, 224]
+k: 3                        # consecutive frames per window: its 3 channels (1 replicates)
+prob_threshold: 0.9         # ECHOVIEW confidence above which a view label is trusted
+seed: 0                     # seed of the training run
+split_seed: 0               # seed of the patient-level 80/20 split
+val_fraction: 0.2
+val_windows_per_clip: 4     # per-epoch validation control
+eval_windows_per_clip: 16   # export / offline evaluation
+#max_train_clips: 1000      # fast/EDA: seeded random subset of the train datalist (None = full split)
+#max_val_clips: 512         # fast/EDA: same for val; unchecking both keeps the full pipeline
+final_full_eval: false      # once after training: evaluate over the FULL val split (final_eval.json)
+decoder: D2                 # D1 | D2 | D3
+latent_dim: 256
+eta: 1.0                    # weight of the SSIM term
+ssim_window: 11             # Gaussian window, sigma 1.5
+batch_size: 64
+lr: 0.0001                  # base LR of step 1; step i runs at lr * lr_decay**i
+weight_decay: 0.0001
+lr_steps: 4                 # convergence steps: 1e-4 -> 1e-5 -> 1e-6 -> 1e-7 at the defaults
+lr_decay: 0.1               # LR multiplier from one step to the next
+patience: 5                 # validations without improvement that end a step
+min_delta: 0.001            # relative improvement that counts as progress
+max_step_epochs: 100        # cap on the length of one convergence step
+max_epochs: 400             # overall cap over all steps
+amp: true
+amp_dtype: bfloat16
+warmup_epochs: 5            # LR warm-up at the start of step 1 (runs once)
+cache_dir: data/persistent-cache  # one file per preprocessed clip on disk; null = no cache
+cache_num: 8192               # RAM L2 pool of the stage-1 train dataset (clips); 0 = off
+replace_rate: 0.25            # fraction of the pool replaced per epoch
+num_init_workers: 8           # threads filling the pool at startup
+num_replace_workers: 4        # threads preparing replacements per epoch
+num_workers: 0              # DataLoader processes: must be 0 on Windows (spawn)
+embed:
+  margin: 0.2               # cosine margin of the triplet loss
+  classes_per_batch: 16     # P of the PK sampler
+  samples_per_class: 4      # K of the PK sampler
+  #exclude_classes: []       # ECHOVIEW keys kept out of the embedding training (strict variant)
+  #                          # NOTE: the restart sweep trains stages 2-3 with
+  #                          # embed.exclude_classes=[subcostal,suprasternal] -- merged-label
+  #                          # classes are incorrect triplet anchors (scripts/restart_all.ps1)
+  joint_epochs: 30          # fixed length of stage 3 under its OneCycleLR
+  onecycle_pct_start: 0.3
+  onecycle_div_factor: 25.0
+  onecycle_final_div_factor: 10000.0
+  #max_lr: null             # OneCycleLR peak; null follows lr * lr_decay (1e-5 at the defaults)
+output_root: runs
+tensorboard: true            # write every epoch's scalars to <run>/tensorboard/
+sector:
+  threshold: 0.02           # fallback mask: fraction of the [0, 1] range
+  closing_radius: 5         # fallback mask: closing disk radius in native pixels
+paths:
+  splits: data/splits       # derived manifests (gitignored, contain subject ids)

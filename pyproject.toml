@@ -1,0 +1,77 @@
+[build-system]
+requires = ["hatchling>=1.26"]
+build-backend = "hatchling.build"
+
+[project]
+name = "echocg-osc"
+version = "0.1.0"
+description = "Code for the article on reliability-aware open-set echocardiographic view classification"
+readme = "README.md"
+requires-python = ">=3.11,<3.14"
+license = "Apache-2.0"
+license-files = ["LICENSE"]
+authors = [
+    { name = "Aleksandr Sinitca", email = "amsinitca@etu.ru" },
+    { name = "Margarita Pisareva", email = "st107880@student.spbu.ru" },
+]
+dependencies = [
+    "monai>=1.4,<2",
+    "torch>=2.7",
+    "timm>=1.0",
+    "pydicom>=3.0",
+    "pylibjpeg>=2.0",
+    "pylibjpeg-libjpeg>=2.0",
+    "pylibjpeg-rle>=1.0",
+    "nibabel>=5.2",
+    "zarr>=2.18,<3",
+    "numpy>=1.26",
+    "pandas>=2.2",
+    "pyarrow>=16",
+    "scikit-learn>=1.5",
+    "scipy>=1.13",
+    "matplotlib>=3.8",
+    "pyyaml>=6.0",
+    "typer>=0.12",
+    "pydantic-settings>=2.4",
+    "tqdm>=4.66",
+    "opentsne>=1.0.4",
+    "tensorboard>=2.16,<3",
+    "seaborn>=0.13.2",
+]
+
+[project.scripts]
+echocg = "echocg_osc.cli:app"
+
+[dependency-groups]
+dev = [
+    "ipykernel>=7.4.0",
+    "jupyterlab>=4.7.0",
+    "nbclient>=0.11.0",
+    "ruff>=0.6",
+]
+
+# CUDA 12.8 builds of torch for Linux/Windows (sm_120 / RTX 50-series needs >= 2.7+cu128).
+# `explicit = true` keeps the index for torch only; macOS and other platforms use PyPI.
+[[tool.uv.index]]
+name = "pytorch-cu128"
+url = "https://download.pytorch.org/whl/cu128"
+explicit = true
+
+[tool.uv.sources]
+torch = [
+    { index = "pytorch-cu128", marker = "sys_platform == 'linux' or sys_platform == 'win32'" },
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/echocg_osc"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+src = ["src"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["echocg_osc"]
