@@ -112,18 +112,16 @@ def export_embeddings(
     """Export ``[N, D]`` embeddings for *windows_per_clip* evenly spaced windows per clip.
 
     Each window -- its *k* consecutive frames as the encoder's three channels -- goes through
-    ``encoder.embed``: the unit-sphere latent ``z`` of every stage (``embedding == "z"``).
-    ``{split}_emb.npy`` holds the embeddings.
+    ``encoder.embed``: the unit-sphere latent ``z`` of every stage. ``{split}_emb.npy`` holds
+    the embeddings and ``{split}_index.parquet`` maps windows to clips.
 
     *dataset* is a val/test-style dataset (one cached item per clip, ``(m*k, S, S)`` frames)
     whose ``data`` attribute is the raw dataset with the ``datalist``; the output order is the
     datalist order, each clip contributing its *m* windows in a row. ``export.json`` next to
     the files records, per split, the *checkpoint* the export came from, its shapes and the
-    embedding kind.
-
-    *windows* (from :func:`decode_windows`) replaces the loader: uint8 clips decoded apart
-    from this process, scaled on the device to the chain's floats; *dataset* may then be
-    ``None`` when *entries* is given.
+    embedding kind. *windows* (from :func:`decode_windows`) replaces the loader: uint8 clips
+    decoded apart from this process, scaled on the device to the chain's floats; *dataset*
+    may then be ``None`` when *entries* is given.
     """
     device = torch.device(device)
     out_dir = Path(out_dir)
@@ -297,10 +295,8 @@ def decode_windows(
 
     The frames of the val chain of ``build_dataset`` (either corpus: the entries carry the
     DICOM paths) up to its scaling: ``frames.float() / 255`` is the float32 clip that chain
-    returns. Decoding is Python-bound (about 0.4 s per clip, which threads do not share):
-    ``processes`` > 1 decodes with that many processes whose file reads are serialised in list
-    order. The export pass of the few-shot notebooks -- 10 805 clips in 107 min on the calling
-    thread -- is a matter of minutes then.
+    returns. Decoding is Python-bound and threads do not share it: ``processes`` > 1 decodes
+    with that many processes whose file reads are serialised in list order.
     """
     params = (int(frames_per_clip), int(image_size), int(windows_per_clip))
     if processes <= 1:

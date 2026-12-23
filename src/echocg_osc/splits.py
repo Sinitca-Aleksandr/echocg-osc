@@ -1,24 +1,11 @@
 """The ECHOVIEW table, the patient-level 80/20 split of the annotated clips and leakage guards.
 
-The manifest pipeline: load the ECHOVIEW view-classification table joined with the
-MIMIC-IV-ECHO study list, assign roles and the patient-level split, write the manifests and
-verify that no subject leaks between the splits.
-
-No official partition exists for ECHOVIEW / MIMIC-IV-ECHO. The split universe is every
-subject that owns at least one annotated clip -- any of the 23 ECHOVIEW keys, the reserved
-unknowns included. Subjects are split once, at the patient level and with a fixed seed,
-into a training set (``1 - val_fraction``) and a validation set (``val_fraction``). The
-validation set drives hyper-parameter and checkpoint selection only; all test data come
-from external corpora. Clips beyond the ECHOVIEW table (locally present but unannotated
-files, see ``echocg_osc.mimic_echo``) follow their subject's split; subjects outside the
-manifests own unannotated clips only and are always trained on, never validated on.
-
-Manifests (under the gitignored ``data/splits/mimic-echoview/`` because they contain
-subject identifiers):
-
-* ``subjects.{train,val}.csv`` -- ``subject_id, n_clips`` of each split,
-* ``clips.parquet`` -- every ECHOVIEW row with ``view9``, ``role`` and ``split``,
-* ``split.json`` -- seeds and counts.
+No official partition exists for ECHOVIEW / MIMIC-IV-ECHO, so subjects are split once, at
+the patient level and with a fixed seed, into a training set (``1 - val_fraction``) and a
+validation set (``val_fraction``) that drives hyper-parameter and checkpoint selection only;
+all test data come from external corpora. The manifests (under the gitignored
+``data/splits/mimic-echoview/`` because they contain subject identifiers) are
+``subjects.{train,val}.csv``, ``clips.parquet`` and ``split.json``.
 """
 
 import json
@@ -34,7 +21,6 @@ import pyarrow.parquet as pq
 from echocg_osc import taxonomy as zhang_mapping
 from echocg_osc.taxonomy import ClipRole
 
-SPLIT_NAME = "mimic-echoview"
 SPLITS: tuple[str, ...] = ("train", "val")
 
 CLIPS_SCHEMA = pa.schema(
@@ -137,11 +123,8 @@ def _clip_table(clips: pd.DataFrame) -> pa.Table:
 
 
 def write_bytes_atomic(path: Path, payload: bytes) -> None:
-    """Write *payload* to *path* through ``<name>.tmp`` and ``os.replace``.
-
-    A reader finds the old file or the new one, never a truncated one: a kill or a power loss
-    during the write leaves the previous version in place.
-    """
+    """Write *payload* to *path* through ``<name>.tmp`` and ``os.replace``: a reader finds
+    the old file or the new one, never a truncated one."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")
@@ -155,10 +138,8 @@ def write_text_atomic(path: Path, text: str) -> None:
 
 
 def write_parquet(table: pa.Table, path: Path) -> None:
-    """Write a parquet file atomically, without pandas metadata.
-
-    Identical content gives identical bytes.
-    """
+    """Write a parquet file atomically, without pandas metadata; identical content gives
+    identical bytes."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(path.name + ".tmp")

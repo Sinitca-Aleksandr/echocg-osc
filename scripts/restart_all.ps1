@@ -4,15 +4,14 @@ Overnight restart of the whole training plan: all four encoders, all three stage
 
 .DESCRIPTION
 Archives the finished stage-1/2/3 run directories of the four backbone pipelines (the
-notebooks address them by name, so the NEW runs reuse the old names), then trains each
+runs are addressed by name, so the NEW runs reuse the old names), then trains each
 pipeline front to back: stage 1 (autoencoder) -> stage 2 (latent) -> stage 3 (joint).
 
 Restart settings (on top of configs/base.yaml):
 
-- stage 1 and stage 2 (latent) run their LR chain from lr=0.001, as the first full runs did
-  (base.yaml still carries 1e-4); stage 3 (joint) is driven by its OneCycleLR peak instead.
-- RandCoarseDropoutd on the encoder input is ON by default (stage-1 code; no flag). The
-  train.log of every stage-1 run confirms it ("train augmentation: ... RandCoarseDropoutd").
+- stage 1 and stage 2 (latent) run their LR chain from lr=0.001; stage 3 (joint) is driven
+  by its OneCycleLR peak instead.
+- RandCoarseDropoutd on the encoder input is ON by default (stage-1 code; no flag).
 - ArcFace in the moderate mode, stages 2-3: embed.arcface_margin=0.3,
   embed.arcface_scale=32, embed.arcface_weight=0.5 (loss = triplet + 0.5 * ArcFace).
 - embed.exclude_classes=[subcostal,suprasternal] (stages 2-3): the merged-label MIMIC
@@ -23,17 +22,15 @@ Restart settings (on top of configs/base.yaml):
 - patience=10 (LR-chain convergence steps, stages 1-2; stage 3 runs a fixed-length
   OneCycleLR and ignores it).
 - max_val_clips=512: per-epoch validation over a seeded 512-clip subset of the val split
-  (2 048 windows) instead of all 5 696 clips (22 784 windows) -- the full-split validation
-  cost more than the training epoch itself. The subset is fixed by the seed, so every epoch
-  validates on the same 512 clips; final_eval-style full-split passes are unaffected.
-- cache_num=16384 (the stage-1 RAM pool). NOTE: the pool holds whole clips, about 4 MB each,
-  so plan ~64 GB of RAM for it; with less, drop the override or shrink it.
+  (2 048 windows) instead of all clips. The subset is fixed by the seed, so every epoch
+  validates on the same clips; final_eval-style full-split passes are unaffected.
+- cache_num=16384 (the stage-1 RAM pool, whole clips of ~4 MB each: plan ~64 GB of RAM).
 
 Everything else (LR chain, seeds, masks, batch size) comes from configs/base.yaml. The
 persistent clip cache is untouched (the restart settings act after the cache boundary), so
 no clip is decoded twice.
 
-Run names (the notebook mapping): resnet18 -> ae-full, mobilenetv4_conv_s -> ae-mobilenetv4,
+Run names: resnet18 -> ae-full, mobilenetv4_conv_s -> ae-mobilenetv4,
 efficientnet_b0 -> ae-efficientnet-b0, mobilevit_s -> ae-mobilevit-s; stages get the
 -latent / -joint suffixes. A finished run of the same name is an error, hence the archive
 step. Every command gets --force: an interrupted leftover is discarded, a run never stalls
@@ -69,7 +66,7 @@ $failures = @()
 try {
     if (-not (Test-Path -LiteralPath '.venv')) { throw 'Run "uv sync --python 3.11" first (see README.md).' }
 
-    # the notebook pipeline mapping: backbone -> stage-1 run name (stages get -latent / -joint)
+    # the pipeline mapping: backbone -> stage-1 run name (stages get -latent / -joint)
     $pipelines = [ordered]@{
         'resnet18'           = 'ae-full'
         'mobilenetv4_conv_s' = 'ae-mobilenetv4'
@@ -158,7 +155,6 @@ try {
         Write-Warning "Restart finished with $($failures.Count) failure(s):"
         foreach ($f in $failures) { Write-Host "  - $f" -ForegroundColor Yellow }
     }
-    Write-Host 'Next: the few-shot / open-set notebook reads runs/<name>-joint checkpoints by name.'
 }
 finally {
     if (-not $DryRun) { Stop-Transcript | Out-Null }

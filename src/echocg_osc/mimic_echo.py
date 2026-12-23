@@ -1,40 +1,25 @@
 """MIMIC-IV-ECHO (ECHOVIEW) data access for view classification and label-free training.
 
-Two layers, coherent with MONAI's dictionary-based pipelines:
+The base is the LOCAL DATASET, not the annotations: :func:`scan_dicom_index` walks
+``files/**/*.dcm`` under ``data_root`` (the download may be partial) and caches the result
+as a parquet index. Only the file NAME is parsed (``<study>_<seq>.dcm``); ``subject_id``
+comes from ``echo-study-list.csv`` at the corpus root, so the directory layout is never
+interpreted. The ECHOVIEW annotations (``clips.parquet`` of the split manifests written by
+``echocg split``) are joined by ``(study_id, instance_seq)`` where available: annotated
+clips carry the hard label and its confidence, unannotated ones carry ``label=None`` and
+stay usable for label-free training. Every clip follows its subject's split
+(``subjects.{train,val}.csv``).
 
-- :class:`MimicEchoDataset` -- raw, split-filtered access by index; each item is a
-  ``{"image": <dicom path>, "label": int | None, ...}`` dict.
-- :func:`build_dataset` -- composes one split's dataset: a MONAI dataset consumes the
-  :class:`MimicEchoDataset` with the FULL preprocessing chain as its transform. With a
-  ``cache_dir`` the chain runs on a persistent one-file-per-clip cache that computes an item
-  on first use and reads the file on later uses; without one, every access runs the chain
-  (lazy reader, selected frames only). Items come out as ``(clip (K, H, W) float32 tensor,
-  label)`` tuples.
-
-The base of both is the LOCAL DATASET, not the annotations: :func:`scan_dicom_index`
-walks ``files/**/*.dcm`` under ``data_root`` (the download may be partial) and caches
-the result as a parquet index. Only the file NAME is parsed (``<study>_<seq>.dcm``);
-``subject_id`` comes from ``echo-study-list.csv`` at the corpus root, so the directory
-layout is never interpreted. The ECHOVIEW annotations (``clips.parquet`` of the split
-manifests written by ``echocg split``) are joined by ``(study_id, instance_seq)``
-where available: annotated clips carry the hard label and its confidence, unannotated
-ones carry ``label=None`` and stay usable for label-free training. Every clip follows
-its subject's split (``subjects.{train,val}.csv``); subjects outside the manifests own
-unannotated clips only and are always trained on, never validated on.
-
-When PhysioNet's ``SHA256SUMS.txt`` sits at the data root, the scan verifies every candidate
-file against it as well: corrupt files (digest mismatch) are skipped with a warning, so no
-downstream consumer ever touches them, while locally present files that the sums do not list
-(version drift between dataset releases) stay indexed and are counted as ``unverified``.
-Verification is incremental: verdicts are cached next to the index and only new or changed
-files are hashed again (re-scan with ``refresh_index=True`` after new downloads).
+Two layers: :class:`MimicEchoDataset` -- raw, split-filtered access by index (items are
+``{"image": <dicom path>, "label": int | None, ...}`` dicts) -- and :func:`build_dataset`,
+which composes one split's dataset through :func:`echocg_osc.transforms.compose_dataset`
+(the full preprocessing chain, optionally on a persistent one-file-per-clip cache).
 
 The supervised label space is selectable (:data:`LabelSpace`): the nine designated
 views (``view9``, classification) or the 23 raw ECHOVIEW keys (``echoview``, read by the
 VAE's monitoring and few-shot evaluation, where the reserved unknowns ``a5c`` / ``rvinf`` /
-``suprasternal`` / ``other`` never receive a label -- a reserved unknown is
-not required to be compact). ``views`` filters the supervised classes only; unlabelled
-clips are always kept.
+``suprasternal`` / ``other`` never receive a label). ``views`` filters the supervised
+classes only; unlabelled clips are always kept.
 """
 
 from __future__ import annotations
@@ -53,7 +38,7 @@ import pyarrow as pa
 from torch.utils.data import Dataset
 
 from echocg_osc.config import SectorConfig
-from echocg_osc.splits import SPLITS, load_split_manifests, write_parquet
+from echocg_osc.splits import load_split_manifests, write_parquet
 from echocg_osc.taxonomy import (
     ECHOVIEW_KEYS,
     RESERVED_UNKNOWN,
@@ -96,16 +81,6 @@ def parse_image_name(name: str) -> tuple[int, int] | None:
     """``(study_id, instance_seq)`` of a ``<study>_<seq>.dcm`` name; ``None`` if unparsable."""
     match = _IMAGE_NAME.match(name)
     return (int(match.group(1)), int(match.group(2))) if match else None
-
-
-def load_subject_splits(split_dir: str | Path) -> dict[str, list[int]]:
-    """Subject-level SSOT from ``subjects.{train,val}.csv``: ``{split: sorted subject ids}``."""
-    splits: dict[str, list[int]] = {}
-    for split in SPLITS:
-        path = Path(split_dir) / f"subjects.{split}.csv"
-        if path.is_file():
-            splits[split] = sorted(pd.read_csv(path)["subject_id"].astype(int).tolist())
-    return splits
 
 
 def default_index_path(split_dir: str | Path, data_root: str | Path) -> Path:
@@ -201,11 +176,10 @@ def scan_dicom_index(
     ``(study_id, instance_seq)``.
 
     When *cache_path* exists and *refresh* is false, the cached parquet is returned (empty
-    counters, no verification). The scan itself -- a SHA-256 pass over every file, about an
-    hour for the full mirror -- runs only when asked for: with ``refresh=True``, or with
-    ``build=True`` when there is no cache yet. A missing cache without either is an error,
-    never a silent scan: it usually means that ``paths.splits`` or the data root is not
-    the one the index was built with.
+    counters, no verification). The scan itself -- a SHA-256 pass over every file -- runs
+    only when asked for: with ``refresh=True``, or with ``build=True`` when there is no
+    cache yet. A missing cache without either is an error, never a silent scan: it usually
+    means that ``paths.splits`` or the data root is not the one the index was built with.
     """
     root = Path(data_root)
     cache = Path(cache_path) if cache_path is not None else None
@@ -444,10 +418,10 @@ def seeded_subset(entries: list, limit: int | None, seed: int) -> list:
 def subset_of(raw: MimicEchoDataset, entries: Sequence[dict]) -> MimicEchoDataset:
     """A copy of *raw* whose datalist is exactly *entries*, in that order, without a re-scan.
 
-    The few-shot notebooks' helper, promoted into the library: any datalist filter (trusted
-    labels only, an ``embed.exclude_classes`` drop) yields a dataset that keeps the raw
-    classes and bookkeeping while staying a subset of a disjoint split, so the leakage guards
-    and the ``raw datalist <-> cache dataset`` alignment are unaffected.
+    Any datalist filter (trusted labels only, an ``embed.exclude_classes`` drop) yields a
+    dataset that keeps the raw classes and bookkeeping while staying a subset of a disjoint
+    split, so the leakage guards and the ``raw datalist <-> cache dataset`` alignment are
+    unaffected.
     """
     clone = copy.copy(raw)
     clone.datalist = list(entries)
@@ -474,18 +448,12 @@ class MimicEchoDataset(Dataset):
     The base is the local DICOM index (:func:`scan_dicom_index`), so a partial download
     is used as far as it goes and the ECHOVIEW annotations are joined where available;
     DICOMs referenced by the manifests but missing locally are counted
-    (:attr:`skipped_missing`). Items are indexed in a deterministic ``(subject_id,
-    class index, image)`` order and returned as ``{"image": <dicom path str>, "label":
-    <class index or None>, ...}`` -- the format MONAI dictionary transforms consume;
-    ``label`` is ``None`` for clips without a trusted label in *label_space*
-    (:attr:`n_unlabelled`), which are still usable for label-free training. No
-    transforms live here.
+    (:attr:`skipped_missing`). ``label`` is ``None`` for clips without a trusted label in
+    *label_space* (:attr:`n_unlabelled`), which are still usable for label-free training.
 
     ``limit`` (fast / EDA runs) keeps a seeded random subset of ``limit`` entries of the
-    deterministic datalist, drawn with ``numpy.default_rng(limit_seed).permutation``: the
-    subset is reproducible, keeps the class mix and stays a subset of a disjoint split, so
-    the leakage guards and the ``raw datalist <-> cache dataset`` alignment are unaffected.
-    ``None`` (default) keeps the full datalist.
+    deterministic datalist: the subset is reproducible, keeps the class mix and stays a
+    subset of a disjoint split. ``None`` (default) keeps the full datalist.
     """
 
     def __init__(
@@ -569,23 +537,12 @@ def build_dataset(
     """Build one split's MIMIC-IV-ECHO dataset (train/val subset).
 
     A MONAI dataset consumes the raw :class:`MimicEchoDataset` with the full preprocessing
-    chain as its transform. With ``cache_dir`` set, the chain runs on a
-    :class:`~monai.data.PersistentDataset` (one file per clip under
-    ``<cache_dir>/mimic-echo/<split>-<fingerprint>/``): a clip is preprocessed on first use --
-    for train everything before the random frame selection (the whole uint8 clip), for
-    val/test the entire chain -- and read back from disk on later uses, so every epoch covers
-    the whole datalist and stages 2-3 share the files. ``cache_dir=None`` selects no cache: a
-    plain dataset whose lazy reader decodes only the selected frames, per access.
-
-    The label is ``None`` for clips without a trusted view label. ``with_mask=True`` keeps
-    the sector mask and yields ``{"image", "mask", "label"}`` dictionaries instead;
-    ``windows_per_clip`` (val/test) stacks that many evenly spaced windows of one clip.
-    ``scale_on_device`` (train with masks) hands uint8 windows to the trainer, which scales
-    them on the GPU. ``coarse_dropout`` (train with masks) additionally yields the encoder
-    input copy ``image_in`` whose regions ``RandCoarseDropoutd`` fills with 0, while the
-    reconstruction target ``image`` stays exact. Pass ``raw`` to reuse an already built
-    :class:`MimicEchoDataset` (``views``, ``label_space``, ``prob_threshold`` and
-    ``refresh_index`` are then ignored).
+    chain as its transform (see :func:`echocg_osc.transforms.compose_dataset` for the cache
+    mechanics). The label is ``None`` for clips without a trusted view label;
+    ``with_mask=True`` keeps the sector mask and yields ``{"image", "mask", "label"}``
+    dictionaries instead; ``windows_per_clip`` (val/test) stacks that many evenly spaced
+    windows of one clip. Pass ``raw`` to reuse an already built :class:`MimicEchoDataset`
+    (``views``, ``label_space``, ``prob_threshold`` and ``refresh_index`` are then ignored).
     """
     if raw is None:
         raw = MimicEchoDataset(
@@ -628,7 +585,6 @@ __all__ = [
     "default_index_path",
     "labelled_entries",
     "load_checksums",
-    "load_subject_splits",
     "parse_image_name",
     "parse_sha256sums",
     "scan_dicom_index",

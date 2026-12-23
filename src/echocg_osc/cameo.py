@@ -1,24 +1,14 @@
 """CAMEO data access for view classification.
 
-Two layers, coherent with MONAI's dictionary-based pipelines:
-
-- :class:`CAMEODataset` -- raw, split-filtered access by index; each item is a
-  ``{"image": <dicom path>, "label": int}`` dict.
-- :func:`build_dataset` -- composes one split's dataset: a MONAI dataset consumes the
-  :class:`CAMEODataset` with the FULL preprocessing chain as its transform. With a
-  ``cache_dir`` the chain runs on a persistent one-file-per-clip cache; without one, every
-  access runs the chain (lazy reader). Items come out as ``(clip (K, H, W) float32 tensor,
-  label int)`` tuples.
-
-Labels are the acquisition-protocol views carried by the dataset folder
-structure and the manifest; the class order is the one shared with
-MIMIC-IV-ECHO (:data:`echocg_osc.taxonomy.VIEW9`).
-
-Both layers read two committed CSV artifacts that :func:`write_cameo_artifacts`
-produces: ``split.csv`` is converted from the official
-``CAMEO_Train_Test_Split.txt`` (:func:`load_official_split`,
-:func:`convert_split_txt`) and ``manifest.csv`` is scanned from the dataset
-tree.
+Two layers: :class:`CAMEODataset` -- raw, split-filtered access by index (items are
+``{"image": <dicom path>, "label": int}`` dicts) -- and :func:`build_dataset`, which composes
+one split's dataset through :func:`echocg_osc.transforms.compose_dataset` (the full
+preprocessing chain, optionally on a persistent one-file-per-clip cache). Labels are the
+acquisition-protocol views carried by the dataset folder structure and the manifest; the
+class order is the one shared with MIMIC-IV-ECHO (:data:`echocg_osc.taxonomy.VIEW9`). Both
+layers read two committed CSV artifacts that :func:`write_cameo_artifacts` produces:
+``split.csv`` (converted from the official ``CAMEO_Train_Test_Split.txt``) and
+``manifest.csv`` (scanned from the dataset tree).
 """
 
 from __future__ import annotations
@@ -47,20 +37,8 @@ MANIFEST_COLUMNS: tuple[str, ...] = ("subject", "view", "dicom_path", "frame_cou
 _DICOM_SUFFIXES = (".dcm", ".dicom")
 
 
-def load_split_csv(path: str | Path) -> dict[str, list[str]]:
-    """Subject-level SSOT (``subject_id,split``): ``{split: sorted subject ids}``."""
-    splits: dict[str, list[str]] = {}
-    with open(path, newline="", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
-            subject_id = row["subject_id"].strip()
-            split = row["split"].strip()
-            splits.setdefault(split, []).append(subject_id)
-    return {split: sorted(ids) for split, ids in splits.items()}
-
-
 def load_official_split(path: str | Path) -> dict[str, list[str]]:
-    """``CAMEO_Train_Test_Split.txt`` -> ``{split: sorted subject ids}`` (the shape of
-    :func:`load_split_csv`).
+    """``CAMEO_Train_Test_Split.txt`` -> ``{split: sorted subject ids}``.
 
     The sections ``Training set`` / ``Testing set`` (case-insensitive) map onto
     ``train`` / ``test``; lines before the first section (the file title) and
@@ -300,14 +278,6 @@ class CAMEODataset(Dataset):
             views=self.views,
         )
 
-    @property
-    def classes(self) -> tuple[str, ...]:
-        return self.views
-
-    @property
-    def num_classes(self) -> int:
-        return len(self.views)
-
     def __len__(self) -> int:
         return len(self.datalist)
 
@@ -374,6 +344,5 @@ __all__ = [
     "build_dataset",
     "convert_split_txt",
     "load_official_split",
-    "load_split_csv",
     "write_cameo_artifacts",
 ]

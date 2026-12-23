@@ -1,16 +1,11 @@
 """Taxonomy of echocardiographic viewing classes used in the study.
 
 The nine designated views (canonical class order, acquisition variants merged) and the
-mapping of the 23 ECHOVIEW view keys onto them. ECHOVIEW (Zhang et al.) ships one
-``prob_<key>`` column per class; acquisition variants (zoomed, far/near, occluded
-atrium/ventricle) merge onto their parent view, the residual ``other`` class and the
-non-standard views (A5C, RV inflow, suprasternal) are reserved as unknowns, and
-``subcostal`` lends noise to S4C.
-
-Two label spaces share this module: the nine designated views (classification, CAMEO
-comparison) and the 23 raw ECHOVIEW keys (the VAE's supervised-clustering space, where
-the reserved keys never receive a supervised label: a reserved unknown is not required
-to be compact, so clustering it would be harmful).
+mapping of the 23 ECHOVIEW view keys onto them: variants merge onto their parent view,
+``other`` and the non-standard views (A5C, RV inflow, suprasternal) are reserved as
+unknowns. Two label spaces share this module: the nine views (classification, CAMEO
+comparison) and the 23 raw keys (the supervised-clustering space, where the reserved keys
+never receive a supervised label).
 """
 
 from enum import StrEnum
@@ -137,8 +132,3 @@ def view9_of(key: str) -> str | None:
         return ECHOVIEW_TO_VIEW9[key]
     except KeyError as e:
         raise KeyError(f"unknown ECHOVIEW view key: {key!r}") from e
-
-
-def is_nine_view(key: str) -> bool:
-    """Whether an ECHOVIEW key maps onto one of the nine designated views."""
-    return view9_of(key) is not None

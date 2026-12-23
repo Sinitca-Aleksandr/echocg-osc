@@ -1,8 +1,7 @@
 """Backbone registry and the deterministic autoencoder on the unit sphere.
 
 Backbones are ImageNet feature extractors: timm models with their classifier removed
-(``num_classes=0``, average pooling), so they map ``[N, 3, S, S]`` to ``[N, F]``. The registry
-is a plain dictionary so tests can add a tiny CNN and later blocks can add candidates.
+(``num_classes=0``, average pooling), so they map ``[N, 3, S, S]`` to ``[N, F]``.
 
 The autoencoder couples a backbone + latent projection (encoder: ``z`` is the L2-normalised
 projection of the backbone features, so the embedding of a window of consecutive frames lives
@@ -19,9 +18,7 @@ of both stages. Stages 2-3 may normalise the pooled backbone features before the
 enters a checkpoint.
 """
 
-import contextlib
-from collections.abc import Callable, Iterator
-from typing import Any
+from collections.abc import Callable
 
 import timm
 import torch
@@ -58,21 +55,6 @@ def create_backbone(name: str, pretrained: bool = False) -> nn.Module:
     except KeyError as e:
         raise ValueError(f"unknown backbone {name!r}; known: {sorted(BACKBONES)}") from e
     return factory(pretrained)
-
-
-@contextlib.contextmanager
-def register_backbones(**factories: BackboneFactory) -> Iterator[None]:
-    """Temporarily extend or override the registry (tests plug in a tiny CNN under a name)."""
-    previous = {key: BACKBONES.get(key) for key in factories}
-    BACKBONES.update(factories)
-    try:
-        yield
-    finally:
-        for key, factory in previous.items():
-            if factory is None:
-                BACKBONES.pop(key, None)
-            else:
-                BACKBONES[key] = factory
 
 
 def backbone_features(model: nn.Module, spatial_size: int = 224) -> int:
@@ -112,12 +94,9 @@ def to_encoder_input(frames: torch.Tensor, mean: torch.Tensor, std: torch.Tensor
 
     ``frames`` is ``[..., K, H, W]`` (any number of leading batch/window dimensions) in [0, 1]
     with K in {1, 3}: K == 3 stacks the window's three consecutive frames onto the channel
-    axis, one frame per channel, and normalises each channel with its backbone stat; K == 1
-    replicates the single frame to three identical channels (the recipe of a backbone that
-    never sees more than one frame). ``mean``/``std`` are the :func:`backbone_stats` values
-    (shape ``[3]``, any device). The result is ``[..., 3, H, W]`` on the frames' device. The
-    ONE encoder-input recipe, shared by training batch preparation and export so the two
-    cannot drift apart.
+    axis; K == 1 replicates the single frame to three identical channels. ``mean``/``std``
+    are the :func:`backbone_stats` values (shape ``[3]``, any device). The result is
+    ``[..., 3, H, W]`` on the frames' device.
     """
     if frames.shape[-3] not in (1, 3):
         raise ValueError(
@@ -160,11 +139,11 @@ class LatentHead(nn.Module):
 class ArcFaceHead(nn.Module):
     """Additive-angular-margin classifier over unit-norm embeddings (training machinery only).
 
-    Stages 2-3 may add its loss to the batch-hard triplet (``embed.arcface_*``): every forward
-    re-normalises the learnable ``weight`` rows (one prototype per class), scores the unit-norm
-    embeddings against them, pushes the true class's cosine back by the angular margin
-    (``cos(theta + m)``) and returns the cross-entropy of the scaled logits. The module never
-    enters a checkpoint: only the gradient it produces shapes the exported encoder.
+    Stages 2-3 may add its loss to the batch-hard triplet (``embed.arcface_*``): every
+    forward re-normalises the learnable ``weight`` rows (one prototype per class), pushes the
+    true class's cosine back by the angular margin and returns the cross-entropy of the
+    scaled logits. The module never enters a checkpoint: only its gradient shapes the
+    exported encoder.
     """
 
     def __init__(
@@ -312,12 +291,6 @@ class Autoencoder(nn.Module):
     def latent_dim(self) -> int:
         return self.encoder.latent_dim
 
-    def encode(self, x: torch.Tensor) -> torch.Tensor:
-        return self.encoder(x)
-
-    def embed(self, x: torch.Tensor) -> torch.Tensor:
-        return self.encoder.embed(x)
-
     def forward(self, x: torch.Tensor) -> dict[str, torch.Tensor]:
         z = self.encoder(x)
         return {"z": z, "recon": self.decoder(z)}
@@ -325,19 +298,3 @@ class Autoencoder(nn.Module):
 
 def count_parameters(module: nn.Module) -> int:
     return sum(p.numel() for p in module.parameters())
-
-
-def decoder_spec(name: str) -> dict[str, Any]:
-    """Static decoder description: channels, convolutions per stage, parameter count.
-
-    The count describes the 1-channel head of :class:`Decoder`'s default; a run with
-    ``frames_per_window == k`` adds ``k - 1`` head channels (a few hundred parameters).
-    """
-    base, n_convs = DECODERS[name]
-    return {
-        "name": name,
-        "base_channels": base,
-        "convs_per_stage": n_convs,
-        "channels_after_stages": [base >> i for i in range(5)],
-        "parameters": count_parameters(Decoder(128, name)),
-    }

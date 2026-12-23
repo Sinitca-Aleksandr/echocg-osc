@@ -3,10 +3,10 @@
 The full pipeline of one model: index -> stage 1 (autoencoder) -> stage 2 (latent projection) -> stage 3 (joint).
 
 .DESCRIPTION
-Runs the four echocg commands of the plan in order and stops at the first failure. Every
-command reads configs/base.yaml plus the same --set overrides, so the stages share the
-persistent clip cache (cache_dir), the sampling parameters and the seeds; finished runs are
-skipped by echocg itself (a finished run of another configuration is an error, never a skip).
+Runs the echocg commands in order and stops at the first failure. Every command reads
+configs/base.yaml plus the same --set overrides, so the stages share the persistent clip
+cache (cache_dir), the sampling parameters and the seeds; finished runs are skipped by
+echocg itself (a finished run of another configuration is an error, never a skip).
 
 - echocg index        : DICOM index of the local mirror (skip with -SkipIndex)
 - echocg train        : stage 1, the autoencoder               -> runs/<Name>
@@ -33,9 +33,8 @@ param(
     [switch]$Smoke
 )
 
-$ErrorActionPreference = 'Continue'  # native commands may write warnings (e.g. corrupt DICOM
-# files during the index scan); on PowerShell 5.1 'Stop' would turn every stderr line into a
-# terminating NativeCommandError. Failures are caught through $LASTEXITCODE below instead.
+$ErrorActionPreference = 'Continue'  # PS 5.1 turns stderr into NativeCommandError under 'Stop';
+# failures are caught through $LASTEXITCODE below instead.
 $repo = Split-Path -Parent $PSScriptRoot
 Push-Location $repo
 try {
@@ -81,8 +80,5 @@ try {
     if ($LASTEXITCODE -ne 0) { throw 'export failed' }
 
     Write-Host ''
-    Write-Host 'Done. Next: the few-shot / open-set notebook (notebooks/vae_l2_fewshot_openset.ipynb).'
-    Write-Host 'It exports the L2 embeddings of this run for the MIMIC val and CAMEO test splits'
-    Write-Host '(runs/<name>-joint/embeddings with manifest.json) and reads the baseline runs from:'
-    Write-Host "  RUNS = {`"l2`": `"runs/$Name-joint`", `"ae`": `"runs/$Name`", `"baseline`": `"runs/<full-d3-...>`"}"
+    Write-Host 'Done. The few-shot / open-set notebooks consume runs/<name>-joint/embeddings.'
 } finally { Pop-Location }

@@ -1,14 +1,9 @@
 """Training configuration and machine settings.
 
-Two layers, merged here because both are plain pydantic models over the environment:
-
-- the machine side: locations of the external corpora and the Overleaf repository, read from
-  the process environment or from a ``.env`` file (the process environment wins); the
-  repository ships ``.env.template`` with empty values, and empty strings are treated as
-  unset so that the template can serve as a fallback without pointing at the working
-  directory;
-- the run side: every hyperparameter of one training run, loaded from a YAML base file with
-  CLI overrides on top.
+Two layers of plain pydantic models over the environment: the machine side (the ``DATASET_*``
+locations, read from the environment or a ``.env`` file, empty strings treated as unset) and
+the run side (every hyperparameter of one training run, loaded from a YAML base file with
+CLI overrides on top).
 """
 
 import os
@@ -23,7 +18,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 Decoders = Literal["D1", "D2", "D3"]
 
-# ----- machine settings: dataset paths and the Overleaf repo from the environment / .env -----
+# ----- machine settings: dataset paths from the environment / .env -----------------------------
 ENV_FILE_NAMES: tuple[str, ...] = (".env", ".env.template")
 
 
@@ -33,9 +28,6 @@ class DatasetPaths(BaseModel):
     dataset_mimic_iv_echo_path: Path | None = None
     dataset_echo_view_path: Path | None = None
     dataset_cameo_path: Path | None = None
-    dataset_camus_path: Path | None = None
-    dataset_echoxflow_path: Path | None = None
-    overleaf_repo_path: Path | None = None
 
     @field_validator("*", mode="before")
     @classmethod
@@ -91,7 +83,7 @@ def anchor(path: Path | str) -> Path:
 
 
 class Settings(DatasetPaths, BaseSettings):
-    """Runtime settings bound to ``DATASET_*`` / ``OVERLEAF_REPO_PATH`` variables."""
+    """Runtime settings bound to the ``DATASET_*`` environment variables."""
 
     model_config = SettingsConfigDict(
         env_file=None,
@@ -105,7 +97,7 @@ def load_settings(env_file: Path | None = None) -> Settings:
     """Load settings from the environment and the first ``.env`` found.
 
     Relative paths are resolved against the directory of the ``.env`` file (normally the
-    repository root) so that ``OVERLEAF_REPO_PATH=../overleaf/echocg-osc`` works from any CWD.
+    repository root) so that a relative ``DATASET_*`` path works from any CWD.
     """
     env_file = env_file or find_env_file()
     kwargs: dict[str, object] = {}
@@ -130,7 +122,7 @@ def describe_environment(settings: Settings) -> dict[str, str | None]:
     return out
 
 
-# ----- one training run: every hyperparameter (regime a) --------------------------------------
+# ----- one training run: every hyperparameter --------------------------------------------------
 
 
 class AmpDtype(StrEnum):
@@ -160,22 +152,15 @@ class EmbedConfig(BaseModel):
     """The embedding stages' training knobs (stages 2-3, ``train_embed``).
 
     Stage ``latent`` trains the encoder's latent projection on the frozen backbone;
-    stage ``joint`` unfreezes the whole encoder. The triplet batches draw
-    ``classes_per_batch`` classes with ``samples_per_class`` clips each; ``margin``
-    is the cosine margin of ``TripletMarginWithDistanceLoss``. ``joint_epochs`` is
-    the fixed length of stage 3 under its ``OneCycleLR`` (``onecycle_*`` parameters,
-    ``max_lr=None`` derives the peak from ``lr * lr_decay``). ``exclude_classes``
-    drops ECHOVIEW keys from the training classes (a strict open-set variant; no
-    run in the current plan).
-
-    ``normalize_features`` L2-normalises the pooled backbone features before the head
-    (stages 2-3 only; the stage-1 autoencoder never sees it). Stage 2 may enable it over
-    a parent that trained without it -- the parent's head then only serves as the
-    initialisation -- while stage 3 continues a converged embedding and refuses a parent
-    of another setting. When ``arcface_margin > 0`` (with ``arcface_weight > 0``), the
-    trainer adds an ArcFace term over learnable class prototypes
-    (``models.ArcFaceHead``, logits scaled by ``arcface_scale``), weighted by
-    ``arcface_weight``, to the batch-hard triplet loss.
+    stage ``joint`` unfreezes the whole encoder for a fixed ``joint_epochs`` under a
+    ``OneCycleLR``. The triplet batches draw ``classes_per_batch`` classes with
+    ``samples_per_class`` clips each; ``margin`` is the cosine margin of
+    ``TripletMarginWithDistanceLoss``. ``normalize_features`` L2-normalises the pooled
+    backbone features before the head (stage 2 may enable it over a parent that trained
+    without it -- the parent's head then only serves as the initialisation; stage 3 refuses
+    a parent of another setting). ``arcface_margin > 0`` adds an ArcFace term over learnable
+    class prototypes (``models.ArcFaceHead``) to the triplet loss, and ``exclude_classes``
+    drops ECHOVIEW keys from the training classes.
     """
 
     model_config = {"extra": "forbid"}
@@ -253,12 +238,10 @@ class Config(DatasetPaths, BaseSettings):
     warmup_epochs: int = Field(5, ge=0)  # LR warm-up at the start of step 1 (runs once)
     grad_clip: float = Field(1.0, gt=0.0)
 
-    # persistent cache (one file per clip on disk); None = no cache (lazy reader, no decoding
-    # twice, every access re-decodes)
+    # persistent cache (one file per clip on disk); None = the lazy reader re-decodes per access
     cache_dir: Path | None = Path("data/persistent-cache")
 
-    # RAM L2 pool (MONAI SmartCacheDataset) over the persistent disk cache, stage-1 train only;
-    # cache_num=0 disables the layer (the persistent dataset serves directly)
+    # RAM L2 pool over the persistent disk cache, stage-1 train only; cache_num=0 disables it
     cache_num: int = Field(8192, ge=0)  # clips held in RAM; an epoch is cache_num samples
     replace_rate: float = Field(0.25, gt=0.0, le=1.0)  # pool fraction replaced per epoch
     num_init_workers: int = Field(8, ge=1)  # threads filling the pool at startup
@@ -275,9 +258,7 @@ class Config(DatasetPaths, BaseSettings):
     paths: PathsConfig = PathsConfig()
     output_root: Path = Path("runs")
 
-    # TensorBoard: when true, every epoch's scalars (train/*, val/*, lr) are written to
-    # <run>/tensorboard/ next to metrics.jsonl; an execution field -- a finished run stays the
-    # same run with the flag on or off
+    # TensorBoard: an execution field -- a finished run stays the same run with the flag on or off
     tensorboard: bool = False
 
     @field_validator("ssim_window")
@@ -359,12 +340,8 @@ def load_config(
     )
 
 
-#: Fields of the retired configurations (the removed LR shapes and the old SmartCacheDataset
-#: knobs that never came back) that :func:`config_from_stored` drops before validating. The two
-#: executed few-shot notebooks read the checkpoints of those runs through ``load_run_config``,
-#: and ``completed_run`` compares a stored configuration against the current one -- both must
-#: tolerate the extra keys. The pool knobs ``cache_num``, ``replace_rate``,
-#: ``num_init_workers`` and ``num_replace_workers`` are validated again as live fields.
+#: Retired configuration fields that :func:`config_from_stored` drops before validating (the
+#: checkpoints of older runs carry them; ``cache_num`` & co. are validated again as live fields).
 RETIRED_CONFIG_KEYS: frozenset[str] = frozenset(
     {
         "cache_rate",
@@ -377,8 +354,7 @@ RETIRED_CONFIG_KEYS: frozenset[str] = frozenset(
 def config_from_stored(mapping: dict) -> Config:
     """Validate a configuration stored in a checkpoint of an older run.
 
-    The keys of the retired fields are dropped first (they describe behaviour this
-    repository no longer has); anything else must still be valid, so a stored
+    The retired fields are dropped first; anything else must still be valid, so a stored
     configuration of a genuinely different run is rejected as it should be.
     """
     return Config.model_validate({k: v for k, v in mapping.items() if k not in RETIRED_CONFIG_KEYS})

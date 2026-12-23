@@ -1,27 +1,13 @@
 """Stages 2-3: the L2 embedding of the autoencoder (triplet loss, two schedules).
 
-Stage 2 (``latent``): the backbone of a stage-1 autoencoder run is frozen; the encoder's
-latent projection (``head``) is trained with a batch-hard triplet loss on the labelled MIMIC
-train clips (P classes x K clips per batch, one random window per clip) under the same LR
-chain of convergence steps as stage 1, driven by the 5-shot few-shot accuracy on the labelled
-val clips. Classes with fewer than two labelled clips (and the classes named in
-``embed.exclude_classes``) are not trained.
-
-Stage 3 (``joint``): the whole encoder is trained with the same loss under a ``OneCycleLR``
-(``anneal_strategy="cos"``, peak ``embed.max_lr`` or ``lr * lr_decay``) of a fixed
-``embed.joint_epochs``, starting from the stage-2 run's best checkpoint.
-
-Two loss/model extensions, both off by default: ``embed.arcface_margin > 0`` adds an
-ArcFace term over learnable class prototypes (``models.ArcFaceHead``, weighted by
-``embed.arcface_weight``; its weights are training machinery and never enter a
-checkpoint), and ``embed.normalize_features`` L2-normalises the pooled backbone features
-before the head (stage 2 may enable it over a parent that trained without it -- the
-parent's head then only serves as the initialisation; stage 3 refuses a parent of
-another setting).
-
-Both stages consume the SAME persistent clip caches as stage 1 (train chain with masks and
-scale-on-device, val chain with ``val_windows_per_clip``), so nothing is re-decoded: the
-first stage to touch a clip pays its decode, every later epoch reads the file.
+Stage 2 (``latent``) trains the frozen-backbone latent projection with a batch-hard triplet
+loss (P classes x K clips per batch, one random window per clip) under the stage-1 LR chain,
+driven by the 5-shot few-shot accuracy on the val clips. Stage 3 (``joint``) trains the whole
+encoder with the same loss under a fixed-length ``OneCycleLR``, from the stage-2 checkpoint.
+``embed.arcface_margin > 0`` adds an ArcFace term (``models.ArcFaceHead``, training machinery
+that never enters a checkpoint) and ``embed.normalize_features`` L2-normalises the pooled
+backbone features before the head. Both stages consume the SAME persistent clip caches as
+stage 1, so nothing is re-decoded.
 """
 
 from __future__ import annotations
@@ -116,14 +102,12 @@ def batch_hard_triplets(
 class PKSampler:
     """Batch sampler of P classes x K labelled clips ("P-K") for the triplet loss.
 
-    Per epoch, every eligible class (at least ``min_class_clips`` clips -- classes with fewer
-    are not trained and reported in :attr:`excluded`) has its clips shuffled and cut into
-    chunks of ``samples_per_class``; a trailing short chunk is padded by resampling the class
-    with replacement, so every chunk holds exactly K indices. A padded duplicate is never a
-    positive of its original: the triplet mining matches on clip identity. The chunk queues
-    are consumed one chunk per class per batch, ``classes_per_batch`` classes per batch,
-    until every chunk has been emitted: each clip is sampled exactly once per epoch, and the
-    tail batches may carry fewer than P classes once the small classes have run out.
+    Per epoch, every eligible class (at least ``min_class_clips`` clips; classes with fewer
+    are not trained and reported in :attr:`excluded`) has its clips cut into chunks of
+    ``samples_per_class``; a trailing short chunk is padded by resampling the class with
+    replacement. A padded duplicate is never a positive of its original: the triplet mining
+    matches on clip identity. Chunks are consumed one per class per batch until every chunk
+    has been emitted.
     """
 
     def __init__(
@@ -188,16 +172,9 @@ class PKSampler:
 
     def _epoch_passes(self) -> tuple[int, int]:
         """``(passes, minable)`` of one epoch, simulated with the exact :meth:`__iter__`
-        logic: a pass pops one chunk from each non-empty class queue in sorted class order
-        until ``P`` chunks (the ``P * K``-sample batch cap), and the epoch ends when every
-        queue is dry. A pass mines a triplet only while its batch carries >= 2 classes (a
-        single-class batch has no negative), so ``minable`` counts exactly the passes the
-        trainer steps the optimizer -- and the OneCycleLR -- on.
-
-        Neither number has a safe closed form: ``ceil(total_chunks / P)`` undercounts the
-        epoch badly on uneven corpora (77 vs 254 batches on MIMIC), and the second-longest
-        queue is not the minable count once ``P`` is below the number of classes (the tail
-        queues starve behind the batch cap), so both are simulated.
+        logic. Neither number has a safe closed form (a flat ``total_chunks / P`` undercounts
+        uneven corpora; the second-longest queue is not the minable count once ``P`` is below
+        the number of classes), so both are simulated.
         """
         classes = sorted(self.by_class)
         remaining = {c: math.ceil(len(self.by_class[c]) / self.K) for c in classes}
@@ -264,11 +241,10 @@ def clip_embeddings(
 def _closed_accuracy(X: np.ndarray, labels: np.ndarray, support: dict[int, np.ndarray]) -> float:
     """Nearest-prototype accuracy over the points whose class holds a support prototype.
 
-    ``pred`` indexes the prototype rows, which follow the ``support`` insertion order: they are
-    mapped back to class values before the comparison, so a filtered support (the eligible
-    classes of a few-shot draw) is scored against the right truths instead of being offset
-    against the full class list. Points whose class has no prototype are dropped -- the
-    closed-set protocol of :func:`echocg_osc.fewshot.evaluate` scores eligible classes only.
+    ``pred`` indexes the prototype rows, which follow the ``support`` insertion order and are
+    mapped back to class values before the comparison; points whose class has no prototype
+    are dropped (the closed-set protocol of :func:`echocg_osc.fewshot.evaluate` scores
+    eligible classes only).
     """
     protos = prototypes(X, support)
     pred, _accepted, _d = assign(X, protos)
@@ -287,10 +263,8 @@ class EmbedTrainer:
     """Trainer of the embedding stages (2: ``latent`` on a frozen backbone, 3: ``joint``).
 
     Shares the run-directory, locking, logging, checkpoint and persistent-cache machinery of
-    :class:`echocg_osc.train.Trainer`; the model is the parent run's ENCODER (its ``latent_dim``
-    must equal ``cfg.latent_dim``). Stage 2 trains the latent projection with the backbone
-    frozen; stage 3 unfreezes the whole encoder. ``from_run`` names the parent run under
-    ``output_root``.
+    :class:`echocg_osc.train.Trainer`; the model is the parent run's ENCODER. ``from_run``
+    names the parent run under ``output_root``.
     """
 
     def __init__(
@@ -361,10 +335,8 @@ class EmbedTrainer:
         )
         self.mean = self.std = None
         self.parent: dict[str, Any] | None = None
-        #: The backbone ACTUALLY carried by the encoder: the parent checkpoint's field when
-        # the encoder was loaded from it (the base config's default names the wrong
-        # architecture whenever the parent is not the config's backbone). Recorded into the
-        # checkpoints so the next stage and the export rebuild the stored weights.
+        # The backbone ACTUALLY carried by the encoder (the parent checkpoint's field), so the
+        # next stage and the export rebuild the stored weights.
         self.parent_backbone: str | None = None
         self.best_fewshot = -math.inf
         self.best_epoch = 0
@@ -402,14 +374,12 @@ class EmbedTrainer:
     def _load_parent_encoder(self) -> None:
         """Build the encoder from the parent run's checkpoint (or take the injected model).
 
-        The parent's ``normalize_features`` flag travels with its checkpoint. Stage 2 may
+        The parent's ``normalize_features`` flag travels with its checkpoint: stage 2 may
         enable the normalisation over a parent that trained without it (the parent's head
-        weights only serve as the initialisation of a rescaled problem); stage 3 continues
-        the parent's embedding and refuses a parent of another setting. The guard is the
-        embedding-stages' analogue of the latent-dim guard below. The parent's backbone
-        name is kept in :attr:`parent_backbone`: this run's own checkpoints must record the
-        architecture they actually store, not ``cfg.backbone`` (which defaults to the base
-        config's backbone and names the wrong model for any other parent).
+        weights only serve as the initialisation of a rescaled problem); stage 3 refuses a
+        parent of another setting. The parent's backbone name is kept in
+        :attr:`parent_backbone`: this run's own checkpoints must record the architecture
+        they actually store.
         """
         cfg = self.cfg
         if self.encoder is not None:
@@ -756,7 +726,7 @@ class EmbedTrainer:
         classes = np.unique(y)
         idx_by_class = {c: np.flatnonzero(y == c) for c in classes}
         # 5-shot few-shot accuracy over seeded support draws; a corpus too small for 5 clips
-        # per class (tests, smoke runs) falls back to the largest feasible k
+        # per class falls back to the largest feasible k
         shots = min(FEWSHOT_SHOTS, max((len(idx_by_class[c]) for c in classes), default=1))
         eligible = [c for c in classes if len(idx_by_class[c]) >= shots]
         accs = []
@@ -896,7 +866,7 @@ class EmbedTrainer:
                         val_m,
                         stage=self.stage,
                         parent=self.parent,
-                        git_commit=self.git_commit,
+                        commit=self.git_commit,
                         backbone=self.parent_backbone,
                     )
                 if signal is not None and not self.chain.done:

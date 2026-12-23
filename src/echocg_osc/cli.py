@@ -382,9 +382,7 @@ def export_embeddings_cmd(
         entries=raw.datalist,
         windows=windows,
     )
-    typer.echo(
-        f"{result.n_windows} windows x {result.latent_dim} dims -> {result.emb_path}"
-    )
+    typer.echo(f"{result.n_windows} windows x {result.latent_dim} dims -> {result.emb_path}")
 
 
 if __name__ == "__main__":

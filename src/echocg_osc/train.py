@@ -3,7 +3,7 @@
 Data comes from the persistent clip datasets of :mod:`echocg_osc.mimic_echo`
 (``with_mask=True``): the train cache files hold whole preprocessed clips and every access
 draws a fresh random K-frame window, so one epoch presents one random window per clip over
-the ENTIRE datalist (the cache is filled on first use, epoch 1 pays the decodes). Validation
+the ENTIRE datalist. Validation
 draws ``val_windows_per_clip`` evenly spaced windows per validation clip; nothing is random
 there, so the whole chain is cached and identical every epoch. The objective is the masked
 reconstruction ``l1 + eta * ssim`` (``val_rec``); ``best.pt`` holds the epoch with the lowest
@@ -115,7 +115,7 @@ class RunLock:
 
     Held through an open handle on ``.lock``; the operating system releases it when the
     process ends, so a crashed run leaves no stale lock behind. Two trainers of one process
-    may share their run (tests do); a second process is refused.
+    may share their run; a second process is refused.
     """
 
     _held: dict[str, tuple[Any, int]] = {}  # lock file -> (open handle, trainers of this process)
@@ -177,17 +177,15 @@ class RunPaths:
         name: str,
         *,
         dirs: Sequence[str] = ("checkpoints", "recon"),
-        resume: bool = False,
         force: bool = False,
     ) -> Self:
         """Create the run directory; refuse completed runs; never wipe a run on one's own.
 
         Starting fresh into a directory that holds a *completed* run (a ``COMPLETE`` marker)
         is refused: pick a new name or delete the directory. A directory that holds an
-        *interrupted* run (records, checkpoints, samples) is refused as well unless
-        ``force=True``: continue it with ``resume=True``, or pass ``force`` to discard it.
-        With ``resume=True`` nothing is deleted: the run continues from ``checkpoints/last.pt``.
-        A directory that holds no run (a failed setup) is cleaned without a question.
+        *interrupted* run (records, checkpoints, samples) is refused as well: pass ``force``
+        to discard it. A directory that holds no run (a failed setup) is cleaned without a
+        question.
         """
         root = _run_root(cfg, name)
         if (root / "COMPLETE").is_file():
@@ -195,12 +193,9 @@ class RunPaths:
                 f"{root} already holds a completed run; pick a new name or delete the directory"
             )
         leftovers = _leftovers(root, dirs) if root.exists() else []
-        if leftovers and not resume:
+        if leftovers:
             if _holds_run(leftovers) and not force:
-                raise ValueError(
-                    f"{root} holds an interrupted run: continue it with --resume, or pass "
-                    "--force to discard it"
-                )
+                raise ValueError(f"{root} holds an interrupted run; pass --force to discard it")
             for path in leftovers:
                 if path.is_dir():
                     shutil.rmtree(path)
@@ -237,10 +232,6 @@ class RunPaths:
         return self.checkpoints / "best.pt"
 
     @property
-    def last(self) -> Path:
-        return self.checkpoints / "last.pt"
-
-    @property
     def complete(self) -> Path:
         """Written after the final epoch: marks the run as complete (see :meth:`create`)."""
         return self.root / "COMPLETE"
@@ -270,15 +261,6 @@ EXECUTION_FIELDS: frozenset[str] = frozenset(
         "num_init_workers",
         "num_replace_workers",
         "tensorboard",
-    }
-)
-
-#: Optimiser settings: ``--resume`` may change them on purpose (a warm restart), with a warning.
-OPTIMISER_FIELDS: frozenset[str] = frozenset(
-    {
-        "lr",
-        "weight_decay",
-        "grad_clip",
     }
 )
 
@@ -327,8 +309,7 @@ def completed_run(cfg: Config, name: str) -> dict[str, Any] | None:
     error, never a skip: the leaf-by-leaf comparison (execution fields apart) catches a
     request that differs in sampling, schedule, objective or data. The stored configuration
     goes through :func:`echocg_osc.config.config_from_stored` first, so the retired fields of
-    the old SmartCacheDataset runs are dropped and such a run is reported by its real
-    differences only (the absent ``lr_steps`` and friends).
+    older runs are dropped and such a run is reported by its real differences only.
     """
     root = _run_root(cfg, name)
     if not (root / "COMPLETE").is_file():
@@ -482,15 +463,12 @@ def warmup_factor(optimizer_step: int, warmup_steps: int) -> float:
 class LrChain:
     """The chain of ``steps`` convergence steps at ``base_lr * decay**i`` (constant inside a step).
 
-    Stage 1 (the autoencoder) drives it with ``val_rec`` (``lower_is_better=True``), stage 2
-    with ``val_fewshot_acc`` (``lower_is_better=False``); stage 3 runs a fixed-length
+    Stage 1 drives it with ``val_rec`` (``lower_is_better=True``), stage 2 with
+    ``val_fewshot_acc`` (``lower_is_better=False``); stage 3 runs a fixed-length
     ``OneCycleLR`` instead. A step ends when the validation metric has not improved by
     ``min_delta`` (relative to ``|best|``) for ``patience`` validations, or after
-    ``max_step_epochs`` epochs; the LR drops by ``decay`` and the per-step counters reset.
-    :meth:`update` returns ``None`` while the current step continues, ``"converged"`` /
-    ``"capped"`` when a step ended (by patience / by the epoch cap) and ``"done"`` after the
-    last step: the caller stops the run then. Completed steps are recorded in
-    :attr:`history` as ``{step, lr, epochs, best_epoch, best_val}``.
+    ``max_step_epochs``; :meth:`update` returns ``"converged"`` / ``"capped"`` when a step
+    ended and ``"done"`` after the last one. Completed steps are recorded in :attr:`history`.
     """
 
     steps: int
@@ -691,7 +669,7 @@ def save_checkpoint(
     decoder_state: dict[str, torch.Tensor] | None = None,
     stage: str = "ae",
     parent: dict[str, Any] | None = None,
-    git_commit: str | None = None,
+    commit: str | None = None,
     backbone: str | None = None,
 ) -> None:
     """Write a checkpoint atomically.
@@ -700,14 +678,10 @@ def save_checkpoint(
     feature_dim, normalize_features, encoder, epoch, seed, val_metrics, git_commit,
     config``); ``decoder_state`` is written only for stage-1 autoencoder runs, ``parent``
     ({run, checkpoint, sha256}) for stages 2-3. ``normalize_features`` mirrors the
-    encoder's flag (``embed.normalize_features`` of stages 2-3, always false for stage 1)
-    so export and the next stage can rebuild the exact forward pass. *git_commit* is the
-    hash the trainer captured when the run started; without it the hash of the moment is
-    written, which misnames a run that outlived a commit. *backbone* overrides the
-    recorded ``cfg.backbone``: the embedding stages build their encoder from the PARENT
-    checkpoint (whose architecture may differ from the base config), and the next stage
-    and the export rebuild the model from this field -- it must name the encoder that is
-    actually stored, never the config default.
+    encoder's flag so export and the next stage can rebuild the exact forward pass.
+    *backbone* names the encoder that is actually stored: the embedding stages build their
+    encoder from the PARENT checkpoint (whose architecture may differ from the base config),
+    and the next stage and the export rebuild the model from this field.
     """
     payload: dict[str, Any] = {
         "backbone": backbone if backbone is not None else cfg.backbone,
@@ -720,7 +694,7 @@ def save_checkpoint(
         "epoch": int(epoch),
         "seed": cfg.seed,
         "val_metrics": val_metrics,
-        "git_commit": git_commit if git_commit is not None else current_git_commit(),
+        "git_commit": commit if commit is not None else git_commit(),
         "config": cfg.model_dump(mode="json"),
         "stage": stage,
     }
@@ -729,14 +703,6 @@ def save_checkpoint(
     if parent is not None:
         payload["parent"] = parent
     save_payload(path, payload)
-
-
-def current_git_commit() -> str | None:
-    """:func:`git_commit` under a second name.
-
-    Inside :func:`save_checkpoint` the argument ``git_commit`` shadows the function.
-    """
-    return git_commit()
 
 
 def load_checkpoint(path: Path | str, map_location="cpu") -> dict[str, Any]:
@@ -749,9 +715,8 @@ def reserve_cache_dir(cache_root: Path | None, n_train: int, n_val: int) -> str 
     Refuses a cache directory whose drive holds less free space than the estimate
     (:func:`echocg_osc.transforms.cache_disk_estimate`) MINUS what the directory already
     holds (a restart or a stage 2/3 keeps its cache and must not double-count it); otherwise
-    creates the directory and points ``tempfile.tempdir`` at ``<cache_dir>/.tmp``, so MONAI's
-    temporary cache file lands on the drive of the final file instead of being copied across
-    drives. Returns the previous ``tempfile.tempdir`` for :func:`restore_tempdir`.
+    creates the directory and points ``tempfile.tempdir`` at ``<cache_dir>/.tmp``. Returns
+    the previous ``tempfile.tempdir`` for :func:`restore_tempdir`.
     """
     if cache_root is None:
         return None
@@ -1266,7 +1231,7 @@ class Trainer:
                         epoch,
                         val_m,
                         decoder_state=self.model.decoder.state_dict(),
-                        git_commit=self.git_commit,
+                        commit=self.git_commit,
                     )
                     self._render_reconstructions(f"best_epoch{epoch:03d}")
                 if epoch % RECON_EVERY == 0:
@@ -1513,15 +1478,6 @@ class LossBreakdown:
     total: torch.Tensor
     mask_empty: torch.Tensor
 
-    def as_dict(self) -> dict[str, float | bool]:
-        return {
-            "l1": float(self.l1),
-            "ssim": float(self.ssim),
-            "rec": float(self.rec),
-            "total": float(self.total),
-            "mask_empty": bool(self.mask_empty),
-        }
-
 
 def ae_loss(
     recon: torch.Tensor,
@@ -1614,9 +1570,7 @@ def prepare_batch_on_device(
     it becomes the ``[B*m, 3, S, S]`` input -- the k consecutive frames of every window ARE its
     three channels, normalised with the backbone's ImageNet mean and standard deviation (a
     single-frame window k == 1 replicates the frame) -- and the ``[B*m*k, 1, S, S]`` target,
-    one frame per row (the decoder reconstructs all k channels of its window; reshape a
-    ``[B*m, k, S, S]`` reconstruction with ``.reshape(target.shape)`` to match). The per-clip
-    mask is shared by the clip's windows.
+    one frame per row. The per-clip mask is shared by the clip's windows.
 
     A uint8 batch (the train chain built with ``scale_on_device``) is scaled here:
     ``(x - 0) / 255 * 1 + 0``, the float32 value of ``ScaleIntensityRanged``.
@@ -1624,14 +1578,13 @@ def prepare_batch_on_device(
     ``batch[AUG_INPUT_KEY]`` -- the train chain's coarse-dropout copy of the image (stage 1
     only) -- becomes the ENCODER INPUT: the same scaling and the same noise draw apply to it,
     while ``batch["image"]`` stays the reconstruction target the holes never touch. A batch
-    without the copy (validation, stages 2-3) uses the image for both, exactly as before.
+    without the copy (validation, stages 2-3) uses the image for both.
 
     ``noise=True`` adds the train augmentation's moderate Gaussian noise to the scaled frames
     BEFORE the normalisation (the same domain and constants as the chain's
-    ``RandGaussianNoised`` -- which the scale-on-device path strips, since uint8 clips cannot
-    carry it): with probability ``TRAIN_NOISE_PROB`` per batch, Gaussian noise with a spread
-    sampled from ``[0, TRAIN_NOISE_STD]``. Training batches only; validation stays
-    deterministic.
+    ``RandGaussianNoised``): with probability ``TRAIN_NOISE_PROB`` per batch, Gaussian noise
+    with a spread sampled from ``[0, TRAIN_NOISE_STD]``. Training batches only; validation
+    stays deterministic.
     """
     frames = batch["image"].to(device, non_blocking=True)
     if frames.dtype == torch.uint8:
@@ -1645,7 +1598,7 @@ def prepare_batch_on_device(
                 0.0, 1.0
             )  # the chain clamps after its noise as well
     # the encoder input: the chain's coarse-dropout copy of the image when the batch carries
-    # one, else the same frames the target comes from (unchanged behaviour)
+    # one, else the same frames the target comes from
     input_frames = frames
     dropped = batch.get(AUG_INPUT_KEY)
     if dropped is not None:

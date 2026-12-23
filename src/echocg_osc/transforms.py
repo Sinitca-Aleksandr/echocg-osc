@@ -1,30 +1,14 @@
 """MONAI transform pipelines for cine DICOM data (MIMIC-IV-ECHO, CAMEO), MONAI 1.6.
 
-Same skeleton as the EchoView reference chain: pydicom read of the full cine ->
-grayscale -> resize -> uint8 cast -> K-frame selection -> intensity scaling ->
-(train) moderate Gaussian noise -> (train, coarse dropout) an input copy ->
-tensor. Kept from this repository's design:
-
-- :class:`DicomCineReader` (the reference's pydicom-backed ``ImageReader``) also resolves the
-  clip's sector mask from the DICOM Ultrasound Region Calibration module (threshold on the
-  pixels as fallback, full frame last) and reports its source;
-- frames are padded to a physical square before the resize, so 708x1016 cines are not squashed;
-- grayscale conversion handles MONOCHROME1 and more than 8 bits besides the RGB luma;
-- intensity scaling is the fixed 0..255 -> [0, 1] map (not a per-clip min/max), as the
-  reconstruction target of the study is defined in [0, 1].
-
-Verified MONAI 1.6 behaviour this module relies on (checked against the pinned install):
-
-- the built-in ``PydicomReader`` mangles multiframe ultrasound DICOMs, hence the custom reader;
-  the cine is kept as ``(N, H, W)`` frames-leading throughout, and ``Resized`` treats such an
-  array as a batch of frames (``img.ndim - 1`` spatial dims), while the per-frame Gaussian
-  noise is element-wise and so frame-count independent;
-- :class:`~monai.data.PersistentDataset` (``PersistentClipDataset``) caches outcomes BEFORE the
-  first ``RandomizableTrait`` (or non-``Transform``) in one file per clip on disk, written on
-  first use by the calling process and read back with ``torch.load`` on later uses: for train
-  the first random is the random-start frame selection, so the cache file holds the whole
-  preprocessed clip and the selection + augmentation run fresh per access; for val/test nothing
-  is random and the entire chain -- through its output adapter -- is cached.
+The chain: custom pydicom read of the full cine -> grayscale -> pad to a physical square ->
+resize -> uint8 cast -> K-frame selection -> intensity scaling (fixed 0..255 -> [0, 1], the
+scale the reconstruction target is defined in) -> (train) moderate Gaussian noise ->
+(train, coarse dropout) an input copy -> tensor. :class:`DicomCineReader` also resolves the
+clip's sector mask from the DICOM Ultrasound Region Calibration module (threshold on the
+pixels as fallback, full frame last) and reports its source. Frames stay ``(N, H, W)``
+frames-leading throughout: ``Resized`` treats such an array as a batch of frames and
+:class:`~monai.data.PersistentDataset` caches the whole preprocessed clip before the first
+random transform, so the frame selection + augmentation run fresh per access.
 """
 
 from __future__ import annotations
@@ -86,24 +70,6 @@ LUMA = (0.299, 0.587, 0.114)
 
 
 # ----- pure helpers ------------------------------------------------------------------------------
-def to_grayscale(
-    frame: np.ndarray,
-    photometric: str,
-    bits_allocated: int,
-    smallest: int | None = None,
-    largest: int | None = None,
-) -> np.ndarray:
-    """Convert one decoded frame (uint8/uint16, ``[H,W]`` or ``[H,W,3]``) to float32 in [0, 1].
-
-    Colour frames (pydicom already turned ``YBR_*`` into RGB) become BT.601 luma. More than
-    8 bits are rescaled by ``Smallest/LargestImagePixelValue`` when valid, else by the type
-    maximum. ``MONOCHROME1`` is inverted so that bright means high echo amplitude.
-    """
-    return to_grayscale_stack(
-        np.asarray(frame)[None], photometric, bits_allocated, smallest, largest
-    )[0]
-
-
 def to_grayscale_stack(
     frames: np.ndarray,
     photometric: str,
@@ -111,11 +77,13 @@ def to_grayscale_stack(
     smallest: int | None = None,
     largest: int | None = None,
 ) -> np.ndarray:
-    """:func:`to_grayscale` for a whole ``(N, H, W[, C])`` clip: ``(N, H, W)`` float32 in [0, 1].
+    """Convert a decoded ``(N, H, W[, C])`` clip to ``(N, H, W)`` float32 in [0, 1].
 
-    The same values as the frame-by-frame conversion, in one float32 array per clip that the
-    steps modify in place: a cine is hundreds of megabytes of float32 on the way to a uint8
-    cache, and every extra copy of it was paid for each decode.
+    Colour frames (pydicom already turned ``YBR_*`` into RGB) become BT.601 luma. More than
+    8 bits are rescaled by ``Smallest/LargestImagePixelValue`` when valid, else by the type
+    maximum. ``MONOCHROME1`` is inverted so that bright means high echo amplitude. The steps
+    modify one float32 array in place: a cine is hundreds of megabytes of float32 on the way
+    to a uint8 cache, and every extra copy of it was paid for each decode.
     """
     if frames.ndim == 4 and frames.shape[-1] == 1:
         frames = frames[..., 0]  # single sample per pixel with a trailing axis
@@ -248,16 +216,15 @@ class DicomCineReader(ImageReader):
     DICOM region calibration module, else a threshold on the pixels, else the
     full frame) together with its source (``dicom`` / ``image`` / ``full``).
 
-    JPEG Baseline 8-bit multiframes (the MIMIC-IV-ECHO format) decode through Pillow as
-    BT.601 luma directly -- ``(N, H, W)`` uint8 instead of the pydicom ``(N, H, W, 3)``
-    RGB layout, within +-3/255 of it and over an order of magnitude faster; every other
-    format keeps the exact pydicom layout and values.
+    JPEG Baseline 8-bit multiframes (the MIMIC-IV-ECHO format) decode through
+    Pillow as BT.601 luma directly -- ``(N, H, W)`` uint8 instead of the pydicom
+    ``(N, H, W, 3)`` RGB layout; every other format keeps the exact pydicom
+    layout and values.
 
-    With ``lazy_frames=True`` the pixel data is NOT decoded frame by frame up front: the
-    reader uses ``frame_selector`` (typically ``SelectKFramesd.select``) to get the indices of
-    the frames the chain will keep and decodes only those, so a no-cache chain costs K frame
-    decodes per access instead of the whole cine. The selection math, the audit key
-    ``meta["frame_indices"]`` and the outputs stay identical to the standard order.
+    With ``lazy_frames=True`` the reader uses ``frame_selector`` (typically
+    ``SelectKFramesd.select``) to decode only the frames the chain keeps. The
+    selection math, the audit key ``meta["frame_indices"]`` and the outputs stay
+    identical to the standard order.
     """
 
     def __init__(
@@ -292,11 +259,10 @@ class DicomCineReader(ImageReader):
         """Frames of a JPEG Baseline multiframe cine as BT.601 luma, ``(len(indices), H, W)``.
 
         Pillow (libjpeg-turbo) decodes the encapsulated JPEG frames and takes the luma channel
-        in a single pass -- over an order of magnitude faster than the per-frame pydicom decode
-        with its YBR->RGB conversion and buffer copies, and the chain turns every clip into
-        grayscale anyway (measured within +-3/255 of the pydicom RGB path on MIMIC-IV-ECHO).
-        Returns ``None`` when the clip is not an 8-bit JPEG Baseline multiframe or any frame
-        fails to decode, so the caller falls back to the exact pydicom path.
+        in a single pass, within +-3/255 of the pydicom RGB path -- and the chain turns every
+        clip into grayscale anyway. Returns ``None`` when the clip is not an 8-bit JPEG
+        Baseline multiframe or any frame fails to decode, so the caller falls back to the
+        exact pydicom path.
         """
         if str(getattr(img.file_meta, "TransferSyntaxUID", "")) != _JPEG_BASELINE:
             return None
@@ -556,19 +522,13 @@ class PadToSquared(MapTransform):
 class SelectKFramesd(MapTransform):
     """Select K frames from a ``(N, H, W)`` clip: sequential indices with a stride (fixed start).
 
-    Index rule (frame count ``n`` comes from the LOADED PIXELS):
-
-    - ``eff_stride = stride``, clamped to ``max(1, (n-1)//(k-1))`` when ``k > 1`` and
-      ``n < (k-1)*stride + 1``;
-    - ``last = max(0, n - (k-1)*eff_stride - 1)`` is the latest admissible start;
-    - ``windows_per_clip = 1``: the fixed ``start`` clamped to ``last``;
-      ``windows_per_clip = m > 1``: ``m`` windows whose starts are evenly spaced over
-      ``[0, last]`` (validation / export), stacked frame-leading as ``(m*k, H, W)``; a clip
-      too short for ``m`` distinct windows repeats its first ones, so the count is always ``m``;
-    - ``indices = (start + eff_stride * arange(k)) % n`` -- for ``n < k`` this is a
-      deterministic cyclic tiling.
-
-    Also writes the audit key ``"frame_indices"`` (list of ints) into the result dict.
+    The stride shrinks when the clip is too short for ``k`` frames at the full stride
+    (``max(1, (n-1)//(k-1))``); the start is clamped to the latest admissible window.
+    ``windows_per_clip = m > 1`` stacks ``m`` windows whose starts are evenly spaced over the
+    admissible range (validation / export) as ``(m*k, H, W)``; a clip too short for ``m``
+    distinct windows repeats its first ones, so the count is always ``m``. For ``n < k`` the
+    indices are a deterministic cyclic tiling. Also writes the audit key ``"frame_indices"``
+    (list of ints) into the result dict.
     """
 
     def __init__(
@@ -707,9 +667,7 @@ def clip_mask_label_uint8(d: dict) -> dict:
     """:func:`clip_mask_label` for a train item whose scaling moves to the device.
 
     The clip stays uint8; ``prepare_batch_on_device`` divides it by 255 on the GPU, which is
-    the value ``ScaleIntensityRanged`` computes (``(x - 0) / 255 * 1 + 0``). On the training
-    thread that transform cost 2 ms per clip through ``MetaTensor`` -- 34 s of every epoch of
-    the full runs, against 20 s of GPU work.
+    the value ``ScaleIntensityRanged`` computes (``(x - 0) / 255 * 1 + 0``).
     """
     clip = _clip_tensor(d)
     if clip.dtype != torch.uint8:
@@ -738,7 +696,8 @@ def build_transform_chain(
     select_early: bool = False,
     seed: int = 0,
 ) -> list:
-    """The ONE ordered preprocessing chain for a split (dicts in, dicts out).
+    """The ONE ordered preprocessing chain for a split (dicts in, dicts out), shared by
+    training, evaluation and export so their preprocessing cannot drift apart.
 
     Passed whole to a cache dataset, which natively caches outcomes before the first
     ``RandomizableTrait`` transform and runs the rest per access:
@@ -752,16 +711,13 @@ def build_transform_chain(
       clips.
 
     With ``select_early`` (no-cache runs, ``cache_dir=None``) the frame selection
-    moves INTO the reader: the reader uses the selector of a ``SelectKFramesd`` /
-    ``RandSelectKFramesd`` to obtain the indices it keeps and decodes only those
-    frames of the (usually JPEG-compressed) cine, so an access costs K decodes
-    instead of all ``NumberOfFrames``. Every step around it is per-frame, so the
-    outputs are identical to the standard order; the RNG of the random train
-    selector is seeded with *seed* here (the instance is not a Compose child, so
-    ``Compose.set_random_state`` does not reach it). A no-cache train chain has
-    NO ``RandomizableTrait`` left in the chain (the random selection lives in the
-    reader), so it must stay uncached: every cached access would repeat the
-    first access's window.
+    moves INTO the reader: the reader decodes only the frames the selector keeps
+    (K decodes instead of all ``NumberOfFrames``), with outputs identical to the
+    standard order. The RNG of the random train selector is seeded with *seed*
+    here (the instance is not a Compose child, so ``Compose.set_random_state``
+    does not reach it). A no-cache train chain has NO ``RandomizableTrait`` left
+    in the chain (the random selection lives in the reader), so it must stay
+    uncached: every cached access would repeat the first access's window.
 
     MONAI transform order: pydicom read (full cine ``(N, H, W[, C])``) ->
     grayscale -> (sector mask) -> pad to a square -> per-frame ``Resize`` ->
@@ -883,10 +839,9 @@ def build_transform_chain(
 
 
 # ----- persistent clip cache ---------------------------------------------------------------------
-#: Version of the preprocessing code that produced a cached clip. Bump whenever a change to the
-#: chain code alters what a cached clip holds (values, shapes, dtypes, metadata) -- the version
-#: is part of every chain fingerprint, so a bump moves every corpus to a fresh cache directory
-#: instead of serving stale pixels.
+#: Version of the preprocessing code that produced a cached clip; part of every chain
+#: fingerprint, so a bump moves every corpus to a fresh cache directory instead of serving
+#: stale pixels.
 PREPROCESSING_VERSION = "1"
 
 #: Order-of-magnitude constants of :func:`cache_disk_estimate`: one whole uint8 train clip at
@@ -895,23 +850,19 @@ TRAIN_CLIP_CACHE_BYTES = 4 * 1024 * 1024
 VAL_CLIP_CACHE_BYTES = 600_000
 
 
-#: Moderate Gaussian noise of the train augmentation, in the scaled [0, 1] domain. The standard
-#: chain applies it as ``RandGaussianNoised``; the scale-on-device path (uint8 clips) cannot
-#: carry it (MONAI converts the clip to float), so there
+#: Moderate Gaussian noise of the train augmentation, in the scaled [0, 1] domain. The
+#: scale-on-device path (uint8 clips) cannot carry it through MONAI, so
 #: :func:`echocg_osc.train.prepare_batch_on_device` applies the same noise on the GPU.
 TRAIN_NOISE_PROB = 0.5
 TRAIN_NOISE_STD = 0.01
 
 #: Key of the autoencoder's encoder-input copy in the dataset items: with ``coarse_dropout``
-#: the chain copies "image" under this name as its last step and cuts the coarse-dropout holes
-#: into the COPY only, so the reconstruction target "image" stays exact.
-#: :func:`echocg_osc.train.prepare_batch_on_device` reads it as the encoder input when present.
+#: the chain copies "image" under this name and cuts the dropout holes into the COPY only.
 AUG_INPUT_KEY = "image_in"
 
-#: Moderate coarse dropout of the autoencoder's encoder input (``RandCoarseDropoutd``): with
-#: ``TRAIN_DROPOUT_PROB`` per access, ``TRAIN_DROPOUT_HOLES`` rectangular regions of
-#: ``TRAIN_DROPOUT_SPATIAL_SIZE`` pixels are cut out of ALL frames of the copy at once and
-#: filled with 0 (the black echo background).
+#: Moderate coarse dropout of the autoencoder's encoder input: ``TRAIN_DROPOUT_HOLES``
+#: rectangular regions of ``TRAIN_DROPOUT_SPATIAL_SIZE`` pixels cut out of ALL frames of the
+#: copy at once, filled with 0 (the black echo background), with ``TRAIN_DROPOUT_PROB``.
 TRAIN_DROPOUT_PROB = 0.5
 TRAIN_DROPOUT_HOLES = (1, 4)
 TRAIN_DROPOUT_SPATIAL_SIZE = (16, 48)
@@ -1007,18 +958,16 @@ class PersistentClipDataset(PersistentDataset):
     - never call ``set_data``: it wipes the cache directory.
     """
 
-    def __init__(self, raw, transform, cache_dir, *, seed: int = 42) -> None:
+    def __init__(self, raw, transform, cache_dir) -> None:
         super().__init__(data=raw, transform=transform, cache_dir=cache_dir, hash_func=path_hash)
-        self.seed = int(seed)
         self.mask_sources: Counter[str] = Counter()
 
     def _boundary_item(self, index: int):
         """The pre-boundary item of *index*: the persistent-cache check plus the metadata
         overlay and the mask-source counting.
 
-        This is the exact entry point the RAM layer (:class:`SmartPersistentClipDataset`)
-        fetches through, so both cache layers serve the same pre-selection whole clip and
-        neither re-decodes a DICOM the disk layer already holds.
+        The RAM layer (:class:`SmartPersistentClipDataset`) fetches through this entry point,
+        so both cache layers serve the same pre-selection whole clip.
         """
         item = self._cachecheck(self.data[index])
         if isinstance(item, dict):
@@ -1081,23 +1030,14 @@ class SmartPersistentClipDataset(SmartCacheDataset):
 
     The pool holds whole PRE-SELECTION clips (the boundary items of :meth:`PersistentClipDataset.
     _boundary_item`, ~4 MB each); the random frame selection and the output adapter run per
-    access off the RAM copy, so the augmentation stays fresh. A literal wrap of the persistent
-    dataset with an identity transform would instead cache the FINAL output and freeze the
-    random window per slot -- hence the ``_load_cache_item`` override below.
+    access off the RAM copy, so the augmentation stays fresh -- hence the ``_load_cache_item``
+    override (a literal wrap with an identity transform would cache the FINAL output and
+    freeze the random window per slot). Lifecycle (MONAI contract): construct, ``start()``,
+    ``update_cache()`` before every epoch after the first, ``shutdown()``.
 
-    Lifecycle (MONAI contract): construct (fills the pool), ``start()`` after construction,
-    ``update_cache()`` before every epoch after the first, ``shutdown()`` at the end.
-    ``len(self) == cache_num``: an epoch is ``cache_num`` samples and the window slides
-    ``ceil(cache_num * replace_rate)`` positions per epoch.
-
-    The datalist is shuffled ONCE with ``RandomState(seed)`` (the initial pool would otherwise
-    be the first ``cache_num`` path-sorted entries -- patient-correlated); ``self._order``
-    maps pool position to the original index and ``_load_cache_item`` translates through it.
-    The shuffled list passed to the parent and ``_order`` come from the same permutation.
-
-    The inherited miss path (``super()._transform`` running the full chain from a raw entry)
-    is effectively unreachable: every slot is filled at construction or by the replacement
-    thread, and ``cache_num < len(data)`` is enforced by :func:`make_smart_clip_dataset`.
+    The datalist is shuffled ONCE with ``RandomState(seed)`` (path-sorted entries would be
+    patient-correlated); ``self._order`` maps pool position to the original index and the
+    shuffled list passed to the parent comes from the same permutation.
     """
 
     def __init__(
@@ -1153,9 +1093,9 @@ def make_smart_clip_dataset(
     """Wrap a :class:`PersistentClipDataset` in the :class:`SmartPersistentClipDataset` RAM pool.
 
     ``cache_num <= 0`` (or a dataset without a disk-cache layer, e.g. the lazy reader) returns
-    the input unchanged -- today's behaviour. ``cache_num >= len(persistent)`` would make MONAI
-    fall back to a plain ``CacheDataset`` (and hold everything), so the persistent dataset is
-    returned unchanged with a warning instead.
+    the input unchanged. ``cache_num >= len(persistent)`` would make MONAI fall back to a plain
+    ``CacheDataset`` (and hold everything), so the persistent dataset is returned unchanged
+    with a warning instead.
     """
     if cache_num <= 0 or not isinstance(persistent, PersistentClipDataset):
         return persistent
@@ -1198,19 +1138,17 @@ def compose_dataset(
 ) -> Dataset:
     """Compose one split's dataset: the full chain, the output adapter and the cache.
 
-    The ONE composition shared by the corpus loaders' ``build_dataset`` (MIMIC-IV-ECHO and
-    CAMEO), so their preprocessing cannot drift apart: :func:`build_transform_chain` for the
-    split, the ``clip_and_label`` / ``clip_mask_label`` output adapter and
-    :func:`make_persistent_dataset`.
+    The composition shared by the corpus loaders' ``build_dataset`` (MIMIC-IV-ECHO and
+    CAMEO): :func:`build_transform_chain` for the split, the ``clip_and_label`` /
+    ``clip_mask_label`` output adapter and :func:`make_persistent_dataset`.
 
     ``cache_dir`` is the corpus cache root; the per-chain directory
     ``<cache_dir>/<corpus>/<split>-<fingerprint>/`` is derived from
     :func:`chain_fingerprint` over exactly the cached-content parameters, so two builds that
     differ only after the boundary (``augment``, ``coarse_dropout``, ``seed``) share their
     cache files and a changed chain starts a fresh directory. ``cache_dir=None`` (no cache)
-    also switches the chain to ``select_early`` with the lazy-frames reader: every access
-    decodes only the selected K frames instead of the whole cine. The outputs are identical
-    to the cached chain (verified per-frame); only the decode cost differs.
+    switches the chain to ``select_early`` with the lazy-frames reader: every access decodes
+    only the selected K frames, with outputs identical to the cached chain.
 
     ``scale_on_device`` (the train chain with masks) ends the chain at the frame selection and
     hands the uint8 window to :func:`echocg_osc.train.prepare_batch_on_device`, which scales it

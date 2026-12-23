@@ -24,7 +24,6 @@ from scipy import ndimage
 
 from echocg_osc.config import SectorConfig
 
-MaskSource = Literal["dicom", "image", "full"]
 MASK_SOURCES: tuple[str, ...] = ("dicom", "image", "full")
 
 #: Region Spatial Format values accepted as B-mode image regions.
@@ -52,11 +51,6 @@ class RegionSpec:
     radius: float | None = None
     half_angle_deg: float | None = None
     axis: tuple[float, float] = (0.0, 1.0)
-    angle_source: str = "box"
-
-    @property
-    def is_sector(self) -> bool:
-        return self.kind == "sector"
 
 
 def find_region_sequence(ds: pydicom.Dataset) -> pydicom.Sequence | None:
@@ -111,10 +105,8 @@ def _sector_from_box(
     if radius <= 0:
         return None
     theta = theta_from_transducer_data(item)
-    source = "TransducerData"
     if theta is None or not (MIN_ANGLE_DEG <= theta <= MAX_ANGLE_DEG):
         theta = math.degrees(2.0 * math.asin(min(1.0, (x1 - x0) / (2.0 * radius))))
-        source = "box"
     if not (MIN_ANGLE_DEG <= theta <= MAX_ANGLE_DEG):
         return None
     return RegionSpec(
@@ -127,7 +119,6 @@ def _sector_from_box(
         radius=radius,
         half_angle_deg=theta / 2.0,
         axis=(0.0, 1.0),
-        angle_source=source,
     )
 
 
@@ -175,11 +166,9 @@ def _make_spec(
         return None
 
     theta = theta_from_transducer_data(item)
-    source = "TransducerData"
     if theta is None or not (MIN_ANGLE_DEG <= theta <= MAX_ANGLE_DEG):
         ratio = min(1.0, (x1 - x0) / (2.0 * radius))
         theta = math.degrees(2.0 * math.asin(ratio))
-        source = "box"
     if not (MIN_ANGLE_DEG <= theta <= MAX_ANGLE_DEG):
         return None
     return RegionSpec(
@@ -192,7 +181,6 @@ def _make_spec(
         radius=radius,
         half_angle_deg=theta / 2.0,
         axis=axis,
-        angle_source=source,
     )
 
 
